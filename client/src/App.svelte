@@ -1,0 +1,4188 @@
+<script lang="ts">
+  import { onDestroy, onMount } from 'svelte';
+  import VttBoard, { type BoardTool } from './board/VttBoard.svelte';
+  import AssetsPropsModal from './components/AssetsPropsModal.svelte';
+  import BestiaryModal from './components/BestiaryModal.svelte';
+  import CampaignHub from './components/CampaignHub.svelte';
+  import CampaignsModal from './components/CampaignsModal.svelte';
+  import CharacterCreatorModal from './components/CharacterCreatorModal.svelte';
+  import CharacterSheetModal from './components/CharacterSheetModal.svelte';
+  import CompendiumModal from './components/CompendiumModal.svelte';
+  import HelpModal from './components/HelpModal.svelte';
+  import JournalModal from './components/JournalModal.svelte';
+  import JukeboxModal from './components/JukeboxModal.svelte';
+  import LootModal from './components/LootModal.svelte';
+  import TokenActionBar from './components/TokenActionBar.svelte';
+  import { VttAudioEngine } from './lib/audio';
+  import { VttSocket, getApiBase, type ConnectionStatus } from './lib/ws';
+  import type {
+    AmbientLight,
+    AudioState,
+    CampaignInfo,
+    CharacterSheet,
+    CompendiumEntry,
+    DiceRollResult,
+    DrawPoint,
+    FogReveal,
+    GridConfig,
+    Handout,
+    LootItemInput,
+    MapDrawing,
+    MapPin,
+    MapPing,
+    MapProp,
+    MonsterTemplate,
+    PinnedTemplate,
+    RoomUser,
+    SceneInfo,
+    ServerMessage,
+    SheetAction,
+    SpawnEntry,
+    SpellEntry,
+    TemplateKind,
+    TimedEffect,
+    Token,
+    TokenLayer,
+    TokenMove,
+    Wall,
+    WallKind,
+    WeatherType,
+  } from './lib/protocol';
+
+  interface ChatEntry {
+    sender: string;
+    text?: string;
+    roll?: DiceRollResult;
+    system?: boolean;
+  }
+
+  type MenuId = 'tools' | 'table' | 'map' | 'fog' | 'scenes' | 'campaign' | null;
+  type SidebarTab = 'chat' | 'combat';
+
+  let activeView = $state<'hub' | 'board'>('hub');
+
+  interface QuickMacro {
+    id: string;
+    name: string;
+    command: string;
+  }
+
+  const DEFAULT_MACROS: QuickMacro[] = [
+    { id: 'm-init', name: 'Iniciativa', command: '1d20+2' },
+    { id: 'm-perc', name: 'Percepción', command: '1d20+3' },
+    { id: 'm-adv', name: 'Ventaja', command: '2d20kh1' },
+    { id: 'm-heal', name: 'Curación', command: '2d4+2' },
+  ];
+
+  function readSavedVolume(): number {
+    if (typeof localStorage === 'undefined') return 0.45;
+    try {
+      const raw = localStorage.getItem('vtt_audio_vol');
+      const v = raw !== null ? parseFloat(raw) : 0.45;
+      return Number.isFinite(v) ? Math.max(0, Math.min(1, v)) : 0.45;
+    } catch {
+      return 0.45;
+    }
+  }
+
+  function readSavedMuted(): boolean {
+    if (typeof localStorage === 'undefined') return false;
+    try {
+      return localStorage.getItem('vtt_audio_muted') === '1';
+    } catch {
+      return false;
+    }
+  }
+
+  function loadMacros(): QuickMacro[] {
+    if (typeof localStorage === 'undefined') return DEFAULT_MACROS;
+    try {
+      const raw = localStorage.getItem('vtt_macros_v1');
+      if (!raw) return DEFAULT_MACROS;
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed;
+    } catch {
+      // ignore invalid JSON
+    }
+    return DEFAULT_MACROS;
+  }
+
+  let roomId = $state('mesa-1');
+  let userName = $state('Aventurero');
+  let isGm = $state(false);
+  let gmSecret = $state('');
+  let status = $state<ConnectionStatus>('disconnected');
+  let latencyMs = $state<number | null>(null);
+  let tokens = $state<Token[]>([]);
+  let mapUrl = $state<string | null>(null);
+  let mapInput = $state('');
+  let grid = $state<GridConfig>({ size: 50, offset_x: 0, offset_y: 0, alpha: 0.45 });
+
+  let round = $state(1);
+  let activeTurnId = $state<string | null>(null);
+
+  let fogEnabled = $state(false);
+  let fogExplorer = $state(true);
+  let fogResetSeq = $state(0);
+  let fogReveals = $state<FogReveal[]>([]);
+  let walls = $state<Wall[]>([]);
+  let templates = $state<PinnedTemplate[]>([]);
+  let drawings = $state<MapDrawing[]>([]);
+  let weather = $state<WeatherType>('none');
+
+  let pinTemplates = $state(false);
+  let drawColor = $state('#38bdf8');
+  let drawLayer = $state<TokenLayer>('tokens');
+  let pendingTextPos = $state<{ x: number; y: number } | null>(null);
+  let pendingTextInput = $state('');
+
+  let scenes = $state<SceneInfo[]>([]);
+  let activeSceneId = $state('');
+  let newSceneName = $state('');
+  let bestiary = $state<MonsterTemplate[]>([]);
+  let campaign = $state<CampaignInfo>({
+    id: 'mesa-1',
+    name: 'mesa-1',
+    description: '',
+    has_gm_pin: false,
+    scene_count: 1,
+  });
+  let roomUsers = $state<RoomUser[]>([]);
+  let handouts = $state<Handout[]>([]);
+  let compendium = $state<CompendiumEntry[]>([]);
+  let presentedHandout = $state<Handout | null>(null);
+  let showBestiary = $state(false);
+  let showCharCreator = $state(false);
+  let showJournal = $state(false);
+  let showCampaigns = $state(false);
+  let showCompendium = $state(false);
+
+  async function fetchCompendium() {
+    try {
+      const res = await fetch(`${getApiBase()}/api/compendium`);
+      if (res.ok) {
+        compendium = (await res.json()) as CompendiumEntry[];
+      }
+    } catch {
+      // Silencioso si el servidor aún no está disponible
+    }
+  }
+
+  onMount(() => {
+    fetchCompendium();
+  });
+
+  let tool = $state<BoardTool>('select');
+  let selectedTokenId = $state<string | null>(null);
+  let selectedTokenIds = $state<string[]>([]);
+  let openSheetTokenId = $state<string | null>(null);
+  let showHelp = $state(false);
+  let openMenu = $state<MenuId>(null);
+  let sidebarTab = $state<SidebarTab>('chat');
+  let latestPing = $state<MapPing | null>(null);
+  let pingSeq = 0;
+
+  let viewAsPlayer = $state(false);
+  let lightTheme = $state(false);
+  let view3D = $state(false);
+  let tiltDeg = $state(48);
+  let yawDeg = $state(0);
+  let standees3D = $state(true);
+  let graphicsQuality = $state<'low' | 'medium' | 'high'>(
+    (typeof localStorage !== 'undefined' &&
+      (localStorage.getItem('vtt_graphics_quality') as 'low' | 'medium' | 'high')) ||
+      'high'
+  );
+  let ambientLight = $state<AmbientLight>('day');
+  let cameraFocusSeq = 0;
+  let cameraFocus = $state<{ id: number; x: number; y: number; zoom?: number } | null>(null);
+  let viewportCenter = $state<{ x: number; y: number; zoom: number }>({ x: 400, y: 300, zoom: 1 });
+  let awardXpAmount = $state(100);
+  let awardXpReason = $state('');
+  let uvttFileInputEl = $state<HTMLInputElement | null>(null);
+
+  let props = $state<MapProp[]>([]);
+  let pins = $state<MapPin[]>([]);
+  let showAssetsProps = $state(false);
+  let showLoot = $state(false);
+  let showJukebox = $state(false);
+  let audioState = $state<AudioState>({ track: 'none', custom_url: null, playing: false });
+  const initialAudioVolume = readSavedVolume();
+  const initialAudioMuted = readSavedMuted();
+  let audioVolume = $state(initialAudioVolume);
+  let audioMuted = $state(initialAudioMuted);
+  const audioEngine = new VttAudioEngine();
+  audioEngine.setVolume(initialAudioVolume);
+  audioEngine.setMuted(initialAudioMuted);
+
+  let sidebarCollapsed = $state(false);
+  let macros = $state<QuickMacro[]>(loadMacros());
+  let showMacroForm = $state(false);
+  let newMacroName = $state('');
+  let newMacroCmd = $state('');
+  let pendingPinPos = $state<{ x: number; y: number } | null>(null);
+  let pinTitleInput = $state('');
+  let pinNotesInput = $state('');
+  let pinHandoutId = $state('');
+  let pinVisiblePlayers = $state(true);
+  let activePinPopup = $state<MapPin | null>(null);
+
+  let newTokenLabel = $state('Orco');
+  let newTokenColor = $state('#22c55e');
+  let newTokenSize = $state(1);
+  let newTokenLayer = $state<TokenLayer>('tokens');
+  let newTokenHp = $state(15);
+  let newTokenAc = $state(13);
+  let newTokenAvatar = $state<string | null>(null);
+
+  let chatInput = $state('');
+  let secretRoll = $state(false);
+  let messages = $state<ChatEntry[]>([
+    {
+      sender: 'Sistema',
+      text: 'Conéctate a una sala. Usa /r 1d20+5 o /gmroll 1d20 para tirar dados.',
+      system: true,
+    },
+  ]);
+
+  let fileInputEl = $state<HTMLInputElement | null>(null);
+  let newTokenAvatarInputEl = $state<HTMLInputElement | null>(null);
+  let topbarEl = $state<HTMLElement | null>(null);
+
+  const toolLabels: Record<BoardTool, string> = {
+    select: 'Mover',
+    ruler: 'Regla lineal',
+    circle: 'Área circular',
+    cone: 'Cono (5e)',
+    cube: 'Cubo (5e)',
+    line_aoe: 'Línea (5ft)',
+    ping: 'Ping (Alt+Clic)',
+    fog_reveal: 'Revelar Niebla',
+    wall: 'Muro sólido',
+    door: 'Puerta interactiva',
+    window: 'Ventana',
+    draw_free: 'Pincel libre',
+    draw_text: 'Texto en mapa',
+    pin: 'Pin en mapa',
+  };
+
+  const quickRolls = [
+    { label: 'd20', formula: '1d20' },
+    { label: 'Vent.', formula: '2d20kh1' },
+    { label: 'Desv.', formula: '2d20kl1' },
+    { label: 'd12', formula: '1d12' },
+    { label: 'd10', formula: '1d10' },
+    { label: 'd8', formula: '1d8' },
+    { label: 'd6', formula: '1d6' },
+    { label: 'd4', formula: '1d4' },
+    { label: '4dF', formula: '4dF' },
+  ];
+
+  const selectedToken = $derived(tokens.find((t) => t.id === selectedTokenId) ?? null);
+  const sheetToken = $derived(tokens.find((t) => t.id === openSheetTokenId) ?? null);
+  const selectedHasMultiattack = $derived(
+    (selectedToken?.sheet?.actions ?? []).reduce(
+      (acc, a) => acc + (a.multiattack_reps ?? 0),
+      0
+    ) >= 2
+  );
+
+  const effectiveIsGm = $derived(isGm && !viewAsPlayer);
+
+  const visibleTokens = $derived(
+    tokens.filter((t) => t.layer !== 'gm' || effectiveIsGm)
+  );
+
+  const sortedCombatTokens = $derived(
+    [...visibleTokens].sort((a, b) => {
+      if (a.initiative === null && b.initiative === null) {
+        return a.label.localeCompare(b.label);
+      }
+      if (a.initiative === null) return 1;
+      if (b.initiative === null) return -1;
+      return b.initiative - a.initiative || a.label.localeCompare(b.label);
+    })
+  );
+
+  const socket = new VttSocket({
+    onStatusChange: (nextStatus) => {
+      status = nextStatus;
+      if (nextStatus === 'disconnected') {
+        latencyMs = null;
+      }
+    },
+    onLatency: (ms) => {
+      latencyMs = ms;
+    },
+    onMessage: (msg: ServerMessage) => {
+      switch (msg.type) {
+        case 'welcome':
+          tokens = msg.tokens;
+          mapUrl = msg.map_url;
+          mapInput = msg.map_url ?? '';
+          grid = msg.grid ?? { size: 50, offset_x: 0, offset_y: 0, alpha: 0.45 };
+          round = msg.round;
+          activeTurnId = msg.active_turn_id;
+          fogEnabled = msg.fog_enabled;
+          fogExplorer = msg.fog_explorer ?? true;
+          fogReveals = msg.fog_reveals;
+          walls = msg.walls ?? [];
+          templates = msg.templates ?? [];
+          drawings = msg.drawings ?? [];
+          weather = msg.weather ?? 'none';
+          ambientLight = msg.ambient_light ?? 'day';
+          props = msg.props ?? [];
+          pins = msg.pins ?? [];
+          scenes = msg.scenes;
+          activeSceneId = msg.active_scene_id;
+          bestiary = msg.bestiary ?? [];
+          if (msg.campaign) campaign = msg.campaign;
+          roomUsers = msg.users ?? [];
+          handouts = msg.handouts ?? [];
+          if (msg.audio) {
+            audioState = msg.audio;
+            audioEngine.applyState(msg.audio);
+          }
+          messages = [
+            ...messages,
+            { sender: 'Sistema', text: `Conectado a campaña "${msg.campaign?.name ?? msg.room_id}"`, system: true },
+          ];
+          break;
+        case 'join_result':
+          isGm = msg.is_gm;
+          if (msg.reason) {
+            messages = [...messages, { sender: 'Permisos', text: msg.reason, system: true }];
+          }
+          break;
+        case 'campaign_updated':
+          campaign = msg.campaign;
+          break;
+        case 'users_updated':
+          roomUsers = msg.users;
+          break;
+        case 'handouts_updated':
+          handouts = msg.handouts;
+          break;
+        case 'handout_presented':
+          presentedHandout = msg.handout;
+          messages = [
+            ...messages,
+            { sender: 'Diario', text: `📜 El DM mostró "${msg.handout.title}" a la mesa.`, system: true },
+          ];
+          break;
+        case 'user_joined':
+          messages = [
+            ...messages,
+            { sender: 'Sistema', text: `${msg.user_name} se unió a la mesa.`, system: true },
+          ];
+          break;
+        case 'user_left':
+          messages = [
+            ...messages,
+            { sender: 'Sistema', text: `Un jugador salió de la mesa.`, system: true },
+          ];
+          break;
+        case 'chat':
+          messages = [...messages, { sender: msg.sender, text: msg.text }];
+          break;
+        case 'dice_rolled':
+          messages = [...messages, { sender: msg.sender, roll: msg.result }];
+          audioEngine.playSfx('dice');
+          break;
+        case 'dice_error':
+          messages = [...messages, { sender: 'Error de dados', text: msg.message, system: true }];
+          break;
+        case 'token_moved':
+          tokens = tokens.map((t) =>
+            t.id === msg.id ? { ...t, x: msg.x, y: msg.y } : t
+          );
+          break;
+        case 'tokens_moved': {
+          const mapMoves = new Map(msg.moves.map((m) => [m.id, m]));
+          tokens = tokens.map((t) => {
+            const mv = mapMoves.get(t.id);
+            return mv ? { ...t, x: mv.x, y: mv.y } : t;
+          });
+          break;
+        }
+        case 'camera_focused':
+          cameraFocusSeq += 1;
+          cameraFocus = { id: cameraFocusSeq, x: msg.x, y: msg.y, zoom: msg.zoom };
+          break;
+        case 'ambient_light_updated':
+          ambientLight = msg.ambient;
+          break;
+        case 'audio_updated':
+          audioState = msg.audio;
+          audioEngine.applyState(msg.audio);
+          break;
+        case 'sfx_played':
+          audioEngine.playSfx(msg.sfx);
+          break;
+        case 'props_updated':
+          props = msg.props;
+          break;
+        case 'pins_updated':
+          pins = msg.pins;
+          break;
+        case 'token_added':
+          if (!tokens.some((t) => t.id === msg.token.id)) {
+            tokens = [...tokens, msg.token];
+          }
+          break;
+        case 'tokens_added': {
+          const existing = new Set(tokens.map((t) => t.id));
+          const fresh = msg.tokens.filter((t) => !existing.has(t.id));
+          if (fresh.length > 0) {
+            tokens = [...tokens, ...fresh];
+          }
+          break;
+        }
+        case 'bestiary_updated':
+          bestiary = msg.bestiary;
+          break;
+        case 'token_updated':
+          tokens = tokens.map((t) => (t.id === msg.token.id ? msg.token : t));
+          break;
+        case 'token_removed':
+          tokens = tokens.filter((t) => t.id !== msg.id);
+          if (selectedTokenId === msg.id) {
+            selectedTokenId = null;
+          }
+          break;
+        case 'turn_updated':
+          round = msg.round;
+          activeTurnId = msg.active_turn_id;
+          break;
+        case 'map_updated':
+          mapUrl = msg.url;
+          mapInput = msg.url ?? '';
+          break;
+        case 'grid_updated':
+          grid = msg.grid;
+          break;
+        case 'fog_updated':
+          fogEnabled = msg.enabled;
+          fogExplorer = msg.explorer_mode ?? true;
+          fogReveals = msg.reveals;
+          if (msg.reset_memory) {
+            fogResetSeq += 1;
+          }
+          break;
+        case 'walls_updated':
+          walls = msg.walls;
+          break;
+        case 'templates_updated':
+          templates = msg.templates;
+          break;
+        case 'drawings_updated':
+          drawings = msg.drawings;
+          break;
+        case 'weather_updated':
+          weather = msg.weather;
+          break;
+        case 'scenes_updated':
+          scenes = msg.scenes;
+          activeSceneId = msg.active_scene_id;
+          break;
+        case 'scene_switched':
+          activeSceneId = msg.active_scene_id;
+          tokens = msg.tokens;
+          mapUrl = msg.map_url;
+          mapInput = msg.map_url ?? '';
+          grid = msg.grid ?? { size: 50, offset_x: 0, offset_y: 0, alpha: 0.45 };
+          fogEnabled = msg.fog_enabled;
+          fogExplorer = msg.fog_explorer ?? true;
+          fogReveals = msg.fog_reveals;
+          walls = msg.walls ?? [];
+          templates = msg.templates ?? [];
+          drawings = msg.drawings ?? [];
+          weather = msg.weather ?? 'none';
+          ambientLight = msg.ambient_light ?? 'day';
+          props = msg.props ?? [];
+          pins = msg.pins ?? [];
+          selectedTokenId = null;
+          selectedTokenIds = [];
+          break;
+        case 'map_pinged':
+          pingSeq += 1;
+          latestPing = {
+            id: pingSeq,
+            sender: msg.sender,
+            x: msg.x,
+            y: msg.y,
+            color: msg.color,
+          };
+          break;
+      }
+    },
+  });
+
+  function toggleMenu(menu: MenuId) {
+    openMenu = openMenu === menu ? null : menu;
+  }
+
+  function selectTool(nextTool: BoardTool) {
+    tool = nextTool;
+    openMenu = null;
+  }
+
+  function handleConnect() {
+    if (!roomId.trim() || !userName.trim()) return;
+    socket.connect(roomId.trim(), userName.trim(), isGm, gmSecret);
+    openMenu = null;
+  }
+
+  function handleEnterBoard() {
+    if (status !== 'connected') {
+      handleConnect();
+    }
+    activeView = 'board';
+    openMenu = null;
+  }
+
+  function handleSelectCampaign(nextRoomId: string) {
+    roomId = nextRoomId;
+    if (userName.trim()) {
+      socket.connect(nextRoomId, userName.trim(), isGm, gmSecret);
+    }
+  }
+
+  function handleUpdateCampaign(name: string, description: string, newSecret?: string) {
+    if (status !== 'connected') return;
+    socket.send({
+      type: 'update_campaign',
+      name,
+      description,
+      gm_secret: newSecret,
+    });
+  }
+
+  function handleUpsertHandout(handout: Handout) {
+    if (status !== 'connected') return;
+    socket.send({ type: 'upsert_handout', handout });
+  }
+
+  function handleDeleteHandout(id: string) {
+    if (status !== 'connected') return;
+    socket.send({ type: 'delete_handout', id });
+  }
+
+  function handleShowHandoutToPlayers(id: string) {
+    if (status !== 'connected') return;
+    socket.send({ type: 'show_handout_to_players', id });
+  }
+
+  function handleUnauthorizedDrag(label: string) {
+    messages = [
+      ...messages,
+      {
+        sender: 'Permisos',
+        text: `No tenés permiso para mover "${label}" (pertenece a otro jugador o al DM).`,
+        system: true,
+      },
+    ];
+  }
+
+  function handleDisconnect() {
+    socket.disconnect();
+    openMenu = null;
+  }
+
+  function handleSendChat(e: Event) {
+    e.preventDefault();
+    const text = chatInput.trim();
+    if (!text || status !== 'connected') return;
+    socket.send({ type: 'chat', sender: userName.trim(), text });
+    chatInput = '';
+  }
+
+  function handleQuickRoll(formula: string) {
+    if (status !== 'connected') return;
+    socket.send({
+      type: 'roll_dice',
+      sender: userName.trim(),
+      formula,
+      secret: secretRoll,
+    });
+  }
+
+  function saveMacrosList(list: QuickMacro[]) {
+    macros = list;
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem('vtt_macros_v1', JSON.stringify(list));
+      } catch {
+        // ignore storage quota errors
+      }
+    }
+  }
+
+  function runMacro(macro: QuickMacro) {
+    if (status !== 'connected') return;
+    const cmd = macro.command.trim();
+    if (!cmd) return;
+    if (/^\/r(?:oll)?\s+/i.test(cmd)) {
+      const formula = cmd.replace(/^\/r(?:oll)?\s+/i, '').trim();
+      if (formula) handleQuickRoll(formula);
+      return;
+    }
+    if (cmd.startsWith('/')) {
+      socket.send({ type: 'chat', sender: userName.trim(), text: cmd });
+      return;
+    }
+    if (/^(\d*d\d+|\d+\s*[+-])/i.test(cmd)) {
+      handleQuickRoll(cmd);
+      return;
+    }
+    socket.send({ type: 'chat', sender: userName.trim(), text: cmd });
+  }
+
+  function addMacro(e: Event) {
+    e.preventDefault();
+    const name = newMacroName.trim();
+    const command = newMacroCmd.trim();
+    if (!name || !command) return;
+    saveMacrosList([...macros, { id: `m-${Date.now()}`, name, command }]);
+    newMacroName = '';
+    newMacroCmd = '';
+    showMacroForm = false;
+  }
+
+  function removeMacro(id: string) {
+    saveMacrosList(macros.filter((m) => m.id !== id));
+  }
+
+  function handleAudioVolumeChange(v: number) {
+    audioVolume = Math.max(0, Math.min(1, v));
+    audioEngine.setVolume(audioVolume);
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem('vtt_audio_vol', String(audioVolume));
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function handleAudioToggleMute() {
+    audioMuted = !audioMuted;
+    audioEngine.setMuted(audioMuted);
+    if (typeof localStorage !== 'undefined') {
+      try {
+        localStorage.setItem('vtt_audio_muted', audioMuted ? '1' : '0');
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  function handleMoveToken(id: string, x: number, y: number) {
+    tokens = tokens.map((t) => (t.id === id ? { ...t, x, y } : t));
+    socket.send({ type: 'move_token', id, x, y });
+  }
+
+  function handlePingMap(x: number, y: number) {
+    if (status !== 'connected') return;
+    socket.send({
+      type: 'ping_map',
+      sender: userName.trim(),
+      x,
+      y,
+      color: isGm ? '#a855f7' : '#facc15',
+    });
+  }
+
+  function handleAddToken() {
+    if (status !== 'connected' || !newTokenLabel.trim()) return;
+    const size = Number(newTokenSize) || 1;
+    const hp = Math.max(1, Number(newTokenHp) || 10);
+    const ac = Number(newTokenAc) || 10;
+    const offset = (size * 50) / 2;
+    socket.send({
+      type: 'add_token',
+      label: newTokenLabel.trim(),
+      color: newTokenColor,
+      size,
+      layer: isGm ? newTokenLayer : 'tokens',
+      x: 100 + offset,
+      y: 100 + offset,
+      hp,
+      max_hp: hp,
+      ac,
+      avatar: newTokenAvatar,
+    });
+    newTokenAvatar = null;
+    openMenu = null;
+  }
+
+  function compressAvatarFile(file: File, onReady: (dataUrl: string) => void) {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result !== 'string') return;
+      const img = new Image();
+      img.onload = () => {
+        const MAX_DIM = 256;
+        let { width, height } = img;
+        if (width > MAX_DIM || height > MAX_DIM) {
+          const ratio = Math.min(MAX_DIM / width, MAX_DIM / height);
+          width = Math.round(width * ratio);
+          height = Math.round(height * ratio);
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(img, 0, 0, width, height);
+          onReady(canvas.toDataURL('image/webp', 0.85));
+        }
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+  }
+
+  function handleNewTokenAvatarChange(e: Event) {
+    const input = e.target as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file) return;
+    compressAvatarFile(file, (dataUrl) => {
+      newTokenAvatar = dataUrl;
+    });
+    input.value = '';
+  }
+
+  function adjustTokenHp(token: Token, delta: number) {
+    if (status !== 'connected') return;
+    const prevHp = token.hp;
+    let nextTemp = token.temp_hp ?? 0;
+    let nextHp = prevHp;
+
+    if (delta < 0) {
+      let dmg = Math.abs(delta);
+      if (nextTemp > 0) {
+        const absorbed = Math.min(nextTemp, dmg);
+        nextTemp -= absorbed;
+        dmg -= absorbed;
+      }
+      nextHp = Math.max(0, prevHp - dmg);
+    } else {
+      nextHp = Math.min(token.max_hp, prevHp + delta);
+    }
+
+    socket.send({ type: 'update_token', id: token.id, hp: nextHp, temp_hp: nextTemp });
+
+    // Chequeo automático de Concentración si recibe daño real en PG
+    const damageTaken = prevHp - nextHp;
+    if (damageTaken > 0 && (token.conditions ?? []).includes('Concentración')) {
+      const dc = Math.max(10, Math.floor(damageTaken / 2));
+      const conScore = token.sheet?.con ?? 10;
+      const conMod = Math.floor((conScore - 10) / 2);
+      const isProf = (token.sheet?.save_proficiencies ?? []).includes('CON');
+      const bonus = conMod + (isProf ? (token.sheet?.proficiency ?? 2) : 0);
+      const sign = bonus >= 0 ? `+${bonus}` : `${bonus}`;
+      socket.send({
+        type: 'chat',
+        sender: 'Concentración',
+        text: `⚠️ ${token.label} recibió ${damageTaken} de daño mientras mantiene Concentración (Salvación CON CD ${dc}):`,
+      });
+      handleRollFormula(`1d20${sign}`, `${token.label} · Salvación CON (CD ${dc})`);
+    }
+  }
+
+  function setTokenInitiative(token: Token, value: string) {
+    if (status !== 'connected') return;
+    const parsed = value.trim() === '' ? null : Number(value);
+    if (parsed !== null && Number.isNaN(parsed)) return;
+    socket.send({ type: 'update_token', id: token.id, initiative: parsed });
+  }
+
+  function rollTokenInitiative(token: Token) {
+    if (status !== 'connected') return;
+    const dexMod = Math.floor(((token.sheet?.dex ?? 10) - 10) / 2);
+    const roll = Math.floor(Math.random() * 20) + 1 + dexMod;
+    if (token.patrol_id) {
+      for (const t of tokens) {
+        if (t.patrol_id === token.patrol_id) {
+          socket.send({ type: 'update_token', id: t.id, initiative: roll });
+        }
+      }
+    } else {
+      socket.send({ type: 'update_token', id: token.id, initiative: roll });
+    }
+  }
+
+  function handleUploadAvatarFile(file: File) {
+    if (!selectedToken || status !== 'connected') return;
+    const tokenId = selectedToken.id;
+    compressAvatarFile(file, (dataUrl) => {
+      socket.send({ type: 'update_token', id: tokenId, avatar: dataUrl });
+    });
+  }
+
+  function handleAddWall(
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    kind: WallKind
+  ) {
+    if (status !== 'connected') return;
+    socket.send({ type: 'add_wall', x1, y1, x2, y2, kind });
+  }
+
+  function handleToggleDoor(id: string) {
+    if (status !== 'connected') return;
+    socket.send({ type: 'toggle_door', id });
+  }
+
+  function handleBlockedMove() {
+    messages = [
+      ...messages,
+      {
+        sender: 'Tablero',
+        text: 'Movimiento bloqueado por un muro, ventana o puerta cerrada.',
+        system: true,
+      },
+    ];
+  }
+
+  function handleAddTemplate(tpl: {
+    kind: TemplateKind;
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+    color: string;
+    label: string;
+  }) {
+    if (status !== 'connected') return;
+    socket.send({ type: 'add_template', ...tpl });
+  }
+
+  function handleClearTemplates() {
+    if (status !== 'connected') return;
+    socket.send({ type: 'clear_templates' });
+    openMenu = null;
+  }
+
+  function handleAddDrawing(drw: {
+    kind: 'freehand' | 'text';
+    points: DrawPoint[];
+    x: number;
+    y: number;
+    text: string;
+    color: string;
+    layer: TokenLayer;
+  }) {
+    if (status !== 'connected') return;
+    socket.send({ type: 'add_drawing', ...drw });
+  }
+
+  function handleSubmitTextDrawing(e: Event) {
+    e.preventDefault();
+    if (!pendingTextPos || !pendingTextInput.trim() || status !== 'connected') {
+      pendingTextPos = null;
+      return;
+    }
+    socket.send({
+      type: 'add_drawing',
+      kind: 'text',
+      points: [],
+      x: pendingTextPos.x,
+      y: pendingTextPos.y,
+      text: pendingTextInput.trim(),
+      color: drawColor,
+      layer: isGm ? drawLayer : 'tokens',
+    });
+    pendingTextInput = '';
+    pendingTextPos = null;
+  }
+
+  function handleClearDrawings() {
+    if (status !== 'connected') return;
+    socket.send({ type: 'clear_drawings' });
+    openMenu = null;
+  }
+
+  function handleSubmitPin(e: Event) {
+    e.preventDefault();
+    if (!pendingPinPos || !pinTitleInput.trim() || status !== 'connected') {
+      pendingPinPos = null;
+      return;
+    }
+    socket.send({
+      type: 'add_pin',
+      pin: {
+        id: '',
+        x: pendingPinPos.x,
+        y: pendingPinPos.y,
+        title: pinTitleInput.trim(),
+        color: '#0ea5e9',
+        handout_id: pinHandoutId ? pinHandoutId : null,
+        notes: pinNotesInput.trim(),
+        visible_to_players: pinVisiblePlayers,
+      },
+    });
+    pendingPinPos = null;
+    pinTitleInput = '';
+    pinNotesInput = '';
+    pinHandoutId = '';
+  }
+
+  function handleClickPin(pin: MapPin) {
+    if (pin.handout_id) {
+      const h = handouts.find((x) => x.id === pin.handout_id);
+      if (h) {
+        presentedHandout = h;
+        return;
+      }
+    }
+    activePinPopup = pin;
+  }
+
+  function handleClearWalls() {
+    if (status !== 'connected') return;
+    socket.send({ type: 'clear_walls' });
+    openMenu = null;
+  }
+
+  function handleSaveSheet(
+    tokenId: string,
+    updates: {
+      label: string;
+      hp: number;
+      max_hp: number;
+      temp_hp: number;
+      ac: number;
+      vision_range: number;
+      avatar: string | null;
+      conditions: string[];
+      sheet: CharacterSheet;
+    }
+  ) {
+    if (status !== 'connected') return;
+    socket.send({
+      type: 'update_token',
+      id: tokenId,
+      ...updates,
+    });
+  }
+
+  function handleMoveTokens(moves: TokenMove[]) {
+    if (status !== 'connected' || moves.length === 0) return;
+    const mapMoves = new Map(moves.map((m) => [m.id, m]));
+    tokens = tokens.map((t) => {
+      const mv = mapMoves.get(t.id);
+      return mv ? { ...t, x: mv.x, y: mv.y } : t;
+    });
+    socket.send({ type: 'move_tokens', moves });
+  }
+
+  function handleDuplicateSelected() {
+    if (status !== 'connected' || !selectedToken) return;
+    socket.send({ type: 'duplicate_token', id: selectedToken.id });
+  }
+
+  function rotateSelectedToken(deltaDeg: number) {
+    if (status !== 'connected' || !selectedToken) return;
+    const nextRot = (((selectedToken.rotation ?? 0) + deltaDeg) % 360 + 360) % 360;
+    socket.send({ type: 'update_token', id: selectedToken.id, rotation: nextRot });
+  }
+
+  function setSelectedVisionAngle(angle: number) {
+    if (status !== 'connected' || !selectedToken) return;
+    socket.send({ type: 'update_token', id: selectedToken.id, vision_angle: angle });
+  }
+
+  function addSelectedTempHp(delta: number) {
+    if (status !== 'connected' || !selectedToken) return;
+    const next = Math.max(0, (selectedToken.temp_hp ?? 0) + delta);
+    socket.send({ type: 'update_token', id: selectedToken.id, temp_hp: next });
+  }
+
+  function handleAddTimedEffectQuick(token: Token, name: string, rounds: number) {
+    const clean = name.trim();
+    if (status !== 'connected' || !clean) return;
+    const safeRounds = Math.max(1, Number(rounds) || 1);
+    const next: TimedEffect[] = [
+      ...(token.timed_effects ?? []),
+      { id: crypto.randomUUID(), name: clean, rounds_left: safeRounds },
+    ];
+    socket.send({ type: 'update_token', id: token.id, timed_effects: next });
+  }
+
+  function handleCastSpellQuick(token: Token, spell: SpellEntry, consumeSlot: boolean) {
+    if (status !== 'connected') return;
+    const lvlLabel = spell.level === 0 ? 'Truco' : `Nv ${spell.level}`;
+    socket.send({
+      type: 'chat',
+      sender: token.label,
+      text: `✨ Lanza ${spell.name} (${lvlLabel})${spell.concentration ? ' · [Concentración]' : ''}${spell.save_ability ? ` · Salv ${spell.save_ability}` : ''}`,
+    });
+    if (spell.damage_formula.trim()) {
+      handleRollFormula(spell.damage_formula.trim(), `${token.label} · ${spell.name}`);
+    }
+    if (consumeSlot && spell.level > 0 && token.sheet?.spell_slots) {
+      let consumed = false;
+      const nextSlots = token.sheet.spell_slots.map((s) => {
+        if (!consumed && s.level === spell.level && s.used < s.total) {
+          consumed = true;
+          return { ...s, used: s.used + 1 };
+        }
+        return s;
+      });
+      if (consumed) {
+        socket.send({
+          type: 'update_token',
+          id: token.id,
+          sheet: { ...token.sheet, spell_slots: nextSlots },
+        });
+      }
+    }
+  }
+
+  function handleToggleSpellSlotQuick(token: Token, level: number, delta: number) {
+    if (status !== 'connected' || !token.sheet?.spell_slots) return;
+    const nextSlots = token.sheet.spell_slots.map((s) => {
+      if (s.level !== level) return s;
+      const nextUsed = Math.max(0, Math.min(s.total, s.used + delta));
+      return { ...s, used: nextUsed };
+    });
+    socket.send({
+      type: 'update_token',
+      id: token.id,
+      sheet: { ...token.sheet, spell_slots: nextSlots },
+    });
+  }
+
+  function handleRemoveTimedEffect(token: Token, effId: string) {
+    if (status !== 'connected') return;
+    const next = (token.timed_effects ?? []).filter((ef) => ef.id !== effId);
+    socket.send({ type: 'update_token', id: token.id, timed_effects: next });
+  }
+
+  function handleAmbientLightChange(next: AmbientLight) {
+    if (status !== 'connected') return;
+    ambientLight = next;
+    socket.send({ type: 'set_ambient_light', ambient: next });
+  }
+
+  function handleFocusCameraAll() {
+    if (status !== 'connected') return;
+    socket.send({
+      type: 'focus_camera',
+      x: viewportCenter.x,
+      y: viewportCenter.y,
+      zoom: viewportCenter.zoom,
+    });
+    openMenu = null;
+  }
+
+  function handleAwardXp() {
+    if (status !== 'connected' || awardXpAmount <= 0) return;
+    const targets = visibleTokens.filter((t) => t.layer === 'tokens' && (t.owner || !t.patrol_id));
+    const ids = (targets.length > 0 ? targets : visibleTokens).map((t) => t.id);
+    if (ids.length === 0) return;
+    socket.send({
+      type: 'award_xp',
+      token_ids: ids,
+      xp_each: Math.max(1, Number(awardXpAmount) || 0),
+      reason: awardXpReason.trim(),
+    });
+    awardXpReason = '';
+  }
+
+  async function handleUvttFileChange(e: Event) {
+    const input = e.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file || status !== 'connected') return;
+    input.value = '';
+    try {
+      const text = await file.text();
+      const raw = JSON.parse(text) as {
+        resolution?: { pixels_per_grid?: number };
+        image?: string;
+        line_of_sight?: { x: number; y: number }[][];
+        portals?: { bounds?: { x: number; y: number }[]; closed?: boolean }[];
+      };
+      const ppg = Math.max(20, Number(raw.resolution?.pixels_per_grid) || 70);
+      const rawImg = raw.image ? `data:image/png;base64,${raw.image}` : '';
+      if (!rawImg) {
+        messages = [...messages, { sender: 'UVTT', text: 'El archivo UVTT no contiene imagen.', system: true }];
+        return;
+      }
+
+      // Redimensionar si supera 2400px para mantener el paquete ligero por WebSocket
+      const { dataUrl, scale } = await new Promise<{ dataUrl: string; scale: number }>((resolve) => {
+        const img = new Image();
+        img.onload = () => {
+          const MAX = 2400;
+          let w = img.width;
+          let h = img.height;
+          let s = 1;
+          if (w > MAX || h > MAX) {
+            s = Math.min(MAX / w, MAX / h);
+            w = Math.round(w * s);
+            h = Math.round(h * s);
+          }
+          const canvas = document.createElement('canvas');
+          canvas.width = w;
+          canvas.height = h;
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.drawImage(img, 0, 0, w, h);
+            resolve({ dataUrl: canvas.toDataURL('image/webp', 0.88), scale: s });
+          } else {
+            resolve({ dataUrl: rawImg, scale: 1 });
+          }
+        };
+        img.src = rawImg;
+      });
+
+      const gridPx = Math.round(ppg * scale);
+      const wallsOut: Wall[] = [];
+      for (const poly of raw.line_of_sight ?? []) {
+        for (let i = 0; i < poly.length - 1; i++) {
+          wallsOut.push({
+            id: crypto.randomUUID(),
+            x1: poly[i].x * ppg * scale,
+            y1: poly[i].y * ppg * scale,
+            x2: poly[i + 1].x * ppg * scale,
+            y2: poly[i + 1].y * ppg * scale,
+            kind: 'wall',
+            open: false,
+          });
+        }
+      }
+      for (const p of raw.portals ?? []) {
+        if (p.bounds && p.bounds.length >= 2) {
+          wallsOut.push({
+            id: crypto.randomUUID(),
+            x1: p.bounds[0].x * ppg * scale,
+            y1: p.bounds[0].y * ppg * scale,
+            x2: p.bounds[1].x * ppg * scale,
+            y2: p.bounds[1].y * ppg * scale,
+            kind: 'door',
+            open: p.closed === false,
+          });
+        }
+      }
+
+      socket.send({
+        type: 'import_uvtt',
+        map_url: dataUrl,
+        grid: { size: gridPx, offset_x: 0, offset_y: 0, alpha: 0.45 },
+        walls: wallsOut,
+      });
+      messages = [
+        ...messages,
+        {
+          sender: 'UVTT',
+          text: `🗺️ Mapa UVTT importado (${wallsOut.length} muros/puertas, rejilla ${gridPx}px).`,
+          system: true,
+        },
+      ];
+      openMenu = null;
+    } catch {
+      messages = [...messages, { sender: 'UVTT', text: 'No se pudo leer el archivo .dd2vtt/.uvtt.', system: true }];
+    }
+  }
+
+  function handleChatNotice(sender: string, text: string) {
+    if (status !== 'connected') return;
+    socket.send({ type: 'chat', sender, text });
+  }
+
+  function handleCreateCharacterWizard(payload: {
+    label: string;
+    color: string;
+    size: number;
+    layer: TokenLayer;
+    hp: number;
+    max_hp: number;
+    ac: number;
+    vision_range: number;
+    avatar: string | null;
+    sheet: CharacterSheet;
+  }) {
+    if (status !== 'connected') return;
+    const gs = Math.max(20, grid.size || 50);
+    const offset = (payload.size * gs) / 2;
+    socket.send({
+      type: 'add_token',
+      ...payload,
+      owner: isGm ? undefined : userName.trim(),
+      x: 150 + offset,
+      y: 150 + offset,
+    });
+  }
+
+  function handleRollFormula(formula: string, contextLabel: string) {
+    if (status !== 'connected') return;
+    socket.send({
+      type: 'roll_dice',
+      sender: contextLabel,
+      formula,
+      secret: secretRoll,
+    });
+  }
+
+  function handleRollSheetInitiative(token: Token, dexMod: number) {
+    if (status !== 'connected') return;
+    const roll = Math.floor(Math.random() * 20) + 1 + dexMod;
+    socket.send({ type: 'update_token', id: token.id, initiative: roll });
+    const formula = dexMod >= 0 ? `1d20+${dexMod}` : `1d20${dexMod}`;
+    socket.send({
+      type: 'chat',
+      sender: token.label,
+      text: `Iniciativa: ${roll} (${formula})`,
+    });
+  }
+
+  function rollActionQuick(token: Token, act: SheetAction) {
+    if (status !== 'connected') return;
+
+    // Si es una habilidad con recarga que está agotada, tirar 1d6 manual de recarga
+    if (act.recharge && act.recharged === false) {
+      const d6 = Math.floor(Math.random() * 6) + 1;
+      const minVal = act.recharge.startsWith('4') ? 4 : act.recharge.startsWith('5') ? 5 : 6;
+      const ok = d6 >= minVal;
+      socket.send({
+        type: 'chat',
+        sender: token.label,
+        text: `🎲 Recarga ${act.name}: sacó ${d6} en 1d6 — ${ok ? '¡Habilidad recargada!' : 'sigue agotada.'}`,
+      });
+      if (ok) {
+        const nextActions = token.sheet.actions.map((a) =>
+          a.id === act.id ? { ...a, recharged: true } : a
+        );
+        socket.send({
+          type: 'update_token',
+          id: token.id,
+          sheet: { ...token.sheet, actions: nextActions },
+        });
+      }
+      return;
+    }
+
+    if (act.attack_bonus !== 0 || !act.recharge) {
+      const atkFormula =
+        act.attack_bonus >= 0 ? `1d20+${act.attack_bonus}` : `1d20${act.attack_bonus}`;
+      handleRollFormula(atkFormula, `${token.label} · ${act.name} (Ataque)`);
+    }
+    if (act.damage_formula.trim()) {
+      handleRollFormula(act.damage_formula.trim(), `${token.label} · ${act.name} (Daño)`);
+    }
+
+    // Marcar como agotada si tiene mecánica de Recarga
+    if (act.recharge) {
+      const nextActions = token.sheet.actions.map((a) =>
+        a.id === act.id ? { ...a, recharged: false } : a
+      );
+      socket.send({
+        type: 'update_token',
+        id: token.id,
+        sheet: { ...token.sheet, actions: nextActions },
+      });
+    }
+  }
+
+  function rollMultiattack(token: Token) {
+    if (status !== 'connected') return;
+    const multiActs = (token.sheet?.actions ?? []).filter(
+      (a) => (a.multiattack_reps ?? 0) > 0
+    );
+    if (multiActs.length === 0) return;
+
+    socket.send({
+      type: 'chat',
+      sender: token.label,
+      text: `⚡ Ejecuta Multiataque:`,
+    });
+
+    for (const act of multiActs) {
+      const reps = act.multiattack_reps ?? 1;
+      for (let i = 1; i <= reps; i++) {
+        const suffix = reps > 1 ? ` #${i}` : '';
+        const atkFormula =
+          act.attack_bonus >= 0 ? `1d20+${act.attack_bonus}` : `1d20${act.attack_bonus}`;
+        handleRollFormula(atkFormula, `${token.label} · ${act.name}${suffix} (Ataque)`);
+        if (act.damage_formula.trim()) {
+          handleRollFormula(
+            act.damage_formula.trim(),
+            `${token.label} · ${act.name}${suffix} (Daño)`
+          );
+        }
+      }
+    }
+  }
+
+  function handleSaveMonster(monster: MonsterTemplate) {
+    if (status !== 'connected') return;
+    socket.send({ type: 'save_monster', monster });
+  }
+
+  function handleDeleteMonster(id: string) {
+    if (status !== 'connected') return;
+    socket.send({ type: 'delete_monster', id });
+  }
+
+  function handleSpawnEncounter(opts: {
+    entries: SpawnEntry[];
+    roll_hp: boolean;
+    patrol_initiative: boolean;
+    layer: TokenLayer;
+  }) {
+    if (status !== 'connected') return;
+    socket.send({
+      type: 'spawn_encounter',
+      ...opts,
+      origin_x: 150,
+      origin_y: 150,
+    });
+  }
+
+  function handleNextTurn() {
+    if (status !== 'connected') return;
+    socket.send({ type: 'next_turn' });
+  }
+
+  function handleResetCombat() {
+    if (status !== 'connected') return;
+    socket.send({ type: 'reset_combat' });
+  }
+
+  function handleToggleFog() {
+    if (status !== 'connected') return;
+    socket.send({
+      type: 'set_fog',
+      enabled: !fogEnabled,
+      explorer_mode: fogExplorer,
+    });
+  }
+
+  function handleToggleFogExplorer() {
+    if (status !== 'connected') return;
+    socket.send({
+      type: 'set_fog',
+      enabled: fogEnabled,
+      explorer_mode: !fogExplorer,
+    });
+  }
+
+  function handleRevealFog(x: number, y: number, r: number) {
+    if (status !== 'connected') return;
+    socket.send({ type: 'reveal_fog', x, y, r });
+  }
+
+  function handleRevealAroundTokens() {
+    if (status !== 'connected') return;
+    for (const t of visibleTokens) {
+      socket.send({ type: 'reveal_fog', x: t.x, y: t.y, r: 175 });
+    }
+    openMenu = null;
+  }
+
+  function handleResetFog() {
+    if (status !== 'connected') return;
+    socket.send({ type: 'reset_fog' });
+    openMenu = null;
+  }
+
+  function handleWeatherChange(next: WeatherType) {
+    if (status !== 'connected') return;
+    socket.send({ type: 'set_weather', weather: next });
+  }
+
+  function handleGridUpdate(partial: Partial<GridConfig>) {
+    const next = { ...grid, ...partial };
+    grid = next;
+    if (status === 'connected') {
+      socket.send({ type: 'set_grid', grid: next });
+    }
+  }
+
+  const AVAILABLE_CONDITIONS = [
+    'Concentración',
+    'Envenenado',
+    'Derribado',
+    'Invisible',
+    'Aturdido',
+    'Fuego',
+  ];
+
+  function toggleTokenCondition(token: Token, condition: string) {
+    if (status !== 'connected') return;
+    const current = token.conditions ?? [];
+    const next = current.includes(condition)
+      ? current.filter((c) => c !== condition)
+      : [...current, condition];
+    socket.send({ type: 'update_token', id: token.id, conditions: next });
+  }
+
+  function updateSelectedAura(radius: number, color?: string) {
+    if (status !== 'connected' || !selectedToken) return;
+    socket.send({
+      type: 'update_token',
+      id: selectedToken.id,
+      aura_radius: radius,
+      aura_color: color ?? selectedToken.aura_color,
+    });
+  }
+
+  function handleCreateScene() {
+    if (status !== 'connected') return;
+    const name = newSceneName.trim() || `Escena ${scenes.length + 1}`;
+    socket.send({ type: 'create_scene', name });
+    newSceneName = '';
+    openMenu = null;
+  }
+
+  function handleSwitchScene(sceneId: string) {
+    if (status !== 'connected' || sceneId === activeSceneId) return;
+    socket.send({ type: 'switch_scene', scene_id: sceneId });
+    openMenu = null;
+  }
+
+  function handleDeleteScene(sceneId: string) {
+    if (status !== 'connected' || scenes.length <= 1) return;
+    socket.send({ type: 'delete_scene', scene_id: sceneId });
+  }
+
+  function handleDeleteSelected() {
+    if (status !== 'connected' || !selectedTokenId) return;
+    socket.send({ type: 'remove_token', id: selectedTokenId });
+    selectedTokenId = null;
+    openMenu = null;
+  }
+
+  function handleSetMapUrl() {
+    if (status !== 'connected') return;
+    const url = mapInput.trim() || null;
+    socket.send({ type: 'set_map', url });
+    openMenu = null;
+  }
+
+  function handleClearMap() {
+    if (status !== 'connected') return;
+    mapInput = '';
+    socket.send({ type: 'set_map', url: null });
+    openMenu = null;
+  }
+
+  function handleMapFileChange(e: Event) {
+    const input = e.target as HTMLInputElement;
+    const file = input.files?.[0];
+    if (!file || status !== 'connected') return;
+
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result !== 'string') return;
+      const img = new Image();
+      img.onload = () => {
+        const MAX_DIM = 2048;
+        let { width, height } = img;
+        if (width > MAX_DIM || height > MAX_DIM) {
+          const ratio = Math.min(MAX_DIM / width, MAX_DIM / height);
+          width = Math.round(width * ratio);
+          height = Math.round(height * ratio);
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          ctx.drawImage(img, 0, 0, width, height);
+          const compressed = canvas.toDataURL('image/webp', 0.85);
+          socket.send({ type: 'set_map', url: compressed });
+          openMenu = null;
+        }
+      };
+      img.src = reader.result;
+    };
+    reader.readAsDataURL(file);
+    input.value = '';
+  }
+
+  function handleMapError(errorMsg: string) {
+    messages = [...messages, { sender: 'Sistema', text: errorMsg, system: true }];
+  }
+
+  function handleWindowPointerDown(e: PointerEvent) {
+    if (openMenu && topbarEl && !topbarEl.contains(e.target as Node)) {
+      openMenu = null;
+    }
+  }
+
+  function handleKeyDown(e: KeyboardEvent) {
+    if (e.key === 'Escape') {
+      openMenu = null;
+      return;
+    }
+    const tag = document.activeElement?.tagName;
+    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+    if ((e.key === 'Delete' || e.key === 'Backspace') && selectedTokenId) {
+      handleDeleteSelected();
+    } else if ((e.key === 'q' || e.key === 'Q') && selectedTokenId) {
+      rotateSelectedToken(-45);
+    } else if ((e.key === 'e' || e.key === 'E') && selectedTokenId) {
+      rotateSelectedToken(45);
+    }
+  }
+
+  function formatFate(val: number): string {
+    if (val > 0) return '+';
+    if (val < 0) return '-';
+    return '0';
+  }
+
+  onDestroy(() => {
+    audioEngine.dispose();
+    socket.disconnect();
+  });
+</script>
+
+<svelte:window
+  onkeydown={handleKeyDown}
+  onpointerdown={(e) => {
+    audioEngine.unlock();
+    handleWindowPointerDown(e);
+  }}
+/>
+
+<div class="layout" class:light-theme={lightTheme}>
+  {#if activeView === 'hub'}
+    <CampaignHub
+      {campaign}
+      {roomId}
+      {userName}
+      {gmSecret}
+      {isGm}
+      {status}
+      {tokens}
+      {scenes}
+      {activeSceneId}
+      bestiaryCount={bestiary.length}
+      handoutsCount={handouts.length}
+      propsCount={props.length}
+      {roomUsers}
+      {lightTheme}
+      onUpdateUserName={(v) => (userName = v)}
+      onUpdateRoomId={(v) => (roomId = v)}
+      onUpdateGmSecret={(v) => (gmSecret = v)}
+      onToggleGm={(v) => (isGm = v)}
+      onConnect={handleConnect}
+      onDisconnect={handleDisconnect}
+      onEnterBoard={handleEnterBoard}
+      onSelectCampaign={handleSelectCampaign}
+      onSelectScene={handleSwitchScene}
+      onOpenSheet={(tokenId) => (openSheetTokenId = tokenId)}
+      onOpenCreator={() => (showCharCreator = true)}
+      onOpenBestiary={() => (showBestiary = true)}
+      onOpenJournal={() => (showJournal = true)}
+      onOpenCompendium={() => (showCompendium = true)}
+      onOpenLoot={() => (showLoot = true)}
+      onOpenAssets={() => (showAssetsProps = true)}
+      onOpenCampaigns={() => (showCampaigns = true)}
+      onOpenJukebox={() => {
+        audioEngine.unlock();
+        showJukebox = true;
+      }}
+      onOpenHelp={() => (showHelp = true)}
+      onToggleTheme={() => (lightTheme = !lightTheme)}
+    />
+  {:else}
+  <header class="topbar" bind:this={topbarEl}>
+    <div class="nav-left">
+      <button
+        type="button"
+        class="menu-trigger btn-back-hub"
+        onclick={() => {
+          openMenu = null;
+          activeView = 'hub';
+        }}
+        title="Volver al Centro de Campaña"
+      >
+        ← Campaña
+      </button>
+      <div class="brand">
+        <span
+          class="dot"
+          class:online={status === 'connected'}
+          class:connecting={status === 'connecting'}
+        ></span>
+        <strong>{campaign.name || 'Tablero VTT'}</strong>
+        {#if isGm}
+          <span class="gm-badge">DM</span>
+        {/if}
+        {#if latencyMs !== null}
+          <span class="ping">{latencyMs} ms</span>
+        {/if}
+      </div>
+
+      <nav class="menu-bar">
+        <!-- Menú: Herramientas y Reglas -->
+        <div class="dropdown">
+          <button
+            class="menu-trigger"
+            class:open={openMenu === 'tools'}
+            class:active-tool={tool !== 'select'}
+            onclick={() => toggleMenu('tools')}
+          >
+            {toolLabels[tool]} <span class="caret">▾</span>
+          </button>
+          {#if openMenu === 'tools'}
+            <div class="dropdown-panel list-panel">
+              <button
+                class="dropdown-item"
+                class:selected={tool === 'select'}
+                onclick={() => selectTool('select')}
+              >
+                Mover / Seleccionar
+              </button>
+              <button
+                class="dropdown-item"
+                class:selected={tool === 'ping'}
+                onclick={() => selectTool('ping')}
+              >
+                Ping en mapa (Alt+Clic)
+              </button>
+              <button
+                class="dropdown-item"
+                class:selected={tool === 'pin'}
+                onclick={() => selectTool('pin')}
+              >
+                📍 Colocar Pin en mapa
+              </button>
+              <div class="panel-sep"></div>
+              <div class="panel-label">Medidores y Áreas</div>
+              <button
+                class="dropdown-item"
+                class:selected={tool === 'ruler'}
+                onclick={() => selectTool('ruler')}
+              >
+                Regla lineal
+              </button>
+              <button
+                class="dropdown-item"
+                class:selected={tool === 'circle'}
+                onclick={() => selectTool('circle')}
+              >
+                Área circular
+              </button>
+              <button
+                class="dropdown-item"
+                class:selected={tool === 'cone'}
+                onclick={() => selectTool('cone')}
+              >
+                Cono (D&D 5e)
+              </button>
+              <button
+                class="dropdown-item"
+                class:selected={tool === 'cube'}
+                onclick={() => selectTool('cube')}
+              >
+                Cubo (D&D 5e)
+              </button>
+              <button
+                class="dropdown-item"
+                class:selected={tool === 'line_aoe'}
+                onclick={() => selectTool('line_aoe')}
+              >
+                Línea / Rayo (5 ft)
+              </button>
+              <label class="checkbox-field pad-inline">
+                <input type="checkbox" bind:checked={pinTemplates} />
+                <span>📌 Fijar plantilla al soltar</span>
+              </label>
+              {#if templates.length > 0}
+                <button class="btn danger-outline full" onclick={handleClearTemplates}>
+                  Quitar plantillas ({templates.length})
+                </button>
+              {/if}
+
+              <div class="panel-sep"></div>
+              <div class="panel-label">Dibujo y Texto</div>
+              <button
+                class="dropdown-item"
+                class:selected={tool === 'draw_free'}
+                onclick={() => selectTool('draw_free')}
+              >
+                Pincel libre
+              </button>
+              <button
+                class="dropdown-item"
+                class:selected={tool === 'draw_text'}
+                onclick={() => selectTool('draw_text')}
+              >
+                Texto en el mapa
+              </button>
+              <div class="draw-opts-row">
+                <input type="color" class="color-picker" bind:value={drawColor} title="Color de trazo/texto" />
+                {#if isGm}
+                  <select bind:value={drawLayer}>
+                    <option value="tokens">Visible</option>
+                    <option value="gm">Nota DM</option>
+                  </select>
+                {/if}
+              </div>
+              {#if drawings.length > 0}
+                <button class="btn danger-outline full" onclick={handleClearDrawings}>
+                  Borrar dibujos ({drawings.length})
+                </button>
+              {/if}
+            </div>
+          {/if}
+        </div>
+
+        <!-- Menú: Mesa (Tokens, Crear PJ, Bestiario, Escenografía, Botín) -->
+        <div class="dropdown">
+          <button
+            class="menu-trigger"
+            class:open={openMenu === 'table'}
+            onclick={() => toggleMenu('table')}
+          >
+            Mesa <span class="caret">▾</span>
+          </button>
+          {#if openMenu === 'table'}
+            <div class="dropdown-panel form-panel">
+              <div class="panel-label">Módulos de Partida</div>
+              <button
+                class="dropdown-item"
+                onclick={() => {
+                  openMenu = null;
+                  showCharCreator = true;
+                }}
+                disabled={status !== 'connected'}
+              >
+                ✨ Asistente Crear PJ (5e)
+              </button>
+              <button
+                class="dropdown-item"
+                onclick={() => {
+                  openMenu = null;
+                  showBestiary = true;
+                }}
+                disabled={status !== 'connected'}
+              >
+                🐉 Bestiario y Encuentros ({bestiary.length})
+              </button>
+              <button
+                class="dropdown-item"
+                onclick={() => {
+                  openMenu = null;
+                  showAssetsProps = true;
+                }}
+                disabled={status !== 'connected'}
+              >
+                🌲 Escenografía y Galería ({props.length})
+              </button>
+              <button
+                class="dropdown-item"
+                onclick={() => {
+                  openMenu = null;
+                  showLoot = true;
+                }}
+                disabled={status !== 'connected'}
+              >
+                💰 Botín y Tienda
+              </button>
+
+              <div class="panel-sep"></div>
+              <div class="panel-label">Nuevo Token rápido</div>
+              <div class="field">
+                <span>Nombre</span>
+                <input
+                  type="text"
+                  placeholder="Ej. Orco"
+                  bind:value={newTokenLabel}
+                  disabled={status !== 'connected'}
+                />
+              </div>
+              <div class="field-row">
+                <label class="field">
+                  <span>Color</span>
+                  <input
+                    type="color"
+                    class="color-picker"
+                    bind:value={newTokenColor}
+                    disabled={status !== 'connected'}
+                  />
+                </label>
+                <label class="field">
+                  <span>Tamaño</span>
+                  <select bind:value={newTokenSize} disabled={status !== 'connected'}>
+                    <option value={1}>1x1 (Mediano)</option>
+                    <option value={2}>2x2 (Grande)</option>
+                    <option value={3}>3x3 (Enorme)</option>
+                  </select>
+                </label>
+              </div>
+              <div class="field-row">
+                <label class="field half">
+                  <span>HP Máx</span>
+                  <input
+                    type="number"
+                    min="1"
+                    bind:value={newTokenHp}
+                    disabled={status !== 'connected'}
+                  />
+                </label>
+                <label class="field half">
+                  <span>CA</span>
+                  <input
+                    type="number"
+                    min="1"
+                    bind:value={newTokenAc}
+                    disabled={status !== 'connected'}
+                  />
+                </label>
+              </div>
+              {#if isGm}
+                <label class="field">
+                  <span>Capa</span>
+                  <select bind:value={newTokenLayer} disabled={status !== 'connected'}>
+                    <option value="tokens">Jugadores (Visible)</option>
+                    <option value="gm">Capa DM (Oculta)</option>
+                  </select>
+                </label>
+              {/if}
+              <div class="field">
+                <span>Imagen / Avatar (opcional)</span>
+                <input
+                  type="file"
+                  accept="image/*"
+                  class="hidden-file"
+                  bind:this={newTokenAvatarInputEl}
+                  onchange={handleNewTokenAvatarChange}
+                />
+                <div class="avatar-upload-row">
+                  {#if newTokenAvatar}
+                    <img src={newTokenAvatar} alt="Avatar" class="preview-avatar" />
+                  {/if}
+                  <button
+                    class="btn secondary full"
+                    onclick={() => newTokenAvatarInputEl?.click()}
+                    disabled={status !== 'connected'}
+                  >
+                    {newTokenAvatar ? 'Cambiar imagen' : 'Elegir imagen...'}
+                  </button>
+                </div>
+              </div>
+              <button
+                class="btn primary full"
+                onclick={handleAddToken}
+                disabled={status !== 'connected'}
+              >
+                + Añadir Token-Ficha
+              </button>
+
+              {#if selectedToken}
+                <div class="panel-sep"></div>
+                <div class="panel-label">Seleccionado: {selectedToken.label}</div>
+                {#if isGm}
+                  <label class="field">
+                    <span>Propietario (permisos y visión)</span>
+                    <select
+                      value={selectedToken.owner ?? ''}
+                      onchange={(e) => {
+                        const val = (e.currentTarget as HTMLSelectElement).value;
+                        socket.send({
+                          type: 'update_token',
+                          id: selectedToken.id,
+                          owner: val ? val : null,
+                        });
+                      }}
+                    >
+                      <option value="">Todos (libre)</option>
+                      <option value="__GM__">Solo DM</option>
+                      {#each roomUsers.filter((u) => !u.is_gm) as u (u.user_id)}
+                        <option value={u.user_name}>{u.user_name}</option>
+                      {/each}
+                    </select>
+                  </label>
+                {/if}
+                <button class="btn danger full" onclick={handleDeleteSelected}>
+                  Eliminar token
+                </button>
+              {/if}
+            </div>
+          {/if}
+        </div>
+
+        <!-- Menú: Mapa / Tablero -->
+        <div class="dropdown">
+          <button
+            class="menu-trigger"
+            class:open={openMenu === 'map'}
+            onclick={() => toggleMenu('map')}
+          >
+            Tablero <span class="caret">▾</span>
+          </button>
+          {#if openMenu === 'map'}
+            <div class="dropdown-panel form-panel">
+              <div class="panel-label">Imagen del mapa</div>
+              <div class="field">
+                <span>Desde URL</span>
+                <input
+                  type="text"
+                  placeholder="https://..."
+                  bind:value={mapInput}
+                  disabled={status !== 'connected'}
+                />
+              </div>
+              <button
+                class="btn secondary full"
+                onclick={handleSetMapUrl}
+                disabled={status !== 'connected'}
+              >
+                Cargar URL
+              </button>
+
+              <div class="panel-sep"></div>
+
+              <input
+                type="file"
+                accept="image/*"
+                class="hidden-file"
+                bind:this={fileInputEl}
+                onchange={handleMapFileChange}
+              />
+              <button
+                class="btn primary full"
+                onclick={() => fileInputEl?.click()}
+                disabled={status !== 'connected'}
+              >
+                Subir desde carpeta...
+              </button>
+
+              <input
+                type="file"
+                accept=".dd2vtt,.uvtt,application/json"
+                class="hidden-file"
+                bind:this={uvttFileInputEl}
+                onchange={handleUvttFileChange}
+              />
+              <button
+                class="btn secondary full"
+                onclick={() => uvttFileInputEl?.click()}
+                disabled={status !== 'connected'}
+                title="Importar imagen, rejilla y muros/puertas desde Dungeondraft / Universal VTT"
+              >
+                🗺️ Importar UVTT (.dd2vtt)
+              </button>
+
+              {#if mapUrl}
+                <button class="btn danger-outline full" onclick={handleClearMap}>
+                  Quitar mapa actual
+                </button>
+              {/if}
+
+              {#if isGm}
+                <button
+                  class="btn secondary full"
+                  onclick={handleFocusCameraAll}
+                  disabled={status !== 'connected'}
+                  title="Centrar la cámara de todos los jugadores en tu vista actual"
+                >
+                  📍 Centrar cámara de todos
+                </button>
+              {/if}
+
+              <div class="panel-sep"></div>
+              <div class="panel-label">Luz Ambiental</div>
+              <select
+                value={ambientLight}
+                onchange={(e) =>
+                  handleAmbientLightChange((e.target as HTMLSelectElement).value as AmbientLight)}
+                disabled={status !== 'connected'}
+              >
+                <option value="day">☀️ Día (Normal)</option>
+                <option value="dusk">🌅 Atardecer</option>
+                <option value="night">🌙 Noche</option>
+                <option value="pitch_black">🌑 Oscuridad total</option>
+              </select>
+
+              <div class="panel-sep"></div>
+              <div class="panel-label">Clima / Ambiente</div>
+              <select
+                value={weather}
+                onchange={(e) =>
+                  handleWeatherChange((e.target as HTMLSelectElement).value as WeatherType)}
+                disabled={status !== 'connected'}
+              >
+                <option value="none">Ninguno</option>
+                <option value="rain">Lluvia</option>
+                <option value="storm">⛈️ Tormenta (Relámpagos)</option>
+                <option value="wind">💨 Viento</option>
+                <option value="embers">Brasas / Fuego</option>
+                <option value="snow">Nieve</option>
+              </select>
+
+              <div class="panel-sep"></div>
+              <div class="panel-label">Calidad Gráfica</div>
+              <select
+                value={graphicsQuality}
+                onchange={(e) => {
+                  const q = (e.target as HTMLSelectElement).value as 'low' | 'medium' | 'high';
+                  graphicsQuality = q;
+                  try {
+                    localStorage.setItem('vtt_graphics_quality', q);
+                  } catch {
+                    // ignore
+                  }
+                }}
+              >
+                <option value="high">Alta (Retina / Full FX)</option>
+                <option value="medium">Media (Equilibrada)</option>
+                <option value="low">Baja (Ahorro GPU / Móvil)</option>
+              </select>
+
+              <div class="panel-sep"></div>
+              <div class="panel-label">Ajuste de Rejilla ({grid.size}px)</div>
+              <div class="field-row">
+                <label class="field half">
+                  <span>Tamaño px</span>
+                  <input
+                    type="number"
+                    min="20"
+                    max="150"
+                    value={grid.size}
+                    onchange={(e) =>
+                      handleGridUpdate({ size: Number((e.target as HTMLInputElement).value) || 50 })}
+                  />
+                </label>
+                <label class="field half">
+                  <span>Opacidad</span>
+                  <input
+                    type="number"
+                    min="0"
+                    max="1"
+                    step="0.1"
+                    value={grid.alpha}
+                    onchange={(e) =>
+                      handleGridUpdate({ alpha: Number((e.target as HTMLInputElement).value) })}
+                  />
+                </label>
+              </div>
+              <div class="field-row">
+                <label class="field half">
+                  <span>Offset X</span>
+                  <input
+                    type="number"
+                    value={grid.offset_x}
+                    onchange={(e) =>
+                      handleGridUpdate({
+                        offset_x: Number((e.target as HTMLInputElement).value) || 0,
+                      })}
+                  />
+                </label>
+                <label class="field half">
+                  <span>Offset Y</span>
+                  <input
+                    type="number"
+                    value={grid.offset_y}
+                    onchange={(e) =>
+                      handleGridUpdate({
+                        offset_y: Number((e.target as HTMLInputElement).value) || 0,
+                      })}
+                  />
+                </label>
+              </div>
+            </div>
+          {/if}
+        </div>
+
+        <!-- Menú: Niebla de Guerra -->
+        <div class="dropdown">
+          <button
+            class="menu-trigger"
+            class:open={openMenu === 'fog'}
+            class:active-tool={fogEnabled}
+            onclick={() => toggleMenu('fog')}
+          >
+            Niebla <span class="caret">▾</span>
+          </button>
+          {#if openMenu === 'fog'}
+            <div class="dropdown-panel form-panel">
+              <div class="panel-label">Niebla de Guerra</div>
+              <label class="checkbox-field">
+                <input
+                  type="checkbox"
+                  checked={fogEnabled}
+                  onchange={handleToggleFog}
+                  disabled={status !== 'connected'}
+                />
+                <span>Activar niebla en sala</span>
+              </label>
+              <label class="checkbox-field">
+                <input
+                  type="checkbox"
+                  checked={fogExplorer}
+                  onchange={handleToggleFogExplorer}
+                  disabled={status !== 'connected' || !fogEnabled}
+                />
+                <span>Memoria de exploración</span>
+              </label>
+
+              <div class="panel-sep"></div>
+
+              <button
+                class="btn secondary full"
+                onclick={() => selectTool('fog_reveal')}
+                disabled={status !== 'connected' || !fogEnabled}
+              >
+                Pincel revelador (arrastrar)
+              </button>
+              <button
+                class="btn primary full"
+                onclick={handleRevealAroundTokens}
+                disabled={status !== 'connected' || !fogEnabled}
+              >
+                Revelar alrededor de tokens
+              </button>
+              <button
+                class="btn danger-outline full"
+                onclick={handleResetFog}
+                disabled={status !== 'connected' || !fogEnabled}
+              >
+                Cubrir todo de nuevo
+              </button>
+
+              <div class="panel-sep"></div>
+              <div class="panel-label">Muros, Puertas y Ventanas ({walls.length})</div>
+              <button
+                class="btn secondary full"
+                onclick={() => selectTool('wall')}
+                disabled={status !== 'connected'}
+              >
+                Dibujar muro sólido
+              </button>
+              <button
+                class="btn secondary full"
+                onclick={() => selectTool('door')}
+                disabled={status !== 'connected'}
+              >
+                🚪 Dibujar puerta interactiva
+              </button>
+              <button
+                class="btn secondary full"
+                onclick={() => selectTool('window')}
+                disabled={status !== 'connected'}
+              >
+                🪟 Dibujar ventana (pasa luz)
+              </button>
+              {#if walls.length > 0}
+                <button
+                  class="btn danger-outline full"
+                  onclick={handleClearWalls}
+                  disabled={status !== 'connected'}
+                >
+                  Borrar barreras ({walls.length})
+                </button>
+              {/if}
+            </div>
+          {/if}
+        </div>
+
+        <!-- Menú: Escenas -->
+        <div class="dropdown">
+          <button
+            class="menu-trigger"
+            class:open={openMenu === 'scenes'}
+            onclick={() => toggleMenu('scenes')}
+          >
+            Escenas <span class="caret">▾</span>
+          </button>
+          {#if openMenu === 'scenes'}
+            <div class="dropdown-panel form-panel">
+              <div class="panel-label">Escenas de la sala</div>
+              <div class="scene-list">
+                {#each scenes as scene (scene.id)}
+                  <div class="scene-row" class:active={scene.id === activeSceneId}>
+                    <button
+                      class="scene-select"
+                      onclick={() => handleSwitchScene(scene.id)}
+                      disabled={status !== 'connected'}
+                    >
+                      {scene.name}
+                    </button>
+                    {#if scenes.length > 1}
+                      <button
+                        class="scene-del"
+                        onclick={() => handleDeleteScene(scene.id)}
+                        title="Eliminar escena"
+                      >
+                        ✕
+                      </button>
+                    {/if}
+                  </div>
+                {/each}
+              </div>
+              <div class="panel-sep"></div>
+              <div class="field">
+                <span>Nueva escena</span>
+                <input
+                  type="text"
+                  placeholder="Ej. Taberna, Mazmorra..."
+                  bind:value={newSceneName}
+                  disabled={status !== 'connected'}
+                />
+              </div>
+              <button
+                class="btn primary full"
+                onclick={handleCreateScene}
+                disabled={status !== 'connected'}
+              >
+                + Crear y cambiar
+              </button>
+            </div>
+          {/if}
+        </div>
+
+        <!-- Menú: Campaña y Sala -->
+        <div class="dropdown">
+          <button
+            class="menu-trigger"
+            class:open={openMenu === 'campaign'}
+            onclick={() => toggleMenu('campaign')}
+          >
+            Campaña <span class="caret">▾</span>
+          </button>
+          {#if openMenu === 'campaign'}
+            <div class="dropdown-panel form-panel">
+              <div class="panel-label">Recursos de Campaña</div>
+              <button
+                class="dropdown-item"
+                onclick={() => {
+                  openMenu = null;
+                  showJournal = true;
+                }}
+                disabled={status !== 'connected'}
+              >
+                📜 Diario y Handouts ({handouts.length})
+              </button>
+              <button
+                class="dropdown-item"
+                onclick={() => {
+                  openMenu = null;
+                  showCompendium = true;
+                }}
+              >
+                📚 Manuales y Compendio
+              </button>
+              <button
+                class="dropdown-item"
+                onclick={() => {
+                  openMenu = null;
+                  showCampaigns = true;
+                }}
+              >
+                🏰 Gestor de Campañas
+              </button>
+
+              <div class="panel-sep"></div>
+              <div class="panel-label">Conexión a mesa ({roomId})</div>
+              <label class="field">
+                <span>ID de Sala</span>
+                <input type="text" bind:value={roomId} disabled={status === 'connected'} />
+              </label>
+              <label class="field">
+                <span>Tu Nombre</span>
+                <input type="text" bind:value={userName} disabled={status === 'connected'} />
+              </label>
+              <label class="checkbox-field">
+                <input type="checkbox" bind:checked={isGm} disabled={status === 'connected'} />
+                <span>Modo DM (ver capa oculta)</span>
+              </label>
+              {#if isGm && status !== 'connected'}
+                <label class="field">
+                  <span>PIN de DM (si la campaña tiene)</span>
+                  <input type="password" bind:value={gmSecret} placeholder="Opcional" />
+                </label>
+              {/if}
+              {#if status === 'connected'}
+                <button class="btn danger full" onclick={handleDisconnect}>Desconectar</button>
+              {:else}
+                <button class="btn primary full" onclick={handleConnect}>Conectar</button>
+              {/if}
+            </div>
+          {/if}
+        </div>
+      </nav>
+    </div>
+
+    <div class="nav-right">
+      <button
+        class="menu-trigger"
+        class:active-tool={audioState.playing}
+        onclick={() => {
+          audioEngine.unlock();
+          showJukebox = true;
+        }}
+        title="Jukebox de música ambiental y efectos de sonido (SFX)"
+      >
+        {audioState.playing ? '🎵 Audio ●' : '🎵 Audio'}
+      </button>
+      <button
+        class="menu-trigger"
+        class:active-tool={view3D}
+        onclick={() => (view3D = !view3D)}
+        title="Alternar vista 2D cenital / 3D isométrica inclinable"
+      >
+        {view3D ? '🧊 3D Activo' : '🧊 3D'}
+      </button>
+      {#if isGm}
+        <button
+          class="menu-trigger"
+          class:active-tool={viewAsPlayer}
+          onclick={() => (viewAsPlayer = !viewAsPlayer)}
+          title="Alternar vista de jugador para probar niebla y capas ocultas"
+        >
+          {viewAsPlayer ? '👁️ Viendo como Jugador' : '👁️ Vista Jugador'}
+        </button>
+      {/if}
+      <button
+        class="menu-trigger"
+        onclick={() => (lightTheme = !lightTheme)}
+        title="Alternar tema claro / oscuro"
+      >
+        {lightTheme ? '🌙' : '☀️'}
+      </button>
+      <button class="menu-trigger" onclick={() => (showHelp = true)} title="Guía de funciones y controles">
+        ? Guía
+      </button>
+      <button
+        class="menu-trigger"
+        class:active-tool={sidebarCollapsed}
+        onclick={() => (sidebarCollapsed = !sidebarCollapsed)}
+        title={sidebarCollapsed ? 'Mostrar panel lateral' : 'Ocultar panel lateral'}
+      >
+        {sidebarCollapsed ? '◧' : '◨'}
+      </button>
+      {#if status === 'connected'}
+        <button class="btn-chip online" onclick={handleDisconnect}>Conectado</button>
+      {:else}
+        <button class="btn primary" onclick={handleConnect}>Conectar</button>
+      {/if}
+    </div>
+  </header>
+
+  <main class="workspace">
+    <section class="board-pane">
+      {#key graphicsQuality}
+      <VttBoard
+        sceneId={activeSceneId}
+        {tokens}
+        {mapUrl}
+        {grid}
+        {tool}
+        {pinTemplates}
+        {drawColor}
+        {drawLayer}
+        isGm={effectiveIsGm}
+        {userName}
+        {selectedTokenId}
+        {selectedTokenIds}
+        {activeTurnId}
+        {latestPing}
+        {fogEnabled}
+        {fogExplorer}
+        {fogResetSeq}
+        {fogReveals}
+        {walls}
+        {templates}
+        {drawings}
+        {props}
+        {pins}
+        {weather}
+        {ambientLight}
+        {view3D}
+        {tiltDeg}
+        {yawDeg}
+        {standees3D}
+        {graphicsQuality}
+        {cameraFocus}
+        onSelectToken={(id) => (selectedTokenId = id)}
+        onSelectTokens={(ids) => (selectedTokenIds = ids)}
+        onMoveToken={handleMoveToken}
+        onMoveTokens={handleMoveTokens}
+        onMoveProp={(moved) => socket.send({ type: 'update_prop', prop: moved })}
+        onClickPin={handleClickPin}
+        onRequestPin={(x, y) => {
+          pendingPinPos = { x, y };
+          pinTitleInput = '';
+          pinNotesInput = '';
+          pinHandoutId = '';
+        }}
+        onViewportCenterChange={(x, y, zoom) => {
+          viewportCenter = { x, y, zoom };
+        }}
+        onBlockedMove={handleBlockedMove}
+        onUnauthorizedDrag={handleUnauthorizedDrag}
+        onPingMap={handlePingMap}
+        onRevealFog={handleRevealFog}
+        onAddWall={handleAddWall}
+        onToggleDoor={handleToggleDoor}
+        onAddTemplate={handleAddTemplate}
+        onAddDrawing={handleAddDrawing}
+        onRequestTextDrawing={(x, y) => {
+          pendingTextPos = { x, y };
+          pendingTextInput = '';
+        }}
+        onMapError={handleMapError}
+      />
+      {/key}
+
+      {#if view3D}
+        <div class="cam3d-hud">
+          <div class="cam3d-row">
+            <span>🧊 Inclinación: {tiltDeg}°</span>
+            <input type="range" min="20" max="62" bind:value={tiltDeg} />
+          </div>
+          <div class="cam3d-row">
+            <button type="button" class="hud-btn" onclick={() => (yawDeg = (yawDeg - 45 + 360) % 360)}>
+              ↺ -45°
+            </button>
+            <button type="button" class="hud-btn" onclick={() => (yawDeg = 0)}>0°</button>
+            <button type="button" class="hud-btn" onclick={() => (yawDeg = (yawDeg + 45) % 360)}>
+              ↻ +45°
+            </button>
+          </div>
+          <label class="cam3d-check">
+            <input type="checkbox" bind:checked={standees3D} />
+            <span>Miniaturas verticales</span>
+          </label>
+          {#if selectedToken}
+            <button
+              type="button"
+              class="btn primary small full"
+              onclick={() => {
+                tiltDeg = 58;
+                cameraFocusSeq += 1;
+                cameraFocus = {
+                  id: cameraFocusSeq,
+                  x: selectedToken.x,
+                  y: selectedToken.y,
+                  zoom: 1.45,
+                };
+              }}
+            >
+              📷 Vista desde {selectedToken.label}
+            </button>
+          {/if}
+        </div>
+      {/if}
+
+      {#if pendingTextPos}
+        <form class="text-draw-popup" onsubmit={handleSubmitTextDrawing}>
+          <span>Texto en mapa:</span>
+          <input
+            type="text"
+            placeholder="Ej. Sala 1A, Trampa..."
+            bind:value={pendingTextInput}
+          />
+          <button type="submit" class="btn primary small">Colocar</button>
+          <button
+            type="button"
+            class="btn secondary small"
+            onclick={() => (pendingTextPos = null)}
+          >
+            ✕
+          </button>
+        </form>
+      {/if}
+
+      {#if pendingPinPos}
+        <form class="text-draw-popup pin-popup" onsubmit={handleSubmitPin}>
+          <strong>📍 Nuevo Pin en mapa</strong>
+          <input type="text" placeholder="Título (ej. Posada del Pony)" bind:value={pinTitleInput} />
+          <input type="text" placeholder="Nota breve (opcional)" bind:value={pinNotesInput} />
+          <select bind:value={pinHandoutId}>
+            <option value="">Sin Handout vinculado</option>
+            {#each handouts as h (h.id)}
+              <option value={h.id}>📜 {h.title}</option>
+            {/each}
+          </select>
+          <label class="pin-vis-check">
+            <input type="checkbox" bind:checked={pinVisiblePlayers} />
+            <span>Visible jugadores</span>
+          </label>
+          <button type="submit" class="btn primary small">Colocar</button>
+          <button type="button" class="btn secondary small" onclick={() => (pendingPinPos = null)}>
+            ✕
+          </button>
+        </form>
+      {/if}
+
+      {#if activePinPopup}
+        <div class="text-draw-popup pin-popup">
+          <strong>📍 {activePinPopup.title}</strong>
+          {#if activePinPopup.notes}
+            <span>{activePinPopup.notes}</span>
+          {/if}
+          {#if effectiveIsGm}
+            <button
+              type="button"
+              class="btn danger small"
+              onclick={() => {
+                if (activePinPopup) {
+                  socket.send({ type: 'remove_pin', id: activePinPopup.id });
+                  activePinPopup = null;
+                }
+              }}
+            >
+              🗑️ Quitar
+            </button>
+          {/if}
+          <button type="button" class="btn secondary small" onclick={() => (activePinPopup = null)}>
+            Cerrar
+          </button>
+        </div>
+      {/if}
+
+      <!-- Barra inferior contextual estilo Nivel20 al seleccionar token -->
+      {#if selectedToken}
+        <TokenActionBar
+          token={selectedToken}
+          connected={status === 'connected'}
+          hasMultiattack={selectedHasMultiattack}
+          availableConditions={AVAILABLE_CONDITIONS}
+          onAdjustHp={(delta) => adjustTokenHp(selectedToken, delta)}
+          onAddTempHp={(amt) => addSelectedTempHp(amt)}
+          onOpenSheet={() => (openSheetTokenId = selectedToken.id)}
+          onRollFormula={handleRollFormula}
+          onRollInitiative={(dexMod) => handleRollSheetInitiative(selectedToken, dexMod)}
+          onRollAction={(act) => rollActionQuick(selectedToken, act)}
+          onRollMultiattack={() => rollMultiattack(selectedToken)}
+          onCastSpell={(sp, consume) => handleCastSpellQuick(selectedToken, sp, consume)}
+          onToggleSpellSlot={(lvl, delta) => handleToggleSpellSlotQuick(selectedToken, lvl, delta)}
+          onRotate={(deg) => rotateSelectedToken(deg)}
+          onSetVisionAngle={(angle) => setSelectedVisionAngle(angle)}
+          onDuplicate={handleDuplicateSelected}
+          onUpdateAura={(rad, col) => updateSelectedAura(rad, col)}
+          onUploadAvatar={handleUploadAvatarFile}
+          onDelete={handleDeleteSelected}
+          onToggleCondition={(cond) => toggleTokenCondition(selectedToken, cond)}
+          onAddTimedEffect={(name, rounds) => handleAddTimedEffectQuick(selectedToken, name, rounds)}
+          onRemoveTimedEffect={(effId) => handleRemoveTimedEffect(selectedToken, effId)}
+        />
+      {:else}
+        <div class="hint">
+          Clic derecho: Mover cámara · Rueda: Zoom · Shift+Arrastrar: Caja múltiple · Ctrl+Arrastrar: Regla · Alt+Clic: Ping · Q/E: Rotar
+        </div>
+      {/if}
+    </section>
+
+    <aside class="sidebar" class:collapsed={sidebarCollapsed}>
+      <div class="sidebar-tabs">
+        <button
+          class="tab-btn"
+          class:active={sidebarTab === 'chat'}
+          onclick={() => (sidebarTab = 'chat')}
+        >
+          Chat y Dados
+        </button>
+        <button
+          class="tab-btn"
+          class:active={sidebarTab === 'combat'}
+          onclick={() => (sidebarTab = 'combat')}
+        >
+          Combate ({visibleTokens.length})
+        </button>
+      </div>
+
+      {#if sidebarTab === 'chat'}
+        <div class="chat-log">
+          {#each messages as entry}
+            {#if entry.roll}
+              <div class="dice-card" class:secret={entry.roll.secret}>
+                <div class="dice-card-header">
+                  <strong>{entry.sender}</strong>
+                  <span class="dice-formula">
+                    {entry.roll.formula}
+                    {#if entry.roll.secret}
+                      <span class="secret-tag">Secreto</span>
+                    {/if}
+                  </span>
+                </div>
+                <div class="dice-groups">
+                  {#each entry.roll.groups as group}
+                    <div class="dice-group">
+                      {#if group.sign < 0}<span class="sign">-</span>{/if}
+                      {#each group.rolls as die}
+                        <span
+                          class="die-pill"
+                          class:dropped={!die.kept}
+                          class:crit={!die.is_fate && die.kept && die.sides >= 4 && die.value === die.sides}
+                          class:fumble={!die.is_fate && die.kept && die.value === 1}
+                        >
+                          {die.is_fate ? formatFate(die.value) : die.value}
+                        </span>
+                      {/each}
+                    </div>
+                  {/each}
+                  {#if entry.roll.modifier !== 0}
+                    <span class="mod-pill">
+                      {entry.roll.modifier > 0 ? `+${entry.roll.modifier}` : entry.roll.modifier}
+                    </span>
+                  {/if}
+                </div>
+                <div class="dice-total">
+                  <span>Total</span>
+                  <strong>{entry.roll.total}</strong>
+                </div>
+              </div>
+            {:else}
+              <div class="msg" class:system={entry.system}>
+                <strong>{entry.sender}:</strong>
+                <span>{entry.text}</span>
+              </div>
+            {/if}
+          {/each}
+        </div>
+
+        <div class="macros-bar">
+          <div class="macros-head">
+            <span>Macros rápidas</span>
+            <button
+              type="button"
+              class="macro-add-toggle"
+              onclick={() => (showMacroForm = !showMacroForm)}
+              title="Crear o cerrar formulario de macro"
+            >
+              {showMacroForm ? 'Cerrar' : '+ Macro'}
+            </button>
+          </div>
+          {#if showMacroForm}
+            <form class="macro-form" onsubmit={addMacro}>
+              <input
+                type="text"
+                placeholder="Nombre (ej. Ataque)"
+                bind:value={newMacroName}
+                maxlength={24}
+              />
+              <input
+                type="text"
+                placeholder="Fórmula o texto (ej. 1d20+5)"
+                bind:value={newMacroCmd}
+                maxlength={80}
+              />
+              <button type="submit">Guardar</button>
+            </form>
+          {/if}
+          <div class="macros-list">
+            {#each macros as macro (macro.id)}
+              <div class="macro-chip">
+                <button
+                  type="button"
+                  class="macro-run"
+                  onclick={() => runMacro(macro)}
+                  disabled={status !== 'connected'}
+                  title={`Ejecutar: ${macro.command}`}
+                >
+                  ⚡ {macro.name}
+                </button>
+                <button
+                  type="button"
+                  class="macro-del"
+                  onclick={() => removeMacro(macro.id)}
+                  title="Eliminar macro"
+                >
+                  ×
+                </button>
+              </div>
+            {/each}
+          </div>
+        </div>
+
+        <div class="quick-dice">
+          <div class="quick-dice-header">
+            <span>Tirada rápida</span>
+            <label class="secret-toggle">
+              <input type="checkbox" bind:checked={secretRoll} />
+              <span>Secreta</span>
+            </label>
+          </div>
+          <div class="quick-dice-grid">
+            {#each quickRolls as q}
+              <button
+                class="dice-btn"
+                onclick={() => handleQuickRoll(q.formula)}
+                disabled={status !== 'connected'}
+                title={`Tirar ${q.formula}`}
+              >
+                {q.label}
+              </button>
+            {/each}
+          </div>
+        </div>
+
+        <form class="chat-form" onsubmit={handleSendChat}>
+          <input
+            type="text"
+            placeholder="Mensaje o /r 1d20+5..."
+            bind:value={chatInput}
+            disabled={status !== 'connected'}
+          />
+          <button type="submit" disabled={status !== 'connected'}>Enviar</button>
+        </form>
+      {:else}
+        <div class="combat-panel">
+          <div class="combat-header">
+            <span class="round-badge">Asalto {round}</span>
+            <div class="combat-actions">
+              <button
+                class="btn primary small"
+                onclick={handleNextTurn}
+                disabled={status !== 'connected'}
+              >
+                Siguiente turno ▶
+              </button>
+              <button
+                class="btn secondary small"
+                onclick={handleResetCombat}
+                disabled={status !== 'connected'}
+                title="Reiniciar asalto a 1"
+              >
+                ↺
+              </button>
+            </div>
+          </div>
+
+          <div class="combat-list">
+            {#each sortedCombatTokens as token (token.id)}
+              <div
+                class="combat-card"
+                class:active-turn={token.id === activeTurnId}
+                class:selected={token.id === selectedTokenId}
+                role="button"
+                tabindex="0"
+                onclick={() => (selectedTokenId = token.id)}
+                onkeydown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') selectedTokenId = token.id;
+                }}
+              >
+                <div class="combat-card-top">
+                  <div class="combat-init">
+                    <input
+                      type="number"
+                      class="init-input"
+                      placeholder="--"
+                      value={token.initiative ?? ''}
+                      onclick={(e) => e.stopPropagation()}
+                      onchange={(e) =>
+                        setTokenInitiative(token, (e.target as HTMLInputElement).value)}
+                      title="Iniciativa"
+                    />
+                    <button
+                      class="mini-dice"
+                      onclick={(e) => {
+                        e.stopPropagation();
+                        rollTokenInitiative(token);
+                      }}
+                      title="Tirar 1d20 iniciativa"
+                    >
+                      🎲
+                    </button>
+                  </div>
+
+                  <div class="combat-info">
+                    <div class="combat-name">
+                      {#if token.avatar}
+                        <img src={token.avatar} alt={token.label} class="mini-avatar" />
+                      {:else}
+                        <span class="mini-dot" style:background={token.color}></span>
+                      {/if}
+                      <strong>{token.label}</strong>
+                      {#if token.patrol_id}
+                        <span class="patrol-tag" title="Iniciativa de Patrulla compartida">Patrulla</span>
+                      {/if}
+                      {#if token.layer === 'gm'}
+                        <span class="gm-tag">DM</span>
+                      {/if}
+                    </div>
+                    <div class="combat-stats">
+                      <span>CA {token.ac}</span>
+                      <span>·</span>
+                      <span>
+                        HP {token.hp}/{token.max_hp}
+                        {#if (token.temp_hp ?? 0) > 0}
+                          <small class="temp-badge">+{token.temp_hp}</small>
+                        {/if}
+                      </span>
+                      {#if (token.timed_effects?.length ?? 0) > 0}
+                        <span>·</span>
+                        <span title={token.timed_effects?.map((e) => `${e.name} (${e.rounds_left}r)`).join(', ')}>
+                          ⏳ {token.timed_effects?.length}
+                        </span>
+                      {/if}
+                    </div>
+                  </div>
+                </div>
+
+                <div class="combat-hp-bar">
+                  <div
+                    class="combat-hp-fill"
+                    style:width={`${
+                      token.max_hp > 0
+                        ? Math.max(0, Math.min(100, (token.hp / token.max_hp) * 100))
+                        : 0
+                    }%`}
+                    class:warn={token.hp / token.max_hp <= 0.5 && token.hp / token.max_hp > 0.25}
+                    class:low={token.hp / token.max_hp <= 0.25}
+                  ></div>
+                </div>
+
+                <div class="combat-hp-controls">
+                  <button
+                    class="hp-btn"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      adjustTokenHp(token, -5);
+                    }}
+                  >
+                    -5
+                  </button>
+                  <button
+                    class="hp-btn"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      adjustTokenHp(token, -1);
+                    }}
+                  >
+                    -1
+                  </button>
+                  <button
+                    class="hp-btn"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      adjustTokenHp(token, 1);
+                    }}
+                  >
+                    +1
+                  </button>
+                  <button
+                    class="hp-btn"
+                    onclick={(e) => {
+                      e.stopPropagation();
+                      adjustTokenHp(token, 5);
+                    }}
+                  >
+                    +5
+                  </button>
+                </div>
+              </div>
+            {/each}
+          </div>
+
+          {#if isGm}
+            <div class="xp-award-box">
+              <div class="panel-label">⭐ Repartir Experiencia (PX)</div>
+              <div class="xp-award-row">
+                <input type="number" min="1" bind:value={awardXpAmount} title="PX por personaje" />
+                <input
+                  type="text"
+                  bind:value={awardXpReason}
+                  placeholder="Motivo (ej. Misión)"
+                />
+                <button
+                  class="btn primary small"
+                  onclick={handleAwardXp}
+                  disabled={status !== 'connected'}
+                >
+                  Dar PX
+                </button>
+              </div>
+            </div>
+          {/if}
+        </div>
+      {/if}
+    </aside>
+  </main>
+  {/if}
+</div>
+
+{#if sheetToken}
+  <CharacterSheetModal
+    token={sheetToken}
+    onClose={() => (openSheetTokenId = null)}
+    onSave={(updates) => handleSaveSheet(sheetToken.id, updates)}
+    onRollFormula={handleRollFormula}
+    onRollInitiative={handleRollSheetInitiative}
+    onChatNotice={handleChatNotice}
+  />
+{/if}
+
+{#if showCharCreator}
+  <CharacterCreatorModal
+    {isGm}
+    gridSize={grid.size}
+    {compendium}
+    onClose={() => (showCharCreator = false)}
+    onCreateCharacter={handleCreateCharacterWizard}
+  />
+{/if}
+
+{#if showCompendium}
+  <CompendiumModal
+    {isGm}
+    onClose={() => (showCompendium = false)}
+    onCompendiumChanged={fetchCompendium}
+    onSendToChat={(title, text) => handleChatNotice('Compendio', `📖 ${title}: ${text}`)}
+  />
+{/if}
+
+{#if showHelp}
+  <HelpModal onClose={() => (showHelp = false)} />
+{/if}
+
+{#if showBestiary}
+  <BestiaryModal
+    {bestiary}
+    {isGm}
+    onClose={() => (showBestiary = false)}
+    onSaveMonster={handleSaveMonster}
+    onDeleteMonster={handleDeleteMonster}
+    onSpawnEncounter={handleSpawnEncounter}
+  />
+{/if}
+
+{#if showJournal}
+  <JournalModal
+    {handouts}
+    {isGm}
+    connected={status === 'connected'}
+    onClose={() => (showJournal = false)}
+    onUpsert={handleUpsertHandout}
+    onDelete={handleDeleteHandout}
+    onShowToPlayers={handleShowHandoutToPlayers}
+  />
+{/if}
+
+{#if showCampaigns}
+  <CampaignsModal
+    currentCampaign={campaign}
+    users={roomUsers}
+    {isGm}
+    connected={status === 'connected'}
+    onClose={() => (showCampaigns = false)}
+    onSelectCampaign={handleSelectCampaign}
+    onUpdateCampaign={handleUpdateCampaign}
+  />
+{/if}
+
+{#if showAssetsProps}
+  <AssetsPropsModal
+    propsList={props}
+    isGm={effectiveIsGm}
+    connected={status === 'connected'}
+    gridSize={grid.size}
+    {viewportCenter}
+    onClose={() => (showAssetsProps = false)}
+    onAddProp={(p) => socket.send({ type: 'add_prop', prop: p })}
+    onUpdateProp={(p) => socket.send({ type: 'update_prop', prop: p })}
+    onRemoveProp={(id) => socket.send({ type: 'remove_prop', id })}
+    onClearProps={() => socket.send({ type: 'clear_props' })}
+    onUseAssetAsMap={(url) => socket.send({ type: 'set_map', url })}
+    onUseAssetAsToken={(name, url) =>
+      socket.send({
+        type: 'add_token',
+        label: name,
+        color: '#3b82f6',
+        size: 1,
+        layer: 'tokens',
+        x: viewportCenter.x,
+        y: viewportCenter.y,
+        hp: 15,
+        max_hp: 15,
+        ac: 12,
+        avatar: url,
+      })}
+  />
+{/if}
+
+{#if showLoot}
+  <LootModal
+    {tokens}
+    isGm={effectiveIsGm}
+    connected={status === 'connected'}
+    onClose={() => (showLoot = false)}
+    onGrantLoot={(payload) => socket.send({ type: 'grant_loot', ...payload })}
+    onBuyItem={(tokenId, name, priceGp, weight) =>
+      socket.send({ type: 'buy_shop_item', token_id: tokenId, name, price_gp: priceGp, weight })}
+  />
+{/if}
+
+{#if showJukebox}
+  <JukeboxModal
+    {audioState}
+    volume={audioVolume}
+    muted={audioMuted}
+    isGm={effectiveIsGm}
+    connected={status === 'connected'}
+    onClose={() => (showJukebox = false)}
+    onVolumeChange={handleAudioVolumeChange}
+    onToggleMute={handleAudioToggleMute}
+    onSetAudio={(track, customUrl, playing) =>
+      socket.send({ type: 'set_audio', track, custom_url: customUrl, playing })}
+    onPlaySfx={(sfx) => {
+      audioEngine.unlock();
+      socket.send({ type: 'play_sfx', sfx });
+    }}
+  />
+{/if}
+
+{#if presentedHandout}
+  <div
+    class="presented-backdrop"
+    role="presentation"
+    onclick={() => (presentedHandout = null)}
+  >
+    <div
+      class="presented-card"
+      role="dialog"
+      aria-modal="true"
+      tabindex="-1"
+      onclick={(e) => e.stopPropagation()}
+      onkeydown={(e) => {
+        if (e.key === 'Escape') presentedHandout = null;
+      }}
+    >
+      <div class="presented-head">
+        <div>
+          <span class="presented-folder">📜 {presentedHandout.folder || 'Handout'}</span>
+          <h3>{presentedHandout.title}</h3>
+        </div>
+        <button class="btn secondary" onclick={() => (presentedHandout = null)}>Cerrar</button>
+      </div>
+      {#if presentedHandout.image_url}
+        <div class="presented-img-wrap">
+          <img src={presentedHandout.image_url} alt={presentedHandout.title} />
+        </div>
+      {/if}
+      {#if presentedHandout.content.trim()}
+        <p class="presented-text">{presentedHandout.content}</p>
+      {/if}
+    </div>
+  </div>
+{/if}
+
+<style>
+  .layout {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    width: 100%;
+    overflow: hidden;
+  }
+
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 0.45rem 0.85rem;
+    background: #0f172a;
+    border-bottom: 1px solid #1e293b;
+    gap: 1rem;
+    position: relative;
+    z-index: 20;
+  }
+
+  .nav-left {
+    display: flex;
+    align-items: center;
+    gap: 1rem;
+  }
+
+  .nav-right {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    white-space: nowrap;
+  }
+
+  .dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+    background: #ef4444;
+  }
+  .dot.connecting {
+    background: #f59e0b;
+  }
+  .dot.online {
+    background: #22c55e;
+  }
+
+  .gm-badge {
+    font-size: 0.68rem;
+    font-weight: 700;
+    padding: 0.1rem 0.35rem;
+    border-radius: 4px;
+    background: #7e22ce;
+    color: #f3e8ff;
+  }
+
+  .ping {
+    font-size: 0.72rem;
+    color: #38bdf8;
+    font-family: monospace;
+  }
+
+  .menu-bar {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+  }
+
+  .dropdown {
+    position: relative;
+  }
+
+  .menu-trigger {
+    background: #1e293b;
+    color: #e2e8f0;
+    border: 1px solid #334155;
+    padding: 0.32rem 0.65rem;
+    border-radius: 6px;
+    font-size: 0.82rem;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    white-space: nowrap;
+  }
+  .menu-trigger:hover,
+  .menu-trigger.open {
+    background: #334155;
+    border-color: #475569;
+  }
+  .menu-trigger.active-tool {
+    background: #1d4ed8;
+    border-color: #3b82f6;
+    color: #ffffff;
+  }
+
+  .caret {
+    font-size: 0.7rem;
+    opacity: 0.8;
+  }
+
+  .dropdown-panel {
+    position: absolute;
+    top: calc(100% + 6px);
+    left: 0;
+    background: #0f172a;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    box-shadow: 0 10px 25px rgba(0, 0, 0, 0.55);
+    z-index: 50;
+  }
+
+  .list-panel {
+    min-width: 195px;
+    padding: 0.35rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.2rem;
+  }
+
+  .form-panel {
+    width: 245px;
+    padding: 0.75rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+  }
+
+  .dropdown-item {
+    background: transparent;
+    color: #e2e8f0;
+    border: none;
+    text-align: left;
+    padding: 0.45rem 0.65rem;
+    border-radius: 5px;
+    font-size: 0.82rem;
+    cursor: pointer;
+  }
+  .dropdown-item:hover {
+    background: #1e293b;
+  }
+  .dropdown-item.selected {
+    background: #2563eb;
+    color: white;
+    font-weight: 600;
+  }
+
+  .panel-label {
+    font-size: 0.72rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #94a3b8;
+    padding: 0.15rem 0.2rem;
+  }
+
+  .panel-sep {
+    height: 1px;
+    background: #1e293b;
+    margin: 0.2rem 0;
+  }
+
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    font-size: 0.78rem;
+    color: #cbd5e1;
+  }
+
+  .field.half {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .checkbox-field {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    font-size: 0.8rem;
+    color: #cbd5e1;
+    cursor: pointer;
+  }
+
+  .field-row {
+    display: flex;
+    gap: 0.5rem;
+    align-items: flex-end;
+  }
+  .field-row .field:last-child {
+    flex: 1;
+  }
+
+  input[type='text'],
+  input[type='number'],
+  select {
+    background: #1e293b;
+    border: 1px solid #334155;
+    color: #f8fafc;
+    padding: 0.35rem 0.55rem;
+    border-radius: 6px;
+    font-size: 0.82rem;
+    width: 100%;
+  }
+
+  .color-picker {
+    padding: 0;
+    width: 36px;
+    height: 30px;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    background: transparent;
+    cursor: pointer;
+  }
+
+  .hidden-file {
+    display: none;
+  }
+
+  .btn,
+  .btn-chip {
+    padding: 0.35rem 0.75rem;
+    border: 1px solid transparent;
+    border-radius: 6px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    cursor: pointer;
+    color: white;
+  }
+  .btn.small {
+    padding: 0.28rem 0.55rem;
+    font-size: 0.75rem;
+  }
+  .btn.full {
+    width: 100%;
+  }
+  .btn.primary {
+    background: #2563eb;
+  }
+  .btn.primary:hover:not(:disabled) {
+    background: #1d4ed8;
+  }
+  .btn.secondary {
+    background: #334155;
+  }
+  .btn.secondary:hover:not(:disabled) {
+    background: #475569;
+  }
+  .btn.danger {
+    background: #dc2626;
+  }
+  .btn.danger:hover:not(:disabled) {
+    background: #b91c1c;
+  }
+  .btn.danger-outline {
+    background: transparent;
+    border-color: #ef4444;
+    color: #fca5a5;
+  }
+  .btn-chip.online {
+    background: #14532d;
+    border-color: #22c55e;
+    color: #86efac;
+  }
+  .btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .workspace {
+    display: flex;
+    flex: 1;
+    min-height: 0;
+    min-width: 0;
+    overflow: hidden;
+  }
+
+  .board-pane {
+    flex: 1;
+    min-width: 0;
+    min-height: 0;
+    position: relative;
+    overflow: hidden;
+  }
+
+  .hint {
+    position: absolute;
+    bottom: 0.75rem;
+    left: 0.75rem;
+    background: rgba(15, 23, 42, 0.85);
+    border: 1px solid #334155;
+    padding: 0.35rem 0.7rem;
+    border-radius: 6px;
+    font-size: 0.76rem;
+    color: #94a3b8;
+    pointer-events: none;
+  }
+
+  .btn-back-hub {
+    background: #1e3a8a;
+    border-color: #3b82f6;
+    color: #dbeafe;
+    font-weight: 600;
+  }
+  .btn-back-hub:hover {
+    background: #1d4ed8;
+  }
+  .layout.light-theme .btn-back-hub {
+    background: #dbeafe;
+    border-color: #93c5fd;
+    color: #1e40af;
+  }
+
+  .sidebar {
+    width: 320px;
+    background: #0f172a;
+    border-left: 1px solid #1e293b;
+    display: flex;
+    flex-direction: column;
+    transition: width 0.15s ease;
+  }
+  .sidebar.collapsed {
+    display: none;
+  }
+
+  .sidebar-tabs {
+    display: flex;
+    border-bottom: 1px solid #1e293b;
+  }
+
+  .tab-btn {
+    flex: 1;
+    background: transparent;
+    border: none;
+    color: #94a3b8;
+    padding: 0.65rem 0.5rem;
+    font-size: 0.82rem;
+    font-weight: 600;
+    cursor: pointer;
+    border-bottom: 2px solid transparent;
+  }
+  .tab-btn.active {
+    color: #f8fafc;
+    border-bottom-color: #3b82f6;
+    background: #111c33;
+  }
+
+  .chat-log {
+    flex: 1;
+    padding: 0.75rem;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 0.55rem;
+    font-size: 0.85rem;
+  }
+
+  .msg {
+    line-height: 1.35;
+    word-break: break-word;
+  }
+  .msg.system {
+    color: #94a3b8;
+    font-style: italic;
+  }
+
+  .dice-card {
+    background: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 0.55rem 0.65rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+  }
+  .dice-card.secret {
+    border-color: #7e22ce;
+    background: #1e1633;
+  }
+
+  .dice-card-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 0.78rem;
+  }
+
+  .dice-formula {
+    color: #94a3b8;
+    font-family: monospace;
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+  }
+
+  .secret-tag {
+    background: #7e22ce;
+    color: #f3e8ff;
+    font-family: system-ui, sans-serif;
+    font-size: 0.65rem;
+    padding: 0.08rem 0.3rem;
+    border-radius: 4px;
+  }
+
+  .dice-groups {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.35rem;
+  }
+
+  .dice-group {
+    display: flex;
+    align-items: center;
+    gap: 0.25rem;
+  }
+
+  .die-pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 24px;
+    height: 24px;
+    padding: 0 0.3rem;
+    border-radius: 5px;
+    background: #0f172a;
+    border: 1px solid #475569;
+    font-weight: 700;
+    font-size: 0.8rem;
+  }
+  .die-pill.crit {
+    border-color: #22c55e;
+    color: #4ade80;
+    background: rgba(34, 197, 94, 0.12);
+  }
+  .die-pill.fumble {
+    border-color: #ef4444;
+    color: #f87171;
+    background: rgba(239, 68, 68, 0.12);
+  }
+  .die-pill.dropped {
+    opacity: 0.45;
+    text-decoration: line-through;
+  }
+
+  .mod-pill {
+    font-size: 0.78rem;
+    color: #cbd5e1;
+    font-family: monospace;
+  }
+
+  .dice-total {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    border-top: 1px solid #334155;
+    padding-top: 0.3rem;
+    font-size: 0.82rem;
+  }
+  .dice-total strong {
+    font-size: 1.05rem;
+    color: #38bdf8;
+  }
+
+  .quick-dice {
+    border-top: 1px solid #1e293b;
+    padding: 0.5rem 0.75rem;
+    background: #0b1120;
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+  }
+
+  .quick-dice-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 0.72rem;
+    color: #94a3b8;
+    text-transform: uppercase;
+  }
+
+  .secret-toggle {
+    display: flex;
+    align-items: center;
+    gap: 0.3rem;
+    text-transform: none;
+    cursor: pointer;
+    color: #cbd5e1;
+  }
+
+  .quick-dice-grid {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 0.3rem;
+  }
+
+  .dice-btn {
+    background: #1e293b;
+    color: #e2e8f0;
+    border: 1px solid #334155;
+    border-radius: 5px;
+    padding: 0.28rem 0.2rem;
+    font-size: 0.75rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .dice-btn:hover:not(:disabled) {
+    background: #2563eb;
+    border-color: #3b82f6;
+    color: white;
+  }
+  .dice-btn:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  .chat-form {
+    display: flex;
+    padding: 0.65rem 0.75rem;
+    gap: 0.5rem;
+    border-top: 1px solid #1e293b;
+  }
+
+  .chat-form input {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .chat-form button {
+    background: #2563eb;
+    color: white;
+    border: none;
+    border-radius: 6px;
+    padding: 0.4rem 0.8rem;
+    cursor: pointer;
+  }
+  .chat-form button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .combat-panel {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+
+  .combat-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    padding: 0.65rem 0.75rem;
+    border-bottom: 1px solid #1e293b;
+    background: #0b1120;
+  }
+
+  .round-badge {
+    font-weight: 700;
+    font-size: 0.85rem;
+    color: #38bdf8;
+  }
+
+  .combat-actions {
+    display: flex;
+    gap: 0.35rem;
+  }
+
+  .combat-list {
+    flex: 1;
+    overflow-y: auto;
+    padding: 0.65rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+  }
+
+  .combat-card {
+    background: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 0.55rem 0.65rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    cursor: pointer;
+  }
+  .combat-card.selected {
+    border-color: #facc15;
+  }
+  .combat-card.active-turn {
+    border-color: #22d3ee;
+    box-shadow: 0 0 0 1px #22d3ee;
+    background: #13253a;
+  }
+
+  .combat-card-top {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+  }
+
+  .combat-init {
+    display: flex;
+    align-items: center;
+    gap: 0.25rem;
+  }
+
+  .init-input {
+    width: 44px !important;
+    text-align: center;
+    padding: 0.25rem !important;
+    font-weight: 700;
+  }
+
+  .mini-dice {
+    background: #0f172a;
+    border: 1px solid #334155;
+    border-radius: 5px;
+    padding: 0.2rem 0.3rem;
+    cursor: pointer;
+    font-size: 0.78rem;
+  }
+  .mini-dice:hover {
+    background: #334155;
+  }
+
+  .combat-info {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .combat-name {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-size: 0.85rem;
+  }
+  .combat-name strong {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  .mini-avatar {
+    width: 18px;
+    height: 18px;
+    border-radius: 50%;
+    object-fit: cover;
+  }
+
+  .mini-dot {
+    width: 12px;
+    height: 12px;
+    border-radius: 50%;
+    flex-shrink: 0;
+  }
+
+  .gm-tag {
+    font-size: 0.65rem;
+    background: #7e22ce;
+    color: #f3e8ff;
+    padding: 0.05rem 0.25rem;
+    border-radius: 3px;
+  }
+
+  .combat-stats {
+    display: flex;
+    gap: 0.35rem;
+    font-size: 0.74rem;
+    color: #94a3b8;
+  }
+
+  .combat-hp-bar {
+    height: 5px;
+    background: #0f172a;
+    border-radius: 3px;
+    overflow: hidden;
+  }
+
+  .combat-hp-fill {
+    height: 100%;
+    background: #22c55e;
+    transition: width 0.2s ease;
+  }
+  .combat-hp-fill.warn {
+    background: #f59e0b;
+  }
+  .combat-hp-fill.low {
+    background: #ef4444;
+  }
+
+  .combat-hp-controls {
+    display: flex;
+    gap: 0.3rem;
+  }
+
+  .hp-btn {
+    flex: 1;
+    background: #0f172a;
+    border: 1px solid #334155;
+    color: #cbd5e1;
+    border-radius: 4px;
+    padding: 0.18rem;
+    font-size: 0.72rem;
+    cursor: pointer;
+  }
+  .hp-btn:hover {
+    background: #334155;
+    color: white;
+  }
+
+  .scene-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    max-height: 180px;
+    overflow-y: auto;
+  }
+
+  .scene-row {
+    display: flex;
+    align-items: center;
+    gap: 0.25rem;
+    background: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 0.15rem;
+  }
+  .scene-row.active {
+    border-color: #3b82f6;
+    background: #1d4ed8;
+  }
+
+  .scene-select {
+    flex: 1;
+    background: transparent;
+    border: none;
+    color: #f8fafc;
+    text-align: left;
+    padding: 0.3rem 0.45rem;
+    font-size: 0.8rem;
+    cursor: pointer;
+  }
+
+  .scene-del {
+    background: transparent;
+    border: none;
+    color: #fca5a5;
+    cursor: pointer;
+    padding: 0.25rem 0.4rem;
+    font-size: 0.75rem;
+  }
+  .scene-del:hover {
+    color: #ef4444;
+  }
+
+  .avatar-upload-row {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+  }
+
+  .preview-avatar {
+    width: 30px;
+    height: 30px;
+    border-radius: 50%;
+    object-fit: cover;
+    border: 1px solid #475569;
+    flex-shrink: 0;
+  }
+
+  .patrol-tag {
+    font-size: 0.63rem;
+    background: #0e7490;
+    color: #cffafe;
+    padding: 0.05rem 0.28rem;
+    border-radius: 3px;
+  }
+
+  .pad-inline {
+    padding: 0.25rem 0.45rem;
+  }
+
+  .draw-opts-row {
+    display: flex;
+    gap: 0.4rem;
+    padding: 0.2rem 0.4rem;
+    align-items: center;
+  }
+
+  .text-draw-popup {
+    position: absolute;
+    top: 1rem;
+    left: 50%;
+    transform: translateX(-50%);
+    background: #0f172a;
+    border: 1px solid #3b82f6;
+    border-radius: 8px;
+    padding: 0.5rem 0.75rem;
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.7);
+    z-index: 30;
+    font-size: 0.8rem;
+  }
+  .text-draw-popup input {
+    width: 190px;
+  }
+
+  .presented-backdrop {
+    position: fixed;
+    inset: 0;
+    background: rgba(2, 6, 23, 0.82);
+    backdrop-filter: blur(5px);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 70;
+    padding: 1rem;
+  }
+
+  .presented-card {
+    width: min(680px, 100%);
+    max-height: 88vh;
+    overflow-y: auto;
+    background: #0f172a;
+    border: 1px solid #14b8a6;
+    border-radius: 14px;
+    padding: 1.15rem;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, 0.75);
+    display: flex;
+    flex-direction: column;
+    gap: 0.9rem;
+  }
+
+  .presented-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 0.75rem;
+  }
+
+  .presented-folder {
+    font-size: 0.72rem;
+    color: #5eead4;
+  }
+
+  .presented-head h3 {
+    margin: 0.2rem 0 0;
+    font-size: 1.15rem;
+    color: #f8fafc;
+  }
+
+  .presented-img-wrap {
+    display: flex;
+    justify-content: center;
+    background: #020617;
+    border: 1px solid #1e293b;
+    border-radius: 10px;
+    padding: 0.5rem;
+  }
+
+  .presented-img-wrap img {
+    max-width: 100%;
+    max-height: 400px;
+    object-fit: contain;
+    border-radius: 6px;
+  }
+
+  .presented-text {
+    margin: 0;
+    white-space: pre-wrap;
+    line-height: 1.55;
+    font-size: 0.92rem;
+    color: #e2e8f0;
+  }
+
+  .xp-award-box {
+    border-top: 1px solid #1e293b;
+    padding: 0.55rem 0.65rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.4rem;
+    background: #0b1120;
+  }
+  .xp-award-row {
+    display: flex;
+    gap: 0.35rem;
+    align-items: center;
+  }
+  .xp-award-row input[type='number'] {
+    width: 68px;
+  }
+  .xp-award-row input[type='text'] {
+    flex: 1;
+    min-width: 0;
+  }
+
+  /* Tema claro opcional */
+  .layout.light-theme {
+    background: #f1f5f9;
+    color: #0f172a;
+  }
+  .layout.light-theme .topbar,
+  .layout.light-theme .sidebar,
+  .layout.light-theme .xp-award-box {
+    background: #ffffff;
+    border-color: #cbd5e1;
+    color: #0f172a;
+  }
+  .layout.light-theme .menu-trigger,
+  .layout.light-theme .dropdown-panel,
+  .layout.light-theme .combat-card {
+    background: #f8fafc;
+    border-color: #cbd5e1;
+    color: #0f172a;
+  }
+  .layout.light-theme input,
+  .layout.light-theme select {
+    background: #ffffff;
+    color: #0f172a;
+    border-color: #94a3b8;
+  }
+  .pin-popup {
+    flex-wrap: wrap;
+    max-width: min(740px, 92vw);
+  }
+  .pin-vis-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    font-size: 0.74rem;
+  }
+  .cam3d-hud {
+    position: absolute;
+    top: 0.75rem;
+    right: 0.75rem;
+    background: rgba(15, 23, 42, 0.9);
+    border: 1px solid #334155;
+    border-radius: 10px;
+    padding: 0.55rem 0.7rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    z-index: 25;
+    width: 210px;
+    font-size: 0.74rem;
+    backdrop-filter: blur(4px);
+    box-shadow: 0 10px 25px rgba(0, 0, 0, 0.55);
+  }
+  .cam3d-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.35rem;
+  }
+  .cam3d-row input[type='range'] {
+    width: 96px;
+  }
+  .cam3d-check {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    cursor: pointer;
+  }
+
+  .macros-bar {
+    border-top: 1px solid #1e293b;
+    padding: 0.45rem 0.75rem;
+    background: #0c1426;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+  }
+  .macros-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 0.7rem;
+    color: #94a3b8;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+  }
+  .macro-add-toggle {
+    background: #1e293b;
+    border: 1px solid #334155;
+    color: #cbd5e1;
+    border-radius: 5px;
+    padding: 0.15rem 0.45rem;
+    font-size: 0.7rem;
+    cursor: pointer;
+  }
+  .macro-form {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    background: #0f172a;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 0.4rem;
+  }
+  .macro-form input {
+    background: #020617;
+    border: 1px solid #334155;
+    color: #e2e8f0;
+    border-radius: 4px;
+    padding: 0.25rem 0.4rem;
+    font-size: 0.75rem;
+  }
+  .macro-form button {
+    background: #2563eb;
+    border: none;
+    color: #fff;
+    border-radius: 4px;
+    padding: 0.25rem 0.5rem;
+    font-size: 0.75rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .macros-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+  }
+  .macro-chip {
+    display: inline-flex;
+    align-items: center;
+    background: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    overflow: hidden;
+  }
+  .macro-run {
+    background: transparent;
+    border: none;
+    color: #e2e8f0;
+    padding: 0.22rem 0.45rem;
+    font-size: 0.74rem;
+    cursor: pointer;
+  }
+  .macro-run:hover:not(:disabled) {
+    background: rgba(56, 189, 248, 0.14);
+  }
+  .macro-run:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+  .macro-del {
+    background: transparent;
+    border: none;
+    border-left: 1px solid #334155;
+    color: #94a3b8;
+    padding: 0.2rem 0.35rem;
+    font-size: 0.75rem;
+    cursor: pointer;
+    line-height: 1;
+  }
+  .macro-del:hover {
+    color: #f87171;
+    background: rgba(239, 68, 68, 0.12);
+  }
+
+  .layout.light-theme .macros-bar {
+    background: #f8fafc;
+    border-color: #cbd5e1;
+  }
+  .layout.light-theme .macro-chip,
+  .layout.light-theme .macro-add-toggle {
+    background: #ffffff;
+    border-color: #cbd5e1;
+  }
+  .layout.light-theme .macro-run {
+    color: #0f172a;
+  }
+
+  @media (max-width: 900px) {
+    .topbar {
+      flex-wrap: wrap;
+      gap: 0.4rem;
+      padding: 0.35rem 0.5rem;
+    }
+    .nav-left,
+    .nav-right {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      max-width: 100%;
+      gap: 0.3rem;
+      scrollbar-width: thin;
+    }
+    .workspace {
+      flex-direction: column;
+    }
+    .board-pane {
+      min-height: 45vh;
+    }
+    .sidebar {
+      width: 100%;
+      max-height: 42vh;
+      border-left: none;
+      border-top: 1px solid #1e293b;
+    }
+    .cam3d-hud {
+      width: 180px;
+      top: 0.4rem;
+      right: 0.4rem;
+    }
+  }
+</style>

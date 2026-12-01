@@ -1,0 +1,2051 @@
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        Path, State,
+    },
+    http::StatusCode,
+    response::IntoResponse,
+    Json,
+};
+use futures_util::{SinkExt, StreamExt};
+use rand::RngExt;
+use serde::Deserialize;
+use tokio::sync::mpsc;
+use tracing::{info, warn};
+use uuid::Uuid;
+
+use crate::{
+    dice::roll_expression,
+    protocol::{
+        AssetItem, AudioState, CampaignInfo, CharacterSheet, ClientMessage, CompendiumEntry,
+        FogReveal, InventoryItem, ManualInfo, MapDrawing, MonsterTemplate, PinnedTemplate,
+        RoomUser, ServerMessage, Token, Wall,
+    },
+    state::AppState,
+};
+
+#[derive(Deserialize)]
+pub struct CreateCampaignRequest {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub gm_secret: String,
+    #[serde(default)]
+    pub room_id: Option<String>,
+}
+
+pub async fn list_campaigns_handler(State(state): State<AppState>) -> Json<Vec<CampaignInfo>> {
+    Json(state.db.list_campaigns())
+}
+
+pub async fn create_campaign_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<CreateCampaignRequest>,
+) -> (StatusCode, Json<CampaignInfo>) {
+    let raw_id = payload
+        .room_id
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .collect::<String>();
+    let id = if raw_id.is_empty() {
+        let slug: String = payload
+            .name
+            .trim()
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .to_string();
+        if slug.is_empty() {
+            format!("camp-{}", &Uuid::new_v4().to_string()[..6])
+        } else {
+            format!("{}-{}", slug, &Uuid::new_v4().to_string()[..4])
+        }
+    } else {
+        raw_id
+    };
+    let name = if payload.name.trim().is_empty() {
+        id.clone()
+    } else {
+        payload.name.trim().to_string()
+    };
+    let _ = state
+        .db
+        .create_campaign(&id, &name, payload.description.trim(), &payload.gm_secret);
+    // Pre-crear la sala/escena inicial para que tenga al menos 1 escena
+    let _ = state.get_or_create_room(&id).await;
+    let info = state.db.get_campaign(&id);
+    (StatusCode::CREATED, Json(info))
+}
+
+pub async fn delete_campaign_handler(
+    Path(room_id): Path<String>,
+    State(state): State<AppState>,
+) -> StatusCode {
+    {
+        let mut rooms = state.rooms.write().await;
+        rooms.remove(&room_id);
+    }
+    state.db.delete_campaign(&room_id);
+    StatusCode::NO_CONTENT
+}
+
+#[derive(Deserialize)]
+pub struct ImportManualRequest {
+    pub id: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub author: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub entries: Vec<CompendiumEntryInput>,
+    #[serde(default)]
+    pub monsters: Vec<MonsterTemplate>,
+}
+
+#[derive(Deserialize)]
+pub struct CompendiumEntryInput {
+    #[serde(default)]
+    pub id: String,
+    pub category: String,
+    pub name: String,
+    #[serde(default)]
+    pub data: serde_json::Value,
+    #[serde(default)]
+    pub mechanics: serde_json::Value,
+    #[serde(default)]
+    pub data_json: Option<String>,
+    #[serde(default)]
+    pub mechanics_json: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct ToggleManualRequest {
+    pub enabled: bool,
+}
+
+pub async fn list_manuals_handler(State(state): State<AppState>) -> Json<Vec<ManualInfo>> {
+    Json(state.db.list_manuals())
+}
+
+pub async fn import_manual_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<ImportManualRequest>,
+) -> (StatusCode, Json<ManualInfo>) {
+    let raw_id = payload.id.unwrap_or_default().trim().to_string();
+    let manual_id = if raw_id.is_empty() {
+        format!("manual-{}", &Uuid::new_v4().to_string()[..8])
+    } else {
+        raw_id
+    };
+    let manual = ManualInfo {
+        id: manual_id.clone(),
+        title: if payload.title.trim().is_empty() {
+            manual_id.clone()
+        } else {
+            payload.title.trim().to_string()
+        },
+        version: if payload.version.trim().is_empty() {
+            "1.0".to_string()
+        } else {
+            payload.version.trim().to_string()
+        },
+        author: payload.author.trim().to_string(),
+        description: payload.description.trim().to_string(),
+        is_builtin: false,
+        enabled: true,
+        entry_count: payload.entries.len(),
+    };
+    let entries: Vec<CompendiumEntry> = payload
+        .entries
+        .into_iter()
+        .map(|e| CompendiumEntry {
+            id: if e.id.trim().is_empty() {
+                Uuid::new_v4().to_string()
+            } else {
+                e.id
+            },
+            manual_id: manual_id.clone(),
+            category: e.category,
+            name: e.name,
+            data_json: e
+                .data_json
+                .unwrap_or_else(|| serde_json::to_string(&e.data).unwrap_or_else(|_| "{}".into())),
+            mechanics_json: e.mechanics_json.unwrap_or_else(|| {
+                serde_json::to_string(&e.mechanics).unwrap_or_else(|_| "{}".into())
+            }),
+        })
+        .collect();
+    state
+        .db
+        .import_manual(&manual, &entries, &payload.monsters);
+    (StatusCode::CREATED, Json(manual))
+}
+
+pub async fn toggle_manual_handler(
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+    Json(payload): Json<ToggleManualRequest>,
+) -> StatusCode {
+    state.db.toggle_manual(&id, payload.enabled);
+    StatusCode::NO_CONTENT
+}
+
+pub async fn delete_manual_handler(
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+) -> StatusCode {
+    if state.db.delete_manual(&id) {
+        StatusCode::NO_CONTENT
+    } else {
+        StatusCode::BAD_REQUEST
+    }
+}
+
+pub async fn list_compendium_handler(State(state): State<AppState>) -> Json<Vec<CompendiumEntry>> {
+    Json(state.db.list_compendium(true))
+}
+
+pub async fn upsert_compendium_handler(
+    State(state): State<AppState>,
+    Json(mut entry): Json<CompendiumEntry>,
+) -> Json<CompendiumEntry> {
+    if entry.id.trim().is_empty() {
+        entry.id = Uuid::new_v4().to_string();
+    }
+    if entry.manual_id.trim().is_empty() {
+        entry.manual_id = "custom-homebrew".to_string();
+    }
+    state.db.upsert_compendium_entry(&entry);
+    Json(entry)
+}
+
+pub async fn delete_compendium_handler(
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+) -> StatusCode {
+    state.db.delete_compendium_entry(&id);
+    StatusCode::NO_CONTENT
+}
+
+pub async fn list_assets_handler(State(state): State<AppState>) -> Json<Vec<AssetItem>> {
+    Json(state.db.list_assets())
+}
+
+pub async fn create_asset_handler(
+    State(state): State<AppState>,
+    Json(mut asset): Json<AssetItem>,
+) -> (StatusCode, Json<AssetItem>) {
+    if asset.id.trim().is_empty() {
+        asset.id = Uuid::new_v4().to_string();
+    }
+    if asset.created_at == 0 {
+        asset.created_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+    }
+    state.db.save_asset(&asset);
+    (StatusCode::CREATED, Json(asset))
+}
+
+pub async fn delete_asset_handler(
+    Path(id): Path<String>,
+    State(state): State<AppState>,
+) -> StatusCode {
+    state.db.delete_asset(&id);
+    StatusCode::NO_CONTENT
+}
+
+pub async fn ws_handler(
+    ws: WebSocketUpgrade,
+    Path(room_id): Path<String>,
+    State(state): State<AppState>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_socket(socket, room_id, state))
+}
+
+async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
+    let user_id = Uuid::new_v4().to_string();
+    let room = state.get_or_create_room(&room_id).await;
+    let mut rx_room = room.tx.subscribe();
+
+    let (mut ws_sender, mut ws_receiver) = socket.split();
+    let (tx_direct, mut rx_direct) = mpsc::unbounded_channel::<String>();
+
+    let initial_tokens = {
+        let tokens = room.tokens.read().await;
+        tokens.values().cloned().collect()
+    };
+    let initial_map = room.map_url.read().await.clone();
+    let grid_snapshot = room.grid.read().await.clone();
+    let combat_snapshot = room.combat.read().await.clone();
+    let fog_snapshot = room.fog.read().await.clone();
+    let walls_snapshot = room.walls.read().await.clone();
+    let templates_snapshot = room.templates.read().await.clone();
+    let drawings_snapshot = room.drawings.read().await.clone();
+    let weather_snapshot = room.weather.read().await.clone();
+    let ambient_snapshot = room.ambient_light.read().await.clone();
+    let props_snapshot = room.props.read().await.clone();
+    let pins_snapshot = room.pins.read().await.clone();
+    let audio_snapshot = room.audio.read().await.clone();
+    let scenes_snapshot = room.scenes.read().await.clone();
+    let active_scene_id = room.active_scene_id.read().await.clone();
+    let bestiary_snapshot = state.db.list_bestiary();
+    let campaign_snapshot = state.db.get_campaign(&room_id);
+    let users_snapshot: Vec<RoomUser> = {
+        let users = room.users.read().await;
+        users.values().cloned().collect()
+    };
+    let visible_handouts: Vec<_> = state
+        .db
+        .list_handouts(&room_id)
+        .into_iter()
+        .filter(|h| h.visible_to_players)
+        .collect();
+
+    let welcome = ServerMessage::Welcome {
+        user_id: user_id.clone(),
+        room_id: room_id.clone(),
+        tokens: initial_tokens,
+        map_url: initial_map,
+        grid: grid_snapshot,
+        round: combat_snapshot.round,
+        active_turn_id: combat_snapshot.active_turn_id,
+        fog_enabled: fog_snapshot.enabled,
+        fog_explorer: fog_snapshot.explorer_mode,
+        fog_reveals: fog_snapshot.reveals,
+        walls: walls_snapshot,
+        templates: templates_snapshot,
+        drawings: drawings_snapshot,
+        weather: weather_snapshot,
+        ambient_light: ambient_snapshot,
+        props: props_snapshot,
+        pins: pins_snapshot,
+        audio: audio_snapshot,
+        scenes: scenes_snapshot,
+        active_scene_id,
+        bestiary: bestiary_snapshot,
+        campaign: campaign_snapshot,
+        users: users_snapshot,
+        handouts: visible_handouts,
+    };
+    if let Ok(json) = serde_json::to_string(&welcome) {
+        let _ = tx_direct.send(json);
+    }
+
+    info!("Usuario {} conectado a la sala '{}'", user_id, room_id);
+
+    let mut send_task = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                Some(msg) = rx_direct.recv() => {
+                    if ws_sender.send(Message::Text(msg.into())).await.is_err() {
+                        break;
+                    }
+                }
+                Ok(msg) = rx_room.recv() => {
+                    if ws_sender.send(Message::Text(msg.into())).await.is_err() {
+                        break;
+                    }
+                }
+                else => break,
+            }
+        }
+    });
+
+    let room_clone = room.clone();
+    let state_clone = state.clone();
+    let user_id_clone = user_id.clone();
+    let tx_direct_clone = tx_direct.clone();
+
+    let mut recv_task = tokio::spawn(async move {
+        while let Some(Ok(msg)) = ws_receiver.next().await {
+            let Message::Text(text) = msg else {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+                continue;
+            };
+
+            match serde_json::from_str::<ClientMessage>(&text) {
+                Ok(ClientMessage::Ping { timestamp }) => {
+                    if let Ok(pong) = serde_json::to_string(&ServerMessage::Pong { timestamp }) {
+                        let _ = tx_direct_clone.send(pong);
+                    }
+                }
+                Ok(ClientMessage::Join {
+                    user_name,
+                    is_gm,
+                    gm_secret,
+                }) => {
+                    let allowed_gm = if is_gm {
+                        state_clone
+                            .db
+                            .verify_gm_secret(&room_clone.id, gm_secret.as_deref())
+                    } else {
+                        false
+                    };
+                    let reason = if is_gm && !allowed_gm {
+                        Some("PIN de DM incorrecto. Conectado como Jugador.".to_string())
+                    } else {
+                        None
+                    };
+                    if let Ok(json) = serde_json::to_string(&ServerMessage::JoinResult {
+                        is_gm: allowed_gm,
+                        reason,
+                    }) {
+                        let _ = tx_direct_clone.send(json);
+                    }
+
+                    let all_handouts = state_clone.db.list_handouts(&room_clone.id);
+                    let handouts_for_user = if allowed_gm {
+                        all_handouts
+                    } else {
+                        all_handouts
+                            .into_iter()
+                            .filter(|h| h.visible_to_players)
+                            .collect()
+                    };
+                    if let Ok(json) = serde_json::to_string(&ServerMessage::HandoutsUpdated {
+                        handouts: handouts_for_user,
+                    }) {
+                        let _ = tx_direct_clone.send(json);
+                    }
+
+                    let users_list: Vec<RoomUser> = {
+                        let mut users = room_clone.users.write().await;
+                        users.insert(
+                            user_id_clone.clone(),
+                            RoomUser {
+                                user_id: user_id_clone.clone(),
+                                user_name: user_name.clone(),
+                                is_gm: allowed_gm,
+                            },
+                        );
+                        users.values().cloned().collect()
+                    };
+
+                    let event = ServerMessage::UserJoined {
+                        user_id: user_id_clone.clone(),
+                        user_name,
+                    };
+                    if let Ok(json) = serde_json::to_string(&event) {
+                        let _ = room_clone.tx.send(json);
+                    }
+                    if let Ok(json) =
+                        serde_json::to_string(&ServerMessage::UsersUpdated { users: users_list })
+                    {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::Chat { sender, text }) => {
+                    let trimmed = text.trim();
+                    if let Some((formula, secret)) = parse_chat_roll_command(trimmed) {
+                        handle_dice_roll(&sender, formula, secret, &room_clone, &tx_direct_clone);
+                    } else {
+                        let event = ServerMessage::Chat { sender, text };
+                        if let Ok(json) = serde_json::to_string(&event) {
+                            let _ = room_clone.tx.send(json);
+                        }
+                    }
+                }
+                Ok(ClientMessage::RollDice {
+                    sender,
+                    formula,
+                    secret,
+                }) => {
+                    handle_dice_roll(&sender, &formula, secret, &room_clone, &tx_direct_clone);
+                }
+                Ok(ClientMessage::MoveToken { id, x, y }) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    let updated = {
+                        let mut tokens = room_clone.tokens.write().await;
+                        if let Some(token) = tokens.get_mut(&id) {
+                            token.x = x;
+                            token.y = y;
+                            Some(token.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(tok) = updated {
+                        state_clone.db.save_token(&scene_id, &tok);
+                    }
+                    let event = ServerMessage::TokenMoved { id, x, y };
+                    if let Ok(json) = serde_json::to_string(&event) {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::MoveTokens { moves }) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    let mut to_save: Vec<Token> = Vec::new();
+                    {
+                        let mut tokens = room_clone.tokens.write().await;
+                        for mv in &moves {
+                            if let Some(token) = tokens.get_mut(&mv.id) {
+                                token.x = mv.x;
+                                token.y = mv.y;
+                                to_save.push(token.clone());
+                            }
+                        }
+                    }
+                    for tok in to_save {
+                        state_clone.db.save_token(&scene_id, &tok);
+                    }
+                    if let Ok(json) =
+                        serde_json::to_string(&ServerMessage::TokensMoved { moves })
+                    {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::DuplicateToken { id }) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    let gs = room_clone.grid.read().await.size.max(20.0);
+                    let duplicated = {
+                        let mut tokens = room_clone.tokens.write().await;
+                        if let Some(orig) = tokens.get(&id).cloned() {
+                            // Extraer nombre base sin sufijo numérico (ej: "Goblin 2" -> "Goblin")
+                            let trimmed = orig.label.trim();
+                            let base = match trimmed.rsplit_once(' ') {
+                                Some((prefix, suffix))
+                                    if suffix.chars().all(|c| c.is_ascii_digit()) =>
+                                {
+                                    prefix.trim()
+                                }
+                                _ => trimmed,
+                            };
+                            let existing_labels: std::collections::HashSet<String> =
+                                tokens.values().map(|t| t.label.clone()).collect();
+                            let mut idx = 2usize;
+                            let new_label = loop {
+                                let candidate = format!("{} {}", base, idx);
+                                if !existing_labels.contains(&candidate) {
+                                    break candidate;
+                                }
+                                idx += 1;
+                            };
+                            let mut clone = orig;
+                            clone.id = Uuid::new_v4().to_string();
+                            clone.label = new_label;
+                            clone.x += gs;
+                            tokens.insert(clone.id.clone(), clone.clone());
+                            Some(clone)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(token) = duplicated {
+                        state_clone.db.save_token(&scene_id, &token);
+                        if let Ok(json) =
+                            serde_json::to_string(&ServerMessage::TokenAdded { token })
+                        {
+                            let _ = room_clone.tx.send(json);
+                        }
+                    }
+                }
+                Ok(ClientMessage::FocusCamera { x, y, zoom }) => {
+                    if let Ok(json) =
+                        serde_json::to_string(&ServerMessage::CameraFocused { x, y, zoom })
+                    {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::SetAmbientLight { ambient }) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    {
+                        let mut a = room_clone.ambient_light.write().await;
+                        *a = ambient.clone();
+                    }
+                    state_clone.db.save_ambient_light(&scene_id, &ambient);
+                    if let Ok(json) =
+                        serde_json::to_string(&ServerMessage::AmbientLightUpdated { ambient })
+                    {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::ImportUvtt {
+                    map_url,
+                    grid,
+                    walls,
+                }) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    {
+                        let mut m = room_clone.map_url.write().await;
+                        *m = Some(map_url.clone());
+                    }
+                    {
+                        let mut g = room_clone.grid.write().await;
+                        *g = grid.clone();
+                    }
+                    {
+                        let mut wl = room_clone.walls.write().await;
+                        *wl = walls.clone();
+                    }
+                    state_clone.db.save_map(&scene_id, Some(&map_url));
+                    state_clone.db.save_grid(&scene_id, &grid);
+                    state_clone.db.save_walls(&scene_id, &walls);
+
+                    if let Ok(json) =
+                        serde_json::to_string(&ServerMessage::MapUpdated { url: Some(map_url) })
+                    {
+                        let _ = room_clone.tx.send(json);
+                    }
+                    if let Ok(json) = serde_json::to_string(&ServerMessage::GridUpdated { grid }) {
+                        let _ = room_clone.tx.send(json);
+                    }
+                    if let Ok(json) =
+                        serde_json::to_string(&ServerMessage::WallsUpdated { walls })
+                    {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::AwardXp {
+                    token_ids,
+                    xp_each,
+                    reason,
+                }) => {
+                    if xp_each > 0 && !token_ids.is_empty() {
+                        let scene_id = room_clone.active_scene_id.read().await.clone();
+                        let mut updated_list: Vec<Token> = Vec::new();
+                        let mut level_ups: Vec<String> = Vec::new();
+                        {
+                            let mut tokens = room_clone.tokens.write().await;
+                            for tid in &token_ids {
+                                if let Some(tok) = tokens.get_mut(tid) {
+                                    tok.sheet.xp = tok.sheet.xp.saturating_add(xp_each);
+                                    let req = next_level_xp_5e(tok.sheet.level);
+                                    if tok.sheet.level < 20 && tok.sheet.xp >= req {
+                                        level_ups.push(format!(
+                                            "⬆️ ¡{} alcanzó {} PX y puede subir a nivel {}!",
+                                            tok.label,
+                                            tok.sheet.xp,
+                                            tok.sheet.level + 1
+                                        ));
+                                    }
+                                    updated_list.push(tok.clone());
+                                }
+                            }
+                        }
+                        for tok in &updated_list {
+                            state_clone.db.save_token(&scene_id, tok);
+                            if let Ok(json) = serde_json::to_string(&ServerMessage::TokenUpdated {
+                                token: tok.clone(),
+                            }) {
+                                let _ = room_clone.tx.send(json);
+                            }
+                        }
+                        let names: Vec<String> =
+                            updated_list.iter().map(|t| t.label.clone()).collect();
+                        let reason_str = if reason.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!(" ({})", reason.trim())
+                        };
+                        let summary = format!(
+                            "⭐ +{} PX otorgados a {}{}.",
+                            xp_each,
+                            names.join(", "),
+                            reason_str
+                        );
+                        if let Ok(json) = serde_json::to_string(&ServerMessage::Chat {
+                            sender: "Experiencia".to_string(),
+                            text: summary,
+                        }) {
+                            let _ = room_clone.tx.send(json);
+                        }
+                        for msg in level_ups {
+                            if let Ok(json) = serde_json::to_string(&ServerMessage::Chat {
+                                sender: "Subida de Nivel".to_string(),
+                                text: msg,
+                            }) {
+                                let _ = room_clone.tx.send(json);
+                            }
+                        }
+                    }
+                }
+                Ok(ClientMessage::AddToken {
+                    label,
+                    color,
+                    size,
+                    layer,
+                    x,
+                    y,
+                    hp,
+                    max_hp,
+                    ac,
+                    avatar,
+                    vision_range,
+                    owner,
+                    sheet,
+                }) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    let token = Token {
+                        id: Uuid::new_v4().to_string(),
+                        label,
+                        color,
+                        size: size.max(1),
+                        layer,
+                        x,
+                        y,
+                        hp,
+                        max_hp: max_hp.max(1),
+                        ac,
+                        initiative: None,
+                        avatar,
+                        aura_radius: 0,
+                        aura_color: "#38bdf8".to_string(),
+                        vision_range: vision_range.unwrap_or(250.0),
+                        conditions: Vec::new(),
+                        patrol_id: None,
+                        owner,
+                        temp_hp: 0,
+                        rotation: 0.0,
+                        vision_angle: 360.0,
+                        timed_effects: Vec::new(),
+                        sheet: sheet.unwrap_or_else(CharacterSheet::default),
+                    };
+                    {
+                        let mut tokens = room_clone.tokens.write().await;
+                        tokens.insert(token.id.clone(), token.clone());
+                    }
+                    state_clone.db.save_token(&scene_id, &token);
+                    let event = ServerMessage::TokenAdded { token };
+                    if let Ok(json) = serde_json::to_string(&event) {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::UpdateToken {
+                    id,
+                    label,
+                    hp,
+                    max_hp,
+                    ac,
+                    initiative,
+                    avatar,
+                    aura_radius,
+                    aura_color,
+                    vision_range,
+                    conditions,
+                    owner,
+                    temp_hp,
+                    rotation,
+                    vision_angle,
+                    timed_effects,
+                    sheet,
+                }) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    let updated = {
+                        let mut tokens = room_clone.tokens.write().await;
+                        if let Some(token) = tokens.get_mut(&id) {
+                            if let Some(v) = label {
+                                token.label = v;
+                            }
+                            if let Some(v) = max_hp {
+                                token.max_hp = v.max(1);
+                            }
+                            if let Some(v) = hp {
+                                token.hp = v.clamp(0, token.max_hp);
+                            }
+                            if let Some(v) = ac {
+                                token.ac = v;
+                            }
+                            if let Some(v) = initiative {
+                                token.initiative = v;
+                            }
+                            if let Some(v) = avatar {
+                                token.avatar = v;
+                            }
+                            if let Some(v) = aura_radius {
+                                token.aura_radius = v;
+                            }
+                            if let Some(v) = aura_color {
+                                token.aura_color = v;
+                            }
+                            if let Some(v) = vision_range {
+                                token.vision_range = v;
+                            }
+                            if let Some(v) = conditions {
+                                token.conditions = v;
+                            }
+                            if let Some(v) = owner {
+                                token.owner = v;
+                            }
+                            if let Some(v) = temp_hp {
+                                token.temp_hp = v.max(0);
+                            }
+                            if let Some(v) = rotation {
+                                token.rotation = v;
+                            }
+                            if let Some(v) = vision_angle {
+                                token.vision_angle = v.clamp(15.0, 360.0);
+                            }
+                            if let Some(v) = timed_effects {
+                                token.timed_effects = v;
+                            }
+                            if let Some(v) = sheet {
+                                token.sheet = v;
+                            }
+                            Some(token.clone())
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(token) = updated {
+                        state_clone.db.save_token(&scene_id, &token);
+                        let event = ServerMessage::TokenUpdated { token };
+                        if let Ok(json) = serde_json::to_string(&event) {
+                            let _ = room_clone.tx.send(json);
+                        }
+                    }
+                }
+                Ok(ClientMessage::RemoveToken { id }) => {
+                    let removed = {
+                        let mut tokens = room_clone.tokens.write().await;
+                        tokens.remove(&id).is_some()
+                    };
+                    if removed {
+                        state_clone.db.delete_token(&id);
+                        let event = ServerMessage::TokenRemoved { id: id.clone() };
+                        if let Ok(json) = serde_json::to_string(&event) {
+                            let _ = room_clone.tx.send(json);
+                        }
+                        let mut combat = room_clone.combat.write().await;
+                        if combat.active_turn_id.as_deref() == Some(&id) {
+                            combat.active_turn_id = None;
+                            state_clone
+                                .db
+                                .save_combat(&room_clone.id, combat.round, None);
+                            if let Ok(json) = serde_json::to_string(&ServerMessage::TurnUpdated {
+                                round: combat.round,
+                                active_turn_id: None,
+                            }) {
+                                let _ = room_clone.tx.send(json);
+                            }
+                        }
+                    }
+                }
+                Ok(ClientMessage::NextTurn) => {
+                    let ordered: Vec<String> = {
+                        let tokens = room_clone.tokens.read().await;
+                        let mut list: Vec<&Token> = tokens
+                            .values()
+                            .filter(|t| t.initiative.is_some())
+                            .collect();
+                        list.sort_by(|a, b| {
+                            b.initiative
+                                .unwrap_or(0)
+                                .cmp(&a.initiative.unwrap_or(0))
+                                .then_with(|| a.label.cmp(&b.label))
+                        });
+                        list.into_iter().map(|t| t.id.clone()).collect()
+                    };
+
+                    let mut combat = room_clone.combat.write().await;
+                    if ordered.is_empty() {
+                        combat.active_turn_id = None;
+                    } else if let Some(curr) = &combat.active_turn_id {
+                        if let Some(idx) = ordered.iter().position(|id| id == curr) {
+                            if idx + 1 < ordered.len() {
+                                combat.active_turn_id = Some(ordered[idx + 1].clone());
+                            } else {
+                                combat.round += 1;
+                                combat.active_turn_id = Some(ordered[0].clone());
+                            }
+                        } else {
+                            combat.active_turn_id = Some(ordered[0].clone());
+                        }
+                    } else {
+                        combat.active_turn_id = Some(ordered[0].clone());
+                    }
+
+                    let next_active_id = combat.active_turn_id.clone();
+                    let next_round = combat.round;
+                    drop(combat);
+
+                    state_clone.db.save_combat(
+                        &room_clone.id,
+                        next_round,
+                        next_active_id.as_deref(),
+                    );
+
+                    if let Ok(json) = serde_json::to_string(&ServerMessage::TurnUpdated {
+                        round: next_round,
+                        active_turn_id: next_active_id.clone(),
+                    }) {
+                        let _ = room_clone.tx.send(json);
+                    }
+
+                    // Tirada automática de recarga (ej. Recarga 5-6) al iniciar turno de la criatura
+                    if let Some(ref tid) = next_active_id {
+                        let scene_id = room_clone.active_scene_id.read().await.clone();
+                        let mut recharge_msgs: Vec<String> = Vec::new();
+                        let mut updated_tok: Option<Token> = None;
+                        {
+                            let mut tokens = room_clone.tokens.write().await;
+                            if let Some(tok) = tokens.get_mut(tid) {
+                                let mut rng = rand::rng();
+                                let mut changed = false;
+                                for act in tok.sheet.actions.iter_mut() {
+                                    if let Some(ref rec_str) = act.recharge {
+                                        if !act.recharged {
+                                            let roll = rng.random_range(1..=6);
+                                            let min_val = if rec_str.starts_with('4') {
+                                                4
+                                            } else if rec_str.starts_with('5') {
+                                                5
+                                            } else {
+                                                6
+                                            };
+                                            if roll >= min_val {
+                                                act.recharged = true;
+                                                changed = true;
+                                                recharge_msgs.push(format!(
+                                                    "🎲 Recarga {} ({}): sacó {} en 1d6 — ¡Habilidad recargada!",
+                                                    act.name, tok.label, roll
+                                                ));
+                                            } else {
+                                                recharge_msgs.push(format!(
+                                                    "🎲 Recarga {} ({}): sacó {} en 1d6 — aún no se recarga.",
+                                                    act.name, tok.label, roll
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                                if !tok.timed_effects.is_empty() {
+                                    let mut kept = Vec::new();
+                                    for mut eff in tok.timed_effects.drain(..) {
+                                        if eff.rounds_left <= 1 {
+                                            recharge_msgs.push(format!(
+                                                "⏳ Expiró efecto \"{}\" en {}.",
+                                                eff.name, tok.label
+                                            ));
+                                        } else {
+                                            eff.rounds_left -= 1;
+                                            kept.push(eff);
+                                        }
+                                    }
+                                    tok.timed_effects = kept;
+                                    changed = true;
+                                }
+                                if changed {
+                                    updated_tok = Some(tok.clone());
+                                }
+                            }
+                        }
+                        if let Some(tok) = updated_tok {
+                            state_clone.db.save_token(&scene_id, &tok);
+                            if let Ok(json) = serde_json::to_string(&ServerMessage::TokenUpdated { token: tok }) {
+                                let _ = room_clone.tx.send(json);
+                            }
+                        }
+                        for msg_txt in recharge_msgs {
+                            if let Ok(json) = serde_json::to_string(&ServerMessage::Chat {
+                                sender: "Combate".to_string(),
+                                text: msg_txt,
+                            }) {
+                                let _ = room_clone.tx.send(json);
+                            }
+                        }
+                    }
+                }
+                Ok(ClientMessage::ResetCombat) => {
+                    let mut combat = room_clone.combat.write().await;
+                    combat.round = 1;
+                    combat.active_turn_id = None;
+                    state_clone.db.save_combat(&room_clone.id, 1, None);
+                    if let Ok(json) = serde_json::to_string(&ServerMessage::TurnUpdated {
+                        round: 1,
+                        active_turn_id: None,
+                    }) {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::SetMap { url }) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    {
+                        let mut map_url = room_clone.map_url.write().await;
+                        *map_url = url.clone();
+                    }
+                    state_clone.db.save_map(&scene_id, url.as_deref());
+                    let event = ServerMessage::MapUpdated { url };
+                    if let Ok(json) = serde_json::to_string(&event) {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::SetGrid { mut grid }) => {
+                    grid.size = grid.size.clamp(20.0, 150.0);
+                    grid.alpha = grid.alpha.clamp(0.0, 1.0);
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    {
+                        let mut g = room_clone.grid.write().await;
+                        *g = grid.clone();
+                    }
+                    state_clone.db.save_grid(&scene_id, &grid);
+                    if let Ok(json) = serde_json::to_string(&ServerMessage::GridUpdated { grid }) {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::SetFog {
+                    enabled,
+                    explorer_mode,
+                }) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    let snapshot = {
+                        let mut fog = room_clone.fog.write().await;
+                        fog.enabled = enabled;
+                        fog.explorer_mode = explorer_mode;
+                        fog.clone()
+                    };
+                    state_clone.db.save_fog(
+                        &scene_id,
+                        snapshot.enabled,
+                        snapshot.explorer_mode,
+                        &snapshot.reveals,
+                    );
+                    if let Ok(json) = serde_json::to_string(&ServerMessage::FogUpdated {
+                        enabled: snapshot.enabled,
+                        explorer_mode: snapshot.explorer_mode,
+                        reveals: snapshot.reveals,
+                        reset_memory: false,
+                    }) {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::RevealFog { x, y, r }) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    let snapshot = {
+                        let mut fog = room_clone.fog.write().await;
+                        fog.reveals.push(FogReveal { x, y, r: r.max(10.0) });
+                        fog.clone()
+                    };
+                    state_clone.db.save_fog(
+                        &scene_id,
+                        snapshot.enabled,
+                        snapshot.explorer_mode,
+                        &snapshot.reveals,
+                    );
+                    if let Ok(json) = serde_json::to_string(&ServerMessage::FogUpdated {
+                        enabled: snapshot.enabled,
+                        explorer_mode: snapshot.explorer_mode,
+                        reveals: snapshot.reveals,
+                        reset_memory: false,
+                    }) {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::ResetFog) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    let snapshot = {
+                        let mut fog = room_clone.fog.write().await;
+                        fog.reveals.clear();
+                        fog.clone()
+                    };
+                    state_clone.db.save_fog(
+                        &scene_id,
+                        snapshot.enabled,
+                        snapshot.explorer_mode,
+                        &snapshot.reveals,
+                    );
+                    if let Ok(json) = serde_json::to_string(&ServerMessage::FogUpdated {
+                        enabled: snapshot.enabled,
+                        explorer_mode: snapshot.explorer_mode,
+                        reveals: snapshot.reveals,
+                        reset_memory: true,
+                    }) {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::AddWall {
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    kind,
+                }) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    let walls_snapshot = {
+                        let mut walls = room_clone.walls.write().await;
+                        walls.push(Wall {
+                            id: Uuid::new_v4().to_string(),
+                            x1,
+                            y1,
+                            x2,
+                            y2,
+                            kind,
+                            open: false,
+                        });
+                        walls.clone()
+                    };
+                    state_clone.db.save_walls(&scene_id, &walls_snapshot);
+                    if let Ok(json) = serde_json::to_string(&ServerMessage::WallsUpdated {
+                        walls: walls_snapshot,
+                    }) {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::ToggleDoor { id }) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    let walls_snapshot = {
+                        let mut walls = room_clone.walls.write().await;
+                        if let Some(w) = walls.iter_mut().find(|w| w.id == id) {
+                            if w.kind == "door" {
+                                w.open = !w.open;
+                            }
+                        }
+                        walls.clone()
+                    };
+                    state_clone.db.save_walls(&scene_id, &walls_snapshot);
+                    if let Ok(json) = serde_json::to_string(&ServerMessage::WallsUpdated {
+                        walls: walls_snapshot,
+                    }) {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::RemoveWall { id }) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    let walls_snapshot = {
+                        let mut walls = room_clone.walls.write().await;
+                        walls.retain(|w| w.id != id);
+                        walls.clone()
+                    };
+                    state_clone.db.save_walls(&scene_id, &walls_snapshot);
+                    if let Ok(json) = serde_json::to_string(&ServerMessage::WallsUpdated {
+                        walls: walls_snapshot,
+                    }) {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::ClearWalls) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    {
+                        let mut walls = room_clone.walls.write().await;
+                        walls.clear();
+                    }
+                    state_clone.db.save_walls(&scene_id, &[]);
+                    if let Ok(json) = serde_json::to_string(&ServerMessage::WallsUpdated {
+                        walls: Vec::new(),
+                    }) {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::AddTemplate {
+                    kind,
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    color,
+                    label,
+                }) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    let list = {
+                        let mut tpls = room_clone.templates.write().await;
+                        tpls.push(PinnedTemplate {
+                            id: Uuid::new_v4().to_string(),
+                            kind,
+                            x1,
+                            y1,
+                            x2,
+                            y2,
+                            color,
+                            label,
+                        });
+                        tpls.clone()
+                    };
+                    state_clone.db.save_templates(&scene_id, &list);
+                    if let Ok(json) = serde_json::to_string(&ServerMessage::TemplatesUpdated {
+                        templates: list,
+                    }) {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::RemoveTemplate { id }) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    let list = {
+                        let mut tpls = room_clone.templates.write().await;
+                        tpls.retain(|t| t.id != id);
+                        tpls.clone()
+                    };
+                    state_clone.db.save_templates(&scene_id, &list);
+                    if let Ok(json) = serde_json::to_string(&ServerMessage::TemplatesUpdated {
+                        templates: list,
+                    }) {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::ClearTemplates) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    {
+                        let mut tpls = room_clone.templates.write().await;
+                        tpls.clear();
+                    }
+                    state_clone.db.save_templates(&scene_id, &[]);
+                    if let Ok(json) = serde_json::to_string(&ServerMessage::TemplatesUpdated {
+                        templates: Vec::new(),
+                    }) {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::AddDrawing {
+                    kind,
+                    points,
+                    x,
+                    y,
+                    text,
+                    color,
+                    layer,
+                }) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    let list = {
+                        let mut drw = room_clone.drawings.write().await;
+                        drw.push(MapDrawing {
+                            id: Uuid::new_v4().to_string(),
+                            kind,
+                            points,
+                            x,
+                            y,
+                            text,
+                            color,
+                            layer,
+                        });
+                        drw.clone()
+                    };
+                    state_clone.db.save_drawings(&scene_id, &list);
+                    if let Ok(json) = serde_json::to_string(&ServerMessage::DrawingsUpdated {
+                        drawings: list,
+                    }) {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::RemoveDrawing { id }) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    let list = {
+                        let mut drw = room_clone.drawings.write().await;
+                        drw.retain(|d| d.id != id);
+                        drw.clone()
+                    };
+                    state_clone.db.save_drawings(&scene_id, &list);
+                    if let Ok(json) = serde_json::to_string(&ServerMessage::DrawingsUpdated {
+                        drawings: list,
+                    }) {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::ClearDrawings) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    {
+                        let mut drw = room_clone.drawings.write().await;
+                        drw.clear();
+                    }
+                    state_clone.db.save_drawings(&scene_id, &[]);
+                    if let Ok(json) = serde_json::to_string(&ServerMessage::DrawingsUpdated {
+                        drawings: Vec::new(),
+                    }) {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::SetWeather { weather }) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    {
+                        let mut w = room_clone.weather.write().await;
+                        *w = weather.clone();
+                    }
+                    state_clone.db.save_weather(&scene_id, &weather);
+                    if let Ok(json) = serde_json::to_string(&ServerMessage::WeatherUpdated { weather })
+                    {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::CreateScene { name }) => {
+                    let loaded = state_clone.db.create_scene(&room_clone.id, &name);
+                    let scenes = state_clone.db.list_scenes(&room_clone.id);
+                    apply_loaded_scene(&room_clone, loaded, scenes).await;
+                }
+                Ok(ClientMessage::SwitchScene { scene_id }) => {
+                    if let Some(loaded) = state_clone.db.load_scene(&scene_id) {
+                        state_clone.db.set_active_scene(&room_clone.id, &scene_id);
+                        let scenes = state_clone.db.list_scenes(&room_clone.id);
+                        apply_loaded_scene(&room_clone, loaded, scenes).await;
+                    }
+                }
+                Ok(ClientMessage::DeleteScene { scene_id }) => {
+                    if let Some(fallback_id) =
+                        state_clone.db.delete_scene(&room_clone.id, &scene_id)
+                    {
+                        let current_active = room_clone.active_scene_id.read().await.clone();
+                        let was_active = current_active == scene_id;
+                        let target_id = if was_active {
+                            state_clone.db.set_active_scene(&room_clone.id, &fallback_id);
+                            fallback_id
+                        } else {
+                            current_active
+                        };
+                        let scenes = state_clone.db.list_scenes(&room_clone.id);
+                        if was_active {
+                            if let Some(loaded) = state_clone.db.load_scene(&target_id) {
+                                apply_loaded_scene(&room_clone, loaded, scenes).await;
+                                continue;
+                            }
+                        }
+                        {
+                            let mut s = room_clone.scenes.write().await;
+                            *s = scenes.clone();
+                        }
+                        if let Ok(json) = serde_json::to_string(&ServerMessage::ScenesUpdated {
+                            scenes,
+                            active_scene_id: target_id,
+                        }) {
+                            let _ = room_clone.tx.send(json);
+                        }
+                    }
+                }
+                Ok(ClientMessage::SaveMonster { mut monster }) => {
+                    if monster.id.trim().is_empty() {
+                        monster.id = Uuid::new_v4().to_string();
+                    }
+                    state_clone.db.save_monster(&monster);
+                    let list = state_clone.db.list_bestiary();
+                    if let Ok(json) =
+                        serde_json::to_string(&ServerMessage::BestiaryUpdated { bestiary: list })
+                    {
+                        let rooms = state_clone.rooms.read().await;
+                        for r in rooms.values() {
+                            let _ = r.tx.send(json.clone());
+                        }
+                    }
+                }
+                Ok(ClientMessage::DeleteMonster { id }) => {
+                    state_clone.db.delete_monster(&id);
+                    let list = state_clone.db.list_bestiary();
+                    if let Ok(json) =
+                        serde_json::to_string(&ServerMessage::BestiaryUpdated { bestiary: list })
+                    {
+                        let rooms = state_clone.rooms.read().await;
+                        for r in rooms.values() {
+                            let _ = r.tx.send(json.clone());
+                        }
+                    }
+                }
+                Ok(ClientMessage::SpawnEncounter {
+                    entries,
+                    roll_hp,
+                    patrol_initiative,
+                    layer,
+                    origin_x,
+                    origin_y,
+                }) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    let grid_cfg = room_clone.grid.read().await.clone();
+                    let gs = grid_cfg.size.max(20.0);
+
+                    let mut spawned: Vec<Token> = Vec::new();
+                    let mut col_idx: u32 = 0;
+                    let mut row_idx: u32 = 0;
+
+                    for entry in entries {
+                        let count = entry.count.clamp(1, 24);
+                        let Some(monster) = state_clone.db.get_monster(&entry.monster_id) else {
+                            continue;
+                        };
+
+                        let existing_same = {
+                            let tokens = room_clone.tokens.read().await;
+                            tokens
+                                .values()
+                                .filter(|t| {
+                                    t.label == monster.name
+                                        || t.label.starts_with(&format!("{} ", monster.name))
+                                })
+                                .count()
+                        };
+
+                        let dex_mod = (monster.dex - 10).div_euclid(2);
+                        let shared_init = if patrol_initiative {
+                            let mut rng = rand::rng();
+                            Some(rng.random_range(1..=20) + dex_mod)
+                        } else {
+                            None
+                        };
+                        let patrol_group_id = if patrol_initiative && count > 1 {
+                            Some(Uuid::new_v4().to_string())
+                        } else {
+                            None
+                        };
+
+                        let size = monster.size.max(1);
+                        let half_span = (size as f64 * gs) / 2.0;
+                        let vision_px = if monster.darkvision_ft > 0 {
+                            ((monster.darkvision_ft as f64) / 5.0) * gs
+                        } else {
+                            5.0 * gs
+                        };
+
+                        for i in 0..count {
+                            let label = if count > 1 || existing_same > 0 {
+                                format!("{} {}", monster.name, existing_same + (i as usize) + 1)
+                            } else {
+                                monster.name.clone()
+                            };
+
+                            let hp_val = if roll_hp && !monster.hp_formula.trim().is_empty() {
+                                roll_expression(&monster.hp_formula, false)
+                                    .map(|r| r.total.max(1))
+                                    .unwrap_or_else(|_| monster.hp_avg.max(1))
+                            } else {
+                                monster.hp_avg.max(1)
+                            };
+
+                            let init_val = if let Some(shared) = shared_init {
+                                Some(shared)
+                            } else {
+                                let mut rng = rand::rng();
+                                Some(rng.random_range(1..=20) + dex_mod)
+                            };
+
+                            let raw_x = origin_x + (col_idx as f64) * gs * (size as f64);
+                            let raw_y = origin_y + (row_idx as f64) * gs * (size as f64);
+                            let snapped_x =
+                                ((raw_x - grid_cfg.offset_x - half_span) / gs).round() * gs
+                                    + half_span
+                                    + grid_cfg.offset_x;
+                            let snapped_y =
+                                ((raw_y - grid_cfg.offset_y - half_span) / gs).round() * gs
+                                    + half_span
+                                    + grid_cfg.offset_y;
+
+                            col_idx += 1;
+                            if col_idx >= 4 {
+                                col_idx = 0;
+                                row_idx += 1;
+                            }
+
+                            let prof = match monster.cr.as_str() {
+                                "5" | "6" | "7" | "8" => 3,
+                                "9" | "10" | "11" | "12" => 4,
+                                "13" | "14" | "15" | "16" => 5,
+                                "17" | "18" | "19" | "20" => 6,
+                                _ => 2,
+                            };
+
+                            let tok = Token {
+                                id: Uuid::new_v4().to_string(),
+                                label,
+                                x: snapped_x,
+                                y: snapped_y,
+                                color: monster.color.clone(),
+                                size,
+                                layer: layer.clone(),
+                                hp: hp_val,
+                                max_hp: hp_val,
+                                ac: monster.ac,
+                                initiative: init_val,
+                                avatar: monster.avatar.clone(),
+                                aura_radius: 0,
+                                aura_color: monster.color.clone(),
+                                vision_range: vision_px,
+                                conditions: Vec::new(),
+                                patrol_id: patrol_group_id.clone(),
+                                owner: None,
+                                temp_hp: 0,
+                                rotation: 0.0,
+                                vision_angle: 360.0,
+                                timed_effects: Vec::new(),
+                                sheet: CharacterSheet {
+                                    race_class: format!(
+                                        "{} · VD {} ({} PX)",
+                                        monster.creature_type, monster.cr, monster.xp
+                                    ),
+                                    str: monster.str,
+                                    dex: monster.dex,
+                                    con: monster.con,
+                                    int: monster.int,
+                                    wis: monster.wis,
+                                    cha: monster.cha,
+                                    proficiency: prof,
+                                    speed: monster.speed,
+                                    notes: monster.traits.clone(),
+                                    actions: monster
+                                        .actions
+                                        .iter()
+                                        .map(|a| {
+                                            let mut c = a.clone();
+                                            c.recharged = true;
+                                            c
+                                        })
+                                        .collect(),
+                                    ..CharacterSheet::default()
+                                },
+                            };
+
+                            state_clone.db.save_token(&scene_id, &tok);
+                            spawned.push(tok);
+                        }
+                    }
+
+                    if !spawned.is_empty() {
+                        {
+                            let mut tokens = room_clone.tokens.write().await;
+                            for t in &spawned {
+                                tokens.insert(t.id.clone(), t.clone());
+                            }
+                        }
+                        if let Ok(json) = serde_json::to_string(&ServerMessage::TokensAdded {
+                            tokens: spawned,
+                        }) {
+                            let _ = room_clone.tx.send(json);
+                        }
+                    }
+                }
+                Ok(ClientMessage::PingMap {
+                    sender,
+                    x,
+                    y,
+                    color,
+                }) => {
+                    let event = ServerMessage::MapPinged {
+                        sender,
+                        x,
+                        y,
+                        color,
+                    };
+                    if let Ok(json) = serde_json::to_string(&event) {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::UpdateCampaign {
+                    name,
+                    description,
+                    gm_secret,
+                }) => {
+                    let updated = state_clone.db.update_campaign(
+                        &room_clone.id,
+                        name.trim(),
+                        description.trim(),
+                        gm_secret.as_deref(),
+                    );
+                    if let Ok(json) =
+                        serde_json::to_string(&ServerMessage::CampaignUpdated { campaign: updated })
+                    {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::UpsertHandout { mut handout }) => {
+                    if handout.id.trim().is_empty() {
+                        handout.id = Uuid::new_v4().to_string();
+                    }
+                    if handout.folder.trim().is_empty() {
+                        handout.folder = "General".to_string();
+                    }
+                    handout.updated_at = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0);
+                    state_clone.db.upsert_handout(&room_clone.id, &handout);
+                    let handouts = state_clone.db.list_handouts(&room_clone.id);
+                    if let Ok(json) =
+                        serde_json::to_string(&ServerMessage::HandoutsUpdated { handouts })
+                    {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::DeleteHandout { id }) => {
+                    state_clone.db.delete_handout(&room_clone.id, &id);
+                    let handouts = state_clone.db.list_handouts(&room_clone.id);
+                    if let Ok(json) =
+                        serde_json::to_string(&ServerMessage::HandoutsUpdated { handouts })
+                    {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::ShowHandoutToPlayers { id }) => {
+                    if let Some(handout) = state_clone
+                        .db
+                        .show_handout_to_players(&room_clone.id, &id)
+                    {
+                        let handouts = state_clone.db.list_handouts(&room_clone.id);
+                        if let Ok(json) =
+                            serde_json::to_string(&ServerMessage::HandoutsUpdated { handouts })
+                        {
+                            let _ = room_clone.tx.send(json);
+                        }
+                        if let Ok(json) =
+                            serde_json::to_string(&ServerMessage::HandoutPresented { handout })
+                        {
+                            let _ = room_clone.tx.send(json);
+                        }
+                    }
+                }
+                Ok(ClientMessage::AddProp { mut prop }) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    if prop.id.trim().is_empty() {
+                        prop.id = Uuid::new_v4().to_string();
+                    }
+                    let list = {
+                        let mut props = room_clone.props.write().await;
+                        props.push(prop);
+                        props.clone()
+                    };
+                    state_clone.db.save_props(&scene_id, &list);
+                    if let Ok(json) =
+                        serde_json::to_string(&ServerMessage::PropsUpdated { props: list })
+                    {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::UpdateProp { prop }) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    let list = {
+                        let mut props = room_clone.props.write().await;
+                        if let Some(slot) = props.iter_mut().find(|p| p.id == prop.id) {
+                            *slot = prop;
+                        }
+                        props.clone()
+                    };
+                    state_clone.db.save_props(&scene_id, &list);
+                    if let Ok(json) =
+                        serde_json::to_string(&ServerMessage::PropsUpdated { props: list })
+                    {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::RemoveProp { id }) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    let list = {
+                        let mut props = room_clone.props.write().await;
+                        props.retain(|p| p.id != id);
+                        props.clone()
+                    };
+                    state_clone.db.save_props(&scene_id, &list);
+                    if let Ok(json) =
+                        serde_json::to_string(&ServerMessage::PropsUpdated { props: list })
+                    {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::ClearProps) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    {
+                        let mut props = room_clone.props.write().await;
+                        props.clear();
+                    }
+                    state_clone.db.save_props(&scene_id, &[]);
+                    if let Ok(json) =
+                        serde_json::to_string(&ServerMessage::PropsUpdated { props: Vec::new() })
+                    {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::AddPin { mut pin }) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    if pin.id.trim().is_empty() {
+                        pin.id = Uuid::new_v4().to_string();
+                    }
+                    let list = {
+                        let mut pins = room_clone.pins.write().await;
+                        pins.push(pin);
+                        pins.clone()
+                    };
+                    state_clone.db.save_pins(&scene_id, &list);
+                    if let Ok(json) =
+                        serde_json::to_string(&ServerMessage::PinsUpdated { pins: list })
+                    {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::RemovePin { id }) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    let list = {
+                        let mut pins = room_clone.pins.write().await;
+                        pins.retain(|p| p.id != id);
+                        pins.clone()
+                    };
+                    state_clone.db.save_pins(&scene_id, &list);
+                    if let Ok(json) =
+                        serde_json::to_string(&ServerMessage::PinsUpdated { pins: list })
+                    {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::GrantLoot {
+                    token_ids,
+                    gp,
+                    sp,
+                    cp,
+                    split_coins,
+                    items,
+                    source_name,
+                }) => {
+                    if !token_ids.is_empty() {
+                        let scene_id = room_clone.active_scene_id.read().await.clone();
+                        let count = token_ids.len() as i32;
+                        let each_gp = if split_coins && count > 1 { gp / count } else { gp };
+                        let each_sp = if split_coins && count > 1 { sp / count } else { sp };
+                        let each_cp = if split_coins && count > 1 { cp / count } else { cp };
+                        let mut updated_tokens: Vec<Token> = Vec::new();
+                        {
+                            let mut tokens = room_clone.tokens.write().await;
+                            for (idx, tid) in token_ids.iter().enumerate() {
+                                if let Some(tok) = tokens.get_mut(tid) {
+                                    tok.sheet.currency.gp += each_gp;
+                                    tok.sheet.currency.sp += each_sp;
+                                    tok.sheet.currency.cp += each_cp;
+                                    if idx == 0 {
+                                        for item in &items {
+                                            if item.name.trim().is_empty() {
+                                                continue;
+                                            }
+                                            if let Some(existing) = tok
+                                                .sheet
+                                                .inventory
+                                                .iter_mut()
+                                                .find(|i| i.name.eq_ignore_ascii_case(item.name.trim()))
+                                            {
+                                                existing.quantity += item.quantity.max(1);
+                                            } else {
+                                                tok.sheet.inventory.push(InventoryItem {
+                                                    id: Uuid::new_v4().to_string(),
+                                                    name: item.name.trim().to_string(),
+                                                    quantity: item.quantity.max(1),
+                                                    weight: item.weight,
+                                                    equipped: false,
+                                                    attuned: false,
+                                                });
+                                            }
+                                        }
+                                    }
+                                    updated_tokens.push(tok.clone());
+                                }
+                            }
+                        }
+                        let mut names: Vec<String> = Vec::new();
+                        for tok in &updated_tokens {
+                            names.push(tok.label.clone());
+                            state_clone.db.save_token(&scene_id, tok);
+                            if let Ok(json) = serde_json::to_string(&ServerMessage::TokenUpdated {
+                                token: tok.clone(),
+                            }) {
+                                let _ = room_clone.tx.send(json);
+                            }
+                        }
+                        let item_names: Vec<String> = items
+                            .iter()
+                            .filter(|i| !i.name.trim().is_empty())
+                            .map(|i| format!("{} ×{}", i.name.trim(), i.quantity.max(1)))
+                            .collect();
+                        let src = if source_name.trim().is_empty() {
+                            "Botín".to_string()
+                        } else {
+                            source_name.trim().to_string()
+                        };
+                        let mut parts: Vec<String> = Vec::new();
+                        if gp != 0 || sp != 0 || cp != 0 {
+                            parts.push(format!("{} PO, {} PP, {} PC", gp, sp, cp));
+                        }
+                        if !item_names.is_empty() {
+                            parts.push(item_names.join(", "));
+                        }
+                        if !parts.is_empty() && !names.is_empty() {
+                            let summary = format!(
+                                "💰 {} entregado a {}: {}.",
+                                src,
+                                names.join(", "),
+                                parts.join(" + ")
+                            );
+                            if let Ok(json) = serde_json::to_string(&ServerMessage::Chat {
+                                sender: "Botín".to_string(),
+                                text: summary,
+                            }) {
+                                let _ = room_clone.tx.send(json);
+                            }
+                        }
+                    }
+                }
+                Ok(ClientMessage::BuyShopItem {
+                    token_id,
+                    name,
+                    price_gp,
+                    weight,
+                }) => {
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    let result = {
+                        let mut tokens = room_clone.tokens.write().await;
+                        if let Some(tok) = tokens.get_mut(&token_id) {
+                            if tok.sheet.currency.gp < price_gp {
+                                Err(format!(
+                                    "{} no tiene suficiente oro (necesita {} PO, tiene {} PO).",
+                                    tok.label, price_gp, tok.sheet.currency.gp
+                                ))
+                            } else {
+                                tok.sheet.currency.gp -= price_gp;
+                                if let Some(existing) = tok
+                                    .sheet
+                                    .inventory
+                                    .iter_mut()
+                                    .find(|i| i.name.eq_ignore_ascii_case(name.trim()))
+                                {
+                                    existing.quantity += 1;
+                                } else {
+                                    tok.sheet.inventory.push(InventoryItem {
+                                        id: Uuid::new_v4().to_string(),
+                                        name: name.trim().to_string(),
+                                        quantity: 1,
+                                        weight,
+                                        equipped: false,
+                                        attuned: false,
+                                    });
+                                }
+                                Ok(tok.clone())
+                            }
+                        } else {
+                            Err("Ficha no encontrada.".to_string())
+                        }
+                    };
+                    match result {
+                        Ok(tok) => {
+                            state_clone.db.save_token(&scene_id, &tok);
+                            let label = tok.label.clone();
+                            if let Ok(json) =
+                                serde_json::to_string(&ServerMessage::TokenUpdated { token: tok })
+                            {
+                                let _ = room_clone.tx.send(json);
+                            }
+                            if let Ok(json) = serde_json::to_string(&ServerMessage::Chat {
+                                sender: "Tienda".to_string(),
+                                text: format!("🛒 {} compró {} por {} PO.", label, name.trim(), price_gp),
+                            }) {
+                                let _ = room_clone.tx.send(json);
+                            }
+                        }
+                        Err(reason) => {
+                            if let Ok(json) = serde_json::to_string(&ServerMessage::Chat {
+                                sender: "Tienda".to_string(),
+                                text: reason,
+                            }) {
+                                let _ = tx_direct_clone.send(json);
+                            }
+                        }
+                    }
+                }
+                Ok(ClientMessage::SetAudio {
+                    track,
+                    custom_url,
+                    playing,
+                }) => {
+                    let next_audio = AudioState {
+                        track,
+                        custom_url,
+                        playing,
+                    };
+                    {
+                        let mut aud = room_clone.audio.write().await;
+                        *aud = next_audio.clone();
+                    }
+                    if let Ok(json) =
+                        serde_json::to_string(&ServerMessage::AudioUpdated { audio: next_audio })
+                    {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Ok(ClientMessage::PlaySfx { sfx }) => {
+                    if let Ok(json) = serde_json::to_string(&ServerMessage::SfxPlayed { sfx }) {
+                        let _ = room_clone.tx.send(json);
+                    }
+                }
+                Err(err) => {
+                    warn!("Mensaje inválido de {}: {}", user_id_clone, err);
+                }
+            }
+        }
+    });
+
+    tokio::select! {
+        _ = &mut send_task => recv_task.abort(),
+        _ = &mut recv_task => send_task.abort(),
+    }
+
+    let users_list: Vec<RoomUser> = {
+        let mut users = room.users.write().await;
+        users.remove(&user_id);
+        users.values().cloned().collect()
+    };
+    if let Ok(json) = serde_json::to_string(&ServerMessage::UsersUpdated { users: users_list }) {
+        let _ = room.tx.send(json);
+    }
+
+    if let Ok(json) = serde_json::to_string(&ServerMessage::UserLeft {
+        user_id: user_id.clone(),
+    }) {
+        let _ = room.tx.send(json);
+    }
+
+    info!("Usuario {} desconectado de la sala '{}'", user_id, room_id);
+}
+
+async fn apply_loaded_scene(
+    room: &crate::state::Room,
+    loaded: crate::db::LoadedScene,
+    scenes: Vec<crate::protocol::SceneInfo>,
+) {
+    let tokens_vec: Vec<Token> = loaded.tokens.values().cloned().collect();
+    let active_id = loaded.id.clone();
+
+    {
+        let mut s = room.active_scene_id.write().await;
+        *s = active_id.clone();
+    }
+    {
+        let mut sc = room.scenes.write().await;
+        *sc = scenes.clone();
+    }
+    {
+        let mut t = room.tokens.write().await;
+        *t = loaded.tokens;
+    }
+    {
+        let mut m = room.map_url.write().await;
+        *m = loaded.map_url.clone();
+    }
+    {
+        let mut g = room.grid.write().await;
+        *g = loaded.grid.clone();
+    }
+    {
+        let mut f = room.fog.write().await;
+        f.enabled = loaded.fog_enabled;
+        f.explorer_mode = loaded.fog_explorer;
+        f.reveals = loaded.fog_reveals.clone();
+    }
+    {
+        let mut wl = room.walls.write().await;
+        *wl = loaded.walls.clone();
+    }
+    {
+        let mut tp = room.templates.write().await;
+        *tp = loaded.templates.clone();
+    }
+    {
+        let mut dr = room.drawings.write().await;
+        *dr = loaded.drawings.clone();
+    }
+    {
+        let mut w = room.weather.write().await;
+        *w = loaded.weather.clone();
+    }
+    {
+        let mut al = room.ambient_light.write().await;
+        *al = loaded.ambient_light.clone();
+    }
+    {
+        let mut pr = room.props.write().await;
+        *pr = loaded.props.clone();
+    }
+    {
+        let mut pn = room.pins.write().await;
+        *pn = loaded.pins.clone();
+    }
+
+    if let Ok(json) = serde_json::to_string(&ServerMessage::ScenesUpdated {
+        scenes,
+        active_scene_id: active_id.clone(),
+    }) {
+        let _ = room.tx.send(json);
+    }
+
+    if let Ok(json) = serde_json::to_string(&ServerMessage::SceneSwitched {
+        active_scene_id: active_id,
+        tokens: tokens_vec,
+        map_url: loaded.map_url,
+        grid: loaded.grid,
+        fog_enabled: loaded.fog_enabled,
+        fog_explorer: loaded.fog_explorer,
+        fog_reveals: loaded.fog_reveals,
+        walls: loaded.walls,
+        templates: loaded.templates,
+        drawings: loaded.drawings,
+        weather: loaded.weather,
+        ambient_light: loaded.ambient_light,
+        props: loaded.props,
+        pins: loaded.pins,
+    }) {
+        let _ = room.tx.send(json);
+    }
+}
+
+fn next_level_xp_5e(level: u32) -> u32 {
+    match level {
+        1 => 300,
+        2 => 900,
+        3 => 2700,
+        4 => 6500,
+        5 => 14000,
+        6 => 23000,
+        7 => 34000,
+        8 => 48000,
+        9 => 64000,
+        10 => 85000,
+        11 => 100000,
+        12 => 120000,
+        13 => 140000,
+        14 => 165000,
+        15 => 195000,
+        16 => 225000,
+        17 => 265000,
+        18 => 305000,
+        19 => 355000,
+        _ => 355000,
+    }
+}
+
+fn parse_chat_roll_command(text: &str) -> Option<(&str, bool)> {
+    let lower = text.to_lowercase();
+    if lower.starts_with("/gmroll ") {
+        Some((text[8..].trim(), true))
+    } else if lower.starts_with("/gr ") {
+        Some((text[4..].trim(), true))
+    } else if lower.starts_with("/roll ") {
+        Some((text[6..].trim(), false))
+    } else if lower.starts_with("/r ") {
+        Some((text[3..].trim(), false))
+    } else {
+        None
+    }
+}
+
+fn handle_dice_roll(
+    sender: &str,
+    formula: &str,
+    secret: bool,
+    room: &crate::state::Room,
+    tx_direct: &mpsc::UnboundedSender<String>,
+) {
+    match roll_expression(formula, secret) {
+        Ok(result) => {
+            let event = ServerMessage::DiceRolled {
+                sender: sender.to_string(),
+                result,
+            };
+            if let Ok(json) = serde_json::to_string(&event) {
+                if secret {
+                    let _ = tx_direct.send(json);
+                } else {
+                    let _ = room.tx.send(json);
+                }
+            }
+        }
+        Err(message) => {
+            if let Ok(json) = serde_json::to_string(&ServerMessage::DiceError { message }) {
+                let _ = tx_direct.send(json);
+            }
+        }
+    }
+}

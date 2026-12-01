@@ -1,0 +1,24 @@
+# Dependencias y builds de frontend
+client/node_modules/
+client/dist/
+client/dist-ssr/
+*.local
+
+# Builds de Rust y ejecutables
+server/target/
+*.exe
+*.pdb
+
+# Base de datos SQLite local y archivos temporales
+*.db
+*.db-shm
+*.db-wal
+
+# Logs y editores
+logs/
+*.log
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
