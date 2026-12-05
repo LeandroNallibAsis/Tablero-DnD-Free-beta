@@ -11,6 +11,107 @@ fn default_layer() -> String {
     "tokens".to_string()
 }
 
+fn default_team() -> String {
+    "players".to_string()
+}
+
+fn default_light_color() -> String {
+    "#f59e0b".to_string()
+}
+
+fn default_display_2d() -> String {
+    "circle".to_string()
+}
+
+fn default_display_3d() -> String {
+    "standee".to_string()
+}
+
+fn default_asset_folder() -> String {
+    "General".to_string()
+}
+
+fn default_asset_visibility() -> String {
+    "private".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct LayerConfig {
+    #[serde(default)]
+    pub hidden: bool,
+    #[serde(default)]
+    pub locked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpawnZone {
+    pub x: f64,
+    pub y: f64,
+}
+
+fn default_light_preset() -> String {
+    "neutral".to_string()
+}
+fn default_sun_angle() -> f64 {
+    135.0
+}
+fn default_light_intensity() -> f64 {
+    1.0
+}
+fn default_white() -> String {
+    "#ffffff".to_string()
+}
+fn default_weather_preset() -> String {
+    "none".to_string()
+}
+fn default_sky_preset() -> String {
+    "default".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AmbientSettings {
+    #[serde(default = "default_light_preset")]
+    pub light_preset: String,
+    #[serde(default = "default_sun_angle")]
+    pub sun_angle: f64,
+    #[serde(default = "default_light_intensity")]
+    pub light_intensity: f64,
+    #[serde(default = "default_white")]
+    pub light_color: String,
+    #[serde(default = "default_weather_preset")]
+    pub weather_preset: String,
+    #[serde(default)]
+    pub rain_pct: f64,
+    #[serde(default)]
+    pub snow_pct: f64,
+    #[serde(default)]
+    pub wind_speed: f64,
+    #[serde(default)]
+    pub fog_density: f64,
+    #[serde(default)]
+    pub auto_lightning: bool,
+    #[serde(default = "default_sky_preset")]
+    pub sky_preset: String,
+}
+
+impl Default for AmbientSettings {
+    fn default() -> Self {
+        Self {
+            light_preset: default_light_preset(),
+            sun_angle: default_sun_angle(),
+            light_intensity: default_light_intensity(),
+            light_color: default_white(),
+            weather_preset: default_weather_preset(),
+            rain_pct: 0.0,
+            snow_pct: 0.0,
+            wind_speed: 0.0,
+            fog_density: 0.0,
+            auto_lightning: false,
+            sky_preset: default_sky_preset(),
+        }
+    }
+}
+
 fn default_hp() -> i32 {
     10
 }
@@ -93,6 +194,10 @@ pub struct MapProp {
     pub locked: bool,
     #[serde(default)]
     pub light_radius: f64,
+    #[serde(default = "default_light_color")]
+    pub light_color: String,
+    #[serde(default)]
+    pub model_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -116,8 +221,24 @@ pub struct AssetItem {
     pub name: String,
     pub category: String,
     pub url: String,
+    #[serde(default = "default_asset_folder")]
+    pub folder: String,
+    #[serde(default = "default_asset_visibility")]
+    pub visibility: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
     #[serde(default)]
     pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssetFolder {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default = "default_asset_visibility")]
+    pub visibility: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,12 +264,28 @@ pub struct TokenMove {
     pub y: f64,
 }
 
+fn default_diagonal_rule() -> String {
+    "free".to_string()
+}
+
+fn default_snap_mode() -> String {
+    "center".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GridConfig {
     pub size: f64,
     pub offset_x: f64,
     pub offset_y: f64,
     pub alpha: f64,
+    #[serde(default)]
+    pub map_cols: f64,
+    #[serde(default)]
+    pub map_rows: f64,
+    #[serde(default = "default_diagonal_rule")]
+    pub diagonal_rule: String,
+    #[serde(default = "default_snap_mode")]
+    pub snap_mode: String,
 }
 
 impl Default for GridConfig {
@@ -158,6 +295,10 @@ impl Default for GridConfig {
             offset_x: 0.0,
             offset_y: 0.0,
             alpha: 0.45,
+            map_cols: 0.0,
+            map_rows: 0.0,
+            diagonal_rule: default_diagonal_rule(),
+            snap_mode: default_snap_mode(),
         }
     }
 }
@@ -234,6 +375,12 @@ pub struct CampaignInfo {
     pub has_gm_pin: bool,
     #[serde(default)]
     pub scene_count: usize,
+    #[serde(default)]
+    pub private_notes: String,
+    #[serde(default)]
+    pub allow_guest: bool,
+    #[serde(default)]
+    pub disabled_manuals: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -301,6 +448,38 @@ pub struct SheetAction {
     pub recharge: Option<String>,
     #[serde(default = "default_true")]
     pub recharged: bool,
+    #[serde(default)]
+    pub folder: String,
+}
+
+fn default_companion_ac() -> i32 {
+    12
+}
+
+fn default_companion_color() -> String {
+    "#22c55e".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompanionEntry {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub creature_type: String,
+    #[serde(default = "default_hp")]
+    pub hp: i32,
+    #[serde(default = "default_hp")]
+    pub max_hp: i32,
+    #[serde(default = "default_companion_ac")]
+    pub ac: i32,
+    #[serde(default = "default_size")]
+    pub size: u32,
+    #[serde(default = "default_companion_color")]
+    pub color: String,
+    #[serde(default)]
+    pub avatar: Option<String>,
+    #[serde(default)]
+    pub notes: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -486,6 +665,8 @@ pub struct CharacterSheet {
     pub notes: String,
     #[serde(default)]
     pub actions: Vec<SheetAction>,
+    #[serde(default)]
+    pub companions: Vec<CompanionEntry>,
 }
 
 impl Default for CharacterSheet {
@@ -528,6 +709,7 @@ impl Default for CharacterSheet {
             xp: 0,
             notes: String::new(),
             actions: Vec::new(),
+            companions: Vec::new(),
         }
     }
 }
@@ -573,6 +755,22 @@ pub struct Token {
     pub vision_angle: f64,
     #[serde(default)]
     pub timed_effects: Vec<TimedEffect>,
+    #[serde(default = "default_team")]
+    pub team: String,
+    #[serde(default)]
+    pub hide_name: bool,
+    #[serde(default)]
+    pub light_radius: f64,
+    #[serde(default = "default_light_color")]
+    pub light_color: String,
+    #[serde(default = "default_display_2d")]
+    pub display_2d: String,
+    #[serde(default = "default_display_3d")]
+    pub display_3d: String,
+    #[serde(default)]
+    pub model_id: Option<String>,
+    #[serde(default)]
+    pub last_trail: Vec<DrawPoint>,
     #[serde(default)]
     pub sheet: CharacterSheet,
 }
@@ -637,11 +835,28 @@ pub enum ClientMessage {
         #[serde(default)]
         owner: Option<String>,
         #[serde(default)]
+        team: Option<String>,
+        #[serde(default)]
+        hide_name: Option<bool>,
+        #[serde(default)]
+        light_radius: Option<f64>,
+        #[serde(default)]
+        light_color: Option<String>,
+        #[serde(default)]
+        display_2d: Option<String>,
+        #[serde(default)]
+        display_3d: Option<String>,
+        #[serde(default)]
+        model_id: Option<String>,
+        #[serde(default)]
         sheet: Option<CharacterSheet>,
     },
     UpdateToken {
         id: String,
         label: Option<String>,
+        color: Option<String>,
+        size: Option<u32>,
+        layer: Option<String>,
         hp: Option<i32>,
         max_hp: Option<i32>,
         ac: Option<i32>,
@@ -652,11 +867,41 @@ pub enum ClientMessage {
         vision_range: Option<f64>,
         conditions: Option<Vec<String>>,
         owner: Option<Option<String>>,
+        team: Option<String>,
+        hide_name: Option<bool>,
+        light_radius: Option<f64>,
+        light_color: Option<String>,
+        display_2d: Option<String>,
+        display_3d: Option<String>,
+        model_id: Option<Option<String>>,
         temp_hp: Option<i32>,
         rotation: Option<f64>,
         vision_angle: Option<f64>,
         timed_effects: Option<Vec<TimedEffect>>,
         sheet: Option<CharacterSheet>,
+    },
+    SetLayerState {
+        layer: String,
+        hidden: bool,
+        locked: bool,
+    },
+    SetCameraLock {
+        locked: bool,
+    },
+    SetSpawnZone {
+        spawn_zone: Option<SpawnZone>,
+    },
+    CloneScene {
+        name: String,
+    },
+    GroupHpAdjust {
+        token_ids: Vec<String>,
+        delta: i32,
+    },
+    GroupRest {
+        kind: String,
+        #[serde(default)]
+        token_ids: Vec<String>,
     },
     RemoveToken { id: String },
     NextTurn,
@@ -710,6 +955,8 @@ pub enum ClientMessage {
     RemoveDrawing { id: String },
     ClearDrawings,
     SetWeather { weather: String },
+    SetAmbience { ambience: AmbientSettings },
+    TriggerLightning,
     CreateScene { name: String },
     SwitchScene { scene_id: String },
     DeleteScene { scene_id: String },
@@ -738,6 +985,12 @@ pub enum ClientMessage {
         description: String,
         #[serde(default)]
         gm_secret: Option<String>,
+        #[serde(default)]
+        private_notes: Option<String>,
+        #[serde(default)]
+        allow_guest: Option<bool>,
+        #[serde(default)]
+        disabled_manuals: Option<Vec<String>>,
     },
     UpsertHandout {
         handout: Handout,
@@ -847,6 +1100,14 @@ pub enum ServerMessage {
         #[serde(default)]
         pins: Vec<MapPin>,
         #[serde(default)]
+        layers_state: HashMap<String, LayerConfig>,
+        #[serde(default)]
+        camera_locked: bool,
+        #[serde(default)]
+        spawn_zone: Option<SpawnZone>,
+        #[serde(default)]
+        ambience: AmbientSettings,
+        #[serde(default)]
         audio: AudioState,
         scenes: Vec<SceneInfo>,
         active_scene_id: String,
@@ -896,6 +1157,8 @@ pub enum ServerMessage {
         id: String,
         x: f64,
         y: f64,
+        #[serde(default)]
+        last_trail: Vec<DrawPoint>,
     },
     TokensMoved {
         moves: Vec<TokenMove>,
@@ -979,6 +1242,28 @@ pub enum ServerMessage {
         props: Vec<MapProp>,
         #[serde(default)]
         pins: Vec<MapPin>,
+        #[serde(default)]
+        layers_state: HashMap<String, LayerConfig>,
+        #[serde(default)]
+        spawn_zone: Option<SpawnZone>,
+        #[serde(default)]
+        ambience: AmbientSettings,
+    },
+    AmbienceUpdated {
+        ambience: AmbientSettings,
+    },
+    LightningTriggered,
+    LayerStateUpdated {
+        layers_state: HashMap<String, LayerConfig>,
+    },
+    CameraLockUpdated {
+        locked: bool,
+    },
+    SpawnZoneUpdated {
+        spawn_zone: Option<SpawnZone>,
+    },
+    TokensUpdated {
+        tokens: Vec<Token>,
     },
     PropsUpdated {
         props: Vec<MapProp>,

@@ -1,10 +1,12 @@
 <script lang="ts">
   import { SKILLS_5E, abilityMod, type AbilityKey } from '../lib/dnd5e';
-  import type { SheetAction, SpellEntry, Token } from '../lib/protocol';
+  import { LAYER_MENU_ORDER, type SheetAction, type SpellEntry, type Token } from '../lib/protocol';
 
   interface Props {
     token: Token;
     connected: boolean;
+    isGm?: boolean;
+    gridSize?: number;
     hasMultiattack: boolean;
     availableConditions: string[];
     onAdjustHp: (delta: number) => void;
@@ -20,6 +22,8 @@
     onSetVisionAngle: (angle: number) => void;
     onDuplicate: () => void;
     onUpdateAura: (radius: number, color?: string) => void;
+    onUpdateTokenFields?: (fields: Record<string, unknown>) => void;
+    onOpenTokenEditor?: () => void;
     onUploadAvatar: (file: File) => void;
     onDelete: () => void;
     onToggleCondition: (cond: string) => void;
@@ -30,6 +34,8 @@
   let {
     token,
     connected,
+    isGm = false,
+    gridSize = 50,
     hasMultiattack,
     availableConditions,
     onAdjustHp,
@@ -45,6 +51,8 @@
     onSetVisionAngle,
     onDuplicate,
     onUpdateAura,
+    onUpdateTokenFields,
+    onOpenTokenEditor,
     onUploadAvatar,
     onDelete,
     onToggleCondition,
@@ -90,6 +98,31 @@
   const skillProfMap = $derived<Record<string, number>>(sheet?.skill_proficiencies ?? {});
 
   const actions = $derived(sheet?.actions ?? []);
+  const resources = $derived(sheet?.resources ?? []);
+  const actionFolders = $derived.by(() => {
+    const set = new Set<string>();
+    for (const a of actions) {
+      const f = (a.folder ?? '').trim();
+      if (f) set.add(f);
+    }
+    return [...set];
+  });
+  let actionFolderFilter = $state('__all__');
+  const filteredActions = $derived(
+    actionFolderFilter === '__all__'
+      ? actions
+      : actions.filter((a) => (a.folder ?? '').trim() === actionFolderFilter)
+  );
+
+  function adjustResourceQuick(resId: string, delta: number) {
+    if (!sheet || !connected) return;
+    const nextRes = (sheet.resources ?? []).map((r) =>
+      r.id === resId
+        ? { ...r, current: Math.max(0, Math.min(r.max, r.current + delta)) }
+        : r
+    );
+    onUpdateTokenFields?.({ sheet: { ...sheet, resources: nextRes } });
+  }
   const spells = $derived(
     [...(sheet?.spells ?? [])].sort((a, b) => a.level - b.level || a.name.localeCompare(b.name))
   );
@@ -174,6 +207,56 @@
 
       {#if activePanel === 'attacks'}
         <div class="drawer-body">
+          {#if resources.length > 0}
+            <div class="resources-bar">
+              {#each resources as res (res.id)}
+                <div class="res-pill">
+                  <span class="res-pill-name">{res.name}</span>
+                  <button
+                    type="button"
+                    class="res-step"
+                    disabled={!connected || res.current <= 0}
+                    onclick={() => adjustResourceQuick(res.id, -1)}
+                  >
+                    −
+                  </button>
+                  <strong class="res-val">{res.current}/{res.max}</strong>
+                  <button
+                    type="button"
+                    class="res-step"
+                    disabled={!connected || res.current >= res.max}
+                    onclick={() => adjustResourceQuick(res.id, 1)}
+                  >
+                    +
+                  </button>
+                </div>
+              {/each}
+            </div>
+          {/if}
+
+          {#if actionFolders.length > 0}
+            <div class="folder-tabs">
+              <button
+                type="button"
+                class="folder-tab"
+                class:active={actionFolderFilter === '__all__'}
+                onclick={() => (actionFolderFilter = '__all__')}
+              >
+                Todas ({actions.length})
+              </button>
+              {#each actionFolders as fld (fld)}
+                <button
+                  type="button"
+                  class="folder-tab"
+                  class:active={actionFolderFilter === fld}
+                  onclick={() => (actionFolderFilter = fld)}
+                >
+                  📁 {fld}
+                </button>
+              {/each}
+            </div>
+          {/if}
+
           {#if hasMultiattack}
             <div class="drawer-banner">
               <button
@@ -187,16 +270,18 @@
             </div>
           {/if}
 
-          {#if actions.length === 0}
+          {#if filteredActions.length === 0}
             <div class="drawer-empty">
-              <span>Este token aún no tiene ataques cargados.</span>
-              <button type="button" class="pill-btn primary" onclick={onOpenSheet}>
-                Abrir Ficha para añadir
-              </button>
+              <span>{actions.length === 0 ? 'Este token aún no tiene ataques cargados.' : 'No hay acciones en esta carpeta.'}</span>
+              {#if actions.length === 0}
+                <button type="button" class="pill-btn primary" onclick={onOpenSheet}>
+                  Abrir Ficha para añadir
+                </button>
+              {/if}
             </div>
           {:else}
             <div class="action-grid">
-              {#each actions as act (act.id)}
+              {#each filteredActions as act (act.id)}
                 {@const atkFormula =
                   act.attack_bonus >= 0 ? `1d20+${act.attack_bonus}` : `1d20${act.attack_bonus}`}
                 <div class="action-card" class:depleted={Boolean(act.recharge && act.recharged === false)}>
@@ -475,6 +560,90 @@
             </div>
           </div>
 
+          {#if onUpdateTokenFields}
+            <div class="manage-row">
+              <span class="manage-label">Capa, Equipo, Modo 3D e Iluminación</span>
+              <div class="manage-controls">
+                {#if isGm}
+                  <select
+                    class="hud-select"
+                    value={token.layer}
+                    onchange={(e) =>
+                      onUpdateTokenFields?.({ layer: (e.currentTarget as HTMLSelectElement).value })}
+                    title="Capa del token"
+                  >
+                    {#each LAYER_MENU_ORDER as l (l.id)}
+                      <option value={l.id}>{l.icon} {l.label}</option>
+                    {/each}
+                  </select>
+                {/if}
+                <select
+                  class="hud-select"
+                  value={token.team ?? (token.layer === 'rivals' || token.layer === 'gm' ? 'rivals' : 'players')}
+                  onchange={(e) =>
+                    onUpdateTokenFields?.({ team: (e.currentTarget as HTMLSelectElement).value })}
+                  title="Equipo (comparte visión de niebla)"
+                >
+                  <option value="players">Equipo: Personajes</option>
+                  <option value="rivals">Equipo: Rivales</option>
+                  <option value="neutral">Equipo: Neutral</option>
+                </select>
+                <select
+                  class="hud-select"
+                  value={token.display_3d ?? 'standee'}
+                  onchange={(e) =>
+                    onUpdateTokenFields?.({
+                      display_3d: (e.currentTarget as HTMLSelectElement).value,
+                    })}
+                  title="Representación en Vista 3D"
+                >
+                  <option value="standee">3D: Miniatura vertical</option>
+                  <option value="flat">3D: Ficha plana en suelo</option>
+                </select>
+                <select
+                  class="hud-select"
+                  value={Math.round((token.light_radius ?? 0) / Math.max(20, gridSize))}
+                  onchange={(e) =>
+                    onUpdateTokenFields?.({
+                      light_radius:
+                        Number((e.currentTarget as HTMLSelectElement).value) *
+                        Math.max(20, gridSize),
+                    })}
+                  title="Luz emitida por este token"
+                >
+                  <option value={0}>Sin luz propia</option>
+                  <option value={2}>💡 Luz 10 ft</option>
+                  <option value={4}>🔥 Antorcha 20 ft</option>
+                  <option value={6}>🔦 Linterna 30 ft</option>
+                  <option value={12}>☀️ Luz 60 ft</option>
+                </select>
+                {#if (token.light_radius ?? 0) > 0}
+                  <input
+                    type="color"
+                    class="hud-color-picker"
+                    value={token.light_color ?? '#f59e0b'}
+                    onchange={(e) =>
+                      onUpdateTokenFields?.({
+                        light_color: (e.currentTarget as HTMLInputElement).value,
+                      })}
+                    title="Color de luz"
+                  />
+                {/if}
+                <label class="hud-inline-check">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(token.hide_name)}
+                    onchange={(e) =>
+                      onUpdateTokenFields?.({
+                        hide_name: (e.currentTarget as HTMLInputElement).checked,
+                      })}
+                  />
+                  <span>Ocultar nombre</span>
+                </label>
+              </div>
+            </div>
+          {/if}
+
           <div class="manage-row">
             <span class="manage-label">Condiciones y Estados</span>
             <div class="cond-list">
@@ -626,6 +795,11 @@
       <button type="button" class="hud-btn primary-outline" onclick={onOpenSheet}>
         📄 Ficha
       </button>
+      {#if onOpenTokenEditor}
+        <button type="button" class="hud-btn" onclick={onOpenTokenEditor} title="Configuración avanzada del token">
+          ✏️ Editar
+        </button>
+      {/if}
     </div>
   </div>
 </div>
@@ -866,6 +1040,69 @@
     display: flex;
     flex-direction: column;
     gap: 0.25rem;
+  }
+
+  .resources-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    margin-bottom: 0.45rem;
+  }
+  .res-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    background: #0f172a;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 0.18rem 0.4rem;
+    font-size: 0.73rem;
+  }
+  .res-pill-name {
+    color: #cbd5e1;
+    font-weight: 600;
+  }
+  .res-val {
+    color: #38bdf8;
+    min-width: 28px;
+    text-align: center;
+  }
+  .res-step {
+    background: #1e293b;
+    border: 1px solid #334155;
+    color: #e2e8f0;
+    border-radius: 4px;
+    width: 18px;
+    height: 18px;
+    line-height: 1;
+    cursor: pointer;
+    padding: 0;
+  }
+  .res-step:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .folder-tabs {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+    margin-bottom: 0.45rem;
+  }
+  .folder-tab {
+    background: #0f172a;
+    border: 1px solid #334155;
+    color: #94a3b8;
+    border-radius: 6px;
+    padding: 0.2rem 0.5rem;
+    font-size: 0.72rem;
+    cursor: pointer;
+  }
+  .folder-tab.active {
+    background: #1d4ed8;
+    border-color: #3b82f6;
+    color: #ffffff;
+    font-weight: 600;
   }
 
   .skill-search {
@@ -1154,6 +1391,14 @@
   }
   .hidden-file {
     display: none;
+  }
+  .hud-inline-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.3rem;
+    font-size: 0.72rem;
+    color: #cbd5e1;
+    cursor: pointer;
   }
 
   .cond-chip {

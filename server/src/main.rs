@@ -21,10 +21,11 @@ use crate::{
     db::Db,
     state::AppState,
     ws::{
-        create_asset_handler, create_campaign_handler, delete_asset_handler,
-        delete_campaign_handler, delete_compendium_handler, delete_manual_handler,
-        import_manual_handler, list_assets_handler, list_campaigns_handler,
-        list_compendium_handler, list_manuals_handler, toggle_manual_handler,
+        create_asset_handler, create_campaign_handler, delete_asset_folder_handler,
+        delete_asset_handler, delete_campaign_handler, delete_compendium_handler,
+        delete_manual_handler, import_manual_handler, list_asset_folders_handler,
+        list_assets_handler, list_campaigns_handler, list_compendium_handler,
+        list_manuals_handler, save_asset_folder_handler, toggle_manual_handler,
         upsert_compendium_handler, ws_handler,
     },
 };
@@ -56,6 +57,11 @@ async fn main() {
         .route("/api/compendium/{id}", delete(delete_compendium_handler))
         .route("/api/assets", get(list_assets_handler).post(create_asset_handler))
         .route("/api/assets/{id}", delete(delete_asset_handler))
+        .route(
+            "/api/asset-folders",
+            get(list_asset_folders_handler).post(save_asset_folder_handler),
+        )
+        .route("/api/asset-folders/{id}", delete(delete_asset_folder_handler))
         .route("/ws/{room_id}", get(ws_handler))
         .layer(CorsLayer::permissive())
         .with_state(state);

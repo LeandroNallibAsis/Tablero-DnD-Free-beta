@@ -16,6 +16,7 @@ fn action(
         multiattack_reps,
         recharge: recharge.map(|s| s.to_string()),
         recharged: true,
+        folder: String::new(),
     }
 }
 

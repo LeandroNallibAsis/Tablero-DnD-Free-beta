@@ -1,7 +1,14 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import type { CampaignInfo, RoomUser, SceneInfo, Token } from '../lib/protocol';
+  import type { CampaignInfo, DiceRollResult, RoomUser, SceneInfo, Token } from '../lib/protocol';
   import { getApiBase, type ConnectionStatus } from '../lib/ws';
+
+  interface HubChatEntry {
+    sender: string;
+    text?: string;
+    roll?: DiceRollResult;
+    system?: boolean;
+  }
 
   interface Props {
     campaign: CampaignInfo;
@@ -18,6 +25,9 @@
     propsCount: number;
     roomUsers: RoomUser[];
     lightTheme: boolean;
+    messages?: HubChatEntry[];
+    round?: number;
+    activeTurnId?: string | null;
     onUpdateUserName: (v: string) => void;
     onUpdateRoomId: (v: string) => void;
     onUpdateGmSecret: (v: string) => void;
@@ -38,6 +48,12 @@
     onOpenJukebox: () => void;
     onOpenHelp: () => void;
     onToggleTheme: () => void;
+    onSendChat?: (text: string) => void;
+    onRollFormula?: (formula: string) => void;
+    onNextTurn?: () => void;
+    onResetCombat?: () => void;
+    onAdjustHp?: (tokenId: string, delta: number) => void;
+    onSavePrivateNotes?: (notes: string) => void;
   }
 
   let {
@@ -55,6 +71,9 @@
     propsCount,
     roomUsers,
     lightTheme,
+    messages = [],
+    round = 1,
+    activeTurnId = null,
     onUpdateUserName,
     onUpdateRoomId,
     onUpdateGmSecret,
@@ -75,11 +94,23 @@
     onOpenJukebox,
     onOpenHelp,
     onToggleTheme,
+    onSendChat,
+    onRollFormula,
+    onNextTurn,
+    onResetCombat,
+    onAdjustHp,
+    onSavePrivateNotes,
   }: Props = $props();
 
-  type HubSection = 'overview' | 'characters' | 'scenes' | 'campaigns';
+  type HubSection = 'overview' | 'characters' | 'tracker' | 'scenes' | 'campaigns';
 
   let activeSection = $state<HubSection>('overview');
+  let hubChatInput = $state('');
+  let selectedTrackerId = $state<string | null>(null);
+  let dmNotesDraft = $state('');
+  $effect(() => {
+    dmNotesDraft = campaign.private_notes ?? '';
+  });
   let campaignsList = $state<CampaignInfo[]>([]);
   let loadingCampaigns = $state(false);
   let campaignsError = $state<string | null>(null);
@@ -200,6 +231,15 @@
         >
           <span>🧙</span>
           <span>Personajes ({tokens.length})</span>
+        </button>
+        <button
+          type="button"
+          class="rail-item"
+          class:active={activeSection === 'tracker'}
+          onclick={() => (activeSection = 'tracker')}
+        >
+          <span>⚔️</span>
+          <span>Tiradas y Registro</span>
         </button>
         <button
           type="button"
@@ -434,6 +474,159 @@
             </button>
           </div>
         </section>
+        {#if isGm && onSavePrivateNotes}
+          <div class="dm-notes-box">
+            <div class="dm-notes-head">
+              <strong>🗒️ Notas privadas del DM</strong>
+              <button
+                type="button"
+                class="btn-primary-sm"
+                disabled={!connected}
+                onclick={() => onSavePrivateNotes?.(dmNotesDraft)}
+              >
+                Guardar notas
+              </button>
+            </div>
+            <textarea
+              rows="3"
+              bind:value={dmNotesDraft}
+              placeholder="Notas ocultas de campaña (solo visibles para el DM)..."
+              disabled={!connected}
+            ></textarea>
+          </div>
+        {/if}
+      {:else if activeSection === 'tracker'}
+        <div class="section-header">
+          <div>
+            <h2>⚔️ Tiradas y Registro de Combate</h2>
+            <p>Lleva turnos, PG y tiradas de dados sin necesidad de abrir el tablero táctico.</p>
+          </div>
+          <button type="button" class="btn-enter-board" onclick={onEnterBoard}>
+            🎲 Abrir Tablero
+          </button>
+        </div>
+
+        <div class="tracker-grid">
+          <div class="tracker-panel">
+            <div class="tracker-head">
+              <strong>Combate · Asalto {round}</strong>
+              <div class="tracker-head-btns">
+                <button
+                  type="button"
+                  class="btn-primary-sm"
+                  disabled={!connected}
+                  onclick={() => onNextTurn?.()}
+                >
+                  Siguiente ▶
+                </button>
+                <button
+                  type="button"
+                  class="btn-outline"
+                  disabled={!connected}
+                  onclick={() => onResetCombat?.()}
+                  title="Reiniciar asalto"
+                >
+                  ↺
+                </button>
+              </div>
+            </div>
+            <div class="tracker-tokens">
+              {#if tokens.length === 0}
+                <p class="muted-text">No hay combatientes en la escena actual.</p>
+              {:else}
+                {#each [...tokens].sort((a, b) => (b.initiative ?? -999) - (a.initiative ?? -999)) as tok (tok.id)}
+                  <div
+                    class="tracker-card"
+                    class:active-turn={tok.id === activeTurnId}
+                    class:selected={tok.id === selectedTrackerId}
+                    role="button"
+                    tabindex="0"
+                    onclick={() => (selectedTrackerId = tok.id)}
+                    onkeydown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') selectedTrackerId = tok.id;
+                    }}
+                  >
+                    <div class="tracker-card-top">
+                      <span class="t-dot" style:background={tok.color}></span>
+                      <strong>{tok.label}</strong>
+                      <small>Init: {tok.initiative ?? '--'} · CA {tok.ac}</small>
+                    </div>
+                    <div class="tracker-hp-row">
+                      <span class="hp-pill">PG {tok.hp}/{tok.max_hp}</span>
+                      <div class="hp-btns">
+                        <button type="button" disabled={!connected} onclick={(e) => { e.stopPropagation(); onAdjustHp?.(tok.id, -5); }}>-5</button>
+                        <button type="button" disabled={!connected} onclick={(e) => { e.stopPropagation(); onAdjustHp?.(tok.id, -1); }}>-1</button>
+                        <button type="button" disabled={!connected} onclick={(e) => { e.stopPropagation(); onAdjustHp?.(tok.id, 1); }}>+1</button>
+                        <button type="button" disabled={!connected} onclick={(e) => { e.stopPropagation(); onAdjustHp?.(tok.id, 5); }}>+5</button>
+                      </div>
+                    </div>
+                  </div>
+                {/each}
+              {/if}
+            </div>
+          </div>
+
+          <div class="tracker-panel">
+            <div class="tracker-head">
+              <strong>🎲 Sala de Chat y Dados</strong>
+              <div class="hub-dice-row">
+                {#each ['1d4', '1d6', '1d8', '1d10', '1d12', '1d20', '1d100'] as f}
+                  <button
+                    type="button"
+                    class="hub-die-btn"
+                    disabled={!connected}
+                    onclick={() => onRollFormula?.(f)}
+                  >
+                    {f.replace('1', '')}
+                  </button>
+                {/each}
+              </div>
+            </div>
+            <div class="tracker-chat-log">
+              {#each messages as entry}
+                {#if entry.roll}
+                  <div class="hub-roll-card">
+                    <div class="hub-roll-top">
+                      <strong>{entry.sender}</strong>
+                      <span>{entry.roll.formula} → <strong>{entry.roll.total}</strong></span>
+                    </div>
+                    {#if connected && selectedTrackerId && entry.roll.total !== 0}
+                      <div class="hub-roll-apply">
+                        <button type="button" onclick={() => onAdjustHp?.(selectedTrackerId!, -Math.abs(entry.roll!.total))}>
+                          💥 -{Math.abs(entry.roll.total)}
+                        </button>
+                        <button type="button" onclick={() => onAdjustHp?.(selectedTrackerId!, Math.abs(entry.roll!.total))}>
+                          💚 +{Math.abs(entry.roll.total)}
+                        </button>
+                      </div>
+                    {/if}
+                  </div>
+                {:else}
+                  <div class="hub-msg" class:system={entry.system}>
+                    <strong>{entry.sender}:</strong> <span>{entry.text}</span>
+                  </div>
+                {/if}
+              {/each}
+            </div>
+            <form
+              class="tracker-chat-form"
+              onsubmit={(e) => {
+                e.preventDefault();
+                if (!hubChatInput.trim() || !connected) return;
+                onSendChat?.(hubChatInput.trim());
+                hubChatInput = '';
+              }}
+            >
+              <input
+                type="text"
+                bind:value={hubChatInput}
+                placeholder="Mensaje o /r 1d20+5..."
+                disabled={!connected}
+              />
+              <button type="submit" class="btn-primary-sm" disabled={!connected}>Enviar</button>
+            </form>
+          </div>
+        </div>
       {:else if activeSection === 'characters'}
         <div class="section-header">
           <div>
@@ -1286,8 +1479,193 @@
       padding: 1rem;
     }
     .conn-fields,
-    .campaigns-split {
+    .campaigns-split,
+    .tracker-grid {
       grid-template-columns: 1fr;
     }
+  }
+
+  .dm-notes-box {
+    margin-top: 1rem;
+    background: #0f172a;
+    border: 1px solid #1e293b;
+    border-radius: 10px;
+    padding: 0.75rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+  }
+  .dm-notes-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .dm-notes-box textarea {
+    background: #020617;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    color: #e2e8f0;
+    padding: 0.45rem 0.6rem;
+    font-size: 0.82rem;
+    resize: vertical;
+  }
+
+  .tracker-grid {
+    display: grid;
+    grid-template-columns: 1fr 1.15fr;
+    gap: 1rem;
+    align-items: start;
+  }
+  .tracker-panel {
+    background: #0f172a;
+    border: 1px solid #1e293b;
+    border-radius: 10px;
+    padding: 0.75rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+  }
+  .tracker-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+  }
+  .tracker-head-btns,
+  .hub-dice-row {
+    display: flex;
+    gap: 0.28rem;
+    flex-wrap: wrap;
+  }
+  .hub-die-btn {
+    background: #1e293b;
+    border: 1px solid #334155;
+    color: #e2e8f0;
+    border-radius: 5px;
+    padding: 0.18rem 0.4rem;
+    font-size: 0.72rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .hub-die-btn:hover:not(:disabled) {
+    background: #2563eb;
+    border-color: #3b82f6;
+  }
+  .tracker-tokens {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    max-height: 440px;
+    overflow-y: auto;
+  }
+  .tracker-card {
+    background: #020617;
+    border: 1px solid #1e293b;
+    border-radius: 8px;
+    padding: 0.5rem 0.6rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    cursor: pointer;
+  }
+  .tracker-card.active-turn {
+    border-color: #f59e0b;
+  }
+  .tracker-card.selected {
+    border-color: #38bdf8;
+    background: rgba(14, 165, 233, 0.08);
+  }
+  .tracker-card-top {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    font-size: 0.82rem;
+  }
+  .tracker-card-top small {
+    margin-left: auto;
+    color: #94a3b8;
+  }
+  .t-dot {
+    width: 9px;
+    height: 9px;
+    border-radius: 50%;
+  }
+  .tracker-hp-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 0.76rem;
+  }
+  .hp-pill {
+    color: #4ade80;
+    font-weight: 600;
+  }
+  .hp-btns {
+    display: flex;
+    gap: 0.2rem;
+  }
+  .hp-btns button {
+    background: #1e293b;
+    border: 1px solid #334155;
+    color: #e2e8f0;
+    border-radius: 4px;
+    padding: 0.14rem 0.35rem;
+    font-size: 0.72rem;
+    cursor: pointer;
+  }
+  .tracker-chat-log {
+    max-height: 360px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    font-size: 0.8rem;
+  }
+  .hub-msg.system {
+    color: #94a3b8;
+    font-style: italic;
+  }
+  .hub-roll-card {
+    background: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 0.4rem 0.55rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+  }
+  .hub-roll-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+  }
+  .hub-roll-apply {
+    display: flex;
+    gap: 0.35rem;
+  }
+  .hub-roll-apply button {
+    flex: 1;
+    background: #0f172a;
+    border: 1px solid #334155;
+    color: #e2e8f0;
+    border-radius: 4px;
+    padding: 0.18rem;
+    font-size: 0.72rem;
+    cursor: pointer;
+  }
+  .tracker-chat-form {
+    display: flex;
+    gap: 0.4rem;
+  }
+  .tracker-chat-form input {
+    flex: 1;
+    min-width: 0;
+    background: #020617;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    color: #e2e8f0;
+    padding: 0.35rem 0.55rem;
+    font-size: 0.8rem;
   }
 </style>

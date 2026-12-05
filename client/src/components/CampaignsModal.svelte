@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import type { CampaignInfo, RoomUser } from '../lib/protocol';
+  import type { CampaignInfo, ManualInfo, RoomUser } from '../lib/protocol';
   import { getApiBase } from '../lib/ws';
 
   interface Props {
@@ -10,7 +10,14 @@
     connected: boolean;
     onClose: () => void;
     onSelectCampaign: (roomId: string) => void;
-    onUpdateCampaign: (name: string, description: string, gmSecret?: string) => void;
+    onUpdateCampaign: (
+      name: string,
+      description: string,
+      gmSecret?: string,
+      privateNotes?: string,
+      allowGuest?: boolean,
+      disabledManuals?: string[]
+    ) => void;
   }
 
   let {
@@ -37,11 +44,35 @@
   let editDesc = $state('');
   let editPin = $state('');
   let updatePin = $state(false);
+  let editPrivateNotes = $state('');
+  let editAllowGuest = $state(false);
+  let editDisabledManuals = $state<string[]>([]);
+  let manualsList = $state<ManualInfo[]>([]);
 
   $effect(() => {
     editName = currentCampaign.name;
     editDesc = currentCampaign.description;
+    editPrivateNotes = currentCampaign.private_notes ?? '';
+    editAllowGuest = Boolean(currentCampaign.allow_guest);
+    editDisabledManuals = [...(currentCampaign.disabled_manuals ?? [])];
   });
+
+  async function fetchManuals() {
+    try {
+      const res = await fetch(`${getApiBase()}/api/manuals`);
+      if (res.ok) manualsList = (await res.json()) as ManualInfo[];
+    } catch {
+      // ignore
+    }
+  }
+
+  function toggleCampaignManual(manualId: string) {
+    if (editDisabledManuals.includes(manualId)) {
+      editDisabledManuals = editDisabledManuals.filter((id) => id !== manualId);
+    } else {
+      editDisabledManuals = [...editDisabledManuals, manualId];
+    }
+  }
 
   async function fetchCampaigns() {
     loading = true;
@@ -100,6 +131,7 @@
 
   onMount(() => {
     fetchCampaigns();
+    fetchManuals();
   });
 </script>
 
@@ -160,6 +192,31 @@
               Descripción
               <textarea rows="2" bind:value={editDesc}></textarea>
             </label>
+            <label>
+              🗒️ Notas privadas (solo DM)
+              <textarea rows="2" bind:value={editPrivateNotes} placeholder="Secretos, tramas, pistas ocultas..."></textarea>
+            </label>
+            <label class="check-row">
+              <input type="checkbox" bind:checked={editAllowGuest} />
+              <span>👁️ Permitir acceso invitado (solo lectura)</span>
+            </label>
+            {#if manualsList.length > 0}
+              <div class="manuals-filter">
+                <span>📘 Libros de reglas activos en campaña</span>
+                <div class="manuals-checks">
+                  {#each manualsList as m (m.id)}
+                    <label class="check-row">
+                      <input
+                        type="checkbox"
+                        checked={!editDisabledManuals.includes(m.id)}
+                        onchange={() => toggleCampaignManual(m.id)}
+                      />
+                      <span>{m.title} ({m.entry_count})</span>
+                    </label>
+                  {/each}
+                </div>
+              </div>
+            {/if}
             <label class="check-row">
               <input type="checkbox" bind:checked={updatePin} />
               <span>Cambiar PIN de DM (actual: {currentCampaign.has_gm_pin ? '🔒 Protegido' : '🔓 Abierto'})</span>
@@ -178,7 +235,10 @@
                 onUpdateCampaign(
                   editName.trim() || currentCampaign.id,
                   editDesc,
-                  updatePin ? editPin : undefined
+                  updatePin ? editPin : undefined,
+                  editPrivateNotes,
+                  editAllowGuest,
+                  editDisabledManuals
                 )
               }
             >

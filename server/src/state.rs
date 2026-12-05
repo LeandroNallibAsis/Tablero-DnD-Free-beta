@@ -4,8 +4,8 @@ use tokio::sync::{broadcast, RwLock};
 use crate::{
     db::Db,
     protocol::{
-        AudioState, FogReveal, GridConfig, MapDrawing, MapPin, MapProp, PinnedTemplate, RoomUser,
-        SceneInfo, Token, Wall,
+        AmbientSettings, AudioState, FogReveal, GridConfig, LayerConfig, MapDrawing, MapPin,
+        MapProp, PinnedTemplate, RoomUser, SceneInfo, SpawnZone, Token, Wall,
     },
 };
 
@@ -40,6 +40,10 @@ pub struct Room {
     pub ambient_light: Arc<RwLock<String>>,
     pub props: Arc<RwLock<Vec<MapProp>>>,
     pub pins: Arc<RwLock<Vec<MapPin>>>,
+    pub layers_state: Arc<RwLock<HashMap<String, LayerConfig>>>,
+    pub camera_locked: Arc<RwLock<bool>>,
+    pub spawn_zone: Arc<RwLock<Option<SpawnZone>>>,
+    pub ambience: Arc<RwLock<AmbientSettings>>,
     pub audio: Arc<RwLock<AudioState>>,
     pub users: Arc<RwLock<HashMap<String, RoomUser>>>,
 }
@@ -73,6 +77,10 @@ impl Room {
             ambient_light: Arc::new(RwLock::new(loaded.active_scene.ambient_light)),
             props: Arc::new(RwLock::new(loaded.active_scene.props)),
             pins: Arc::new(RwLock::new(loaded.active_scene.pins)),
+            layers_state: Arc::new(RwLock::new(loaded.active_scene.layers_state)),
+            camera_locked: Arc::new(RwLock::new(false)),
+            spawn_zone: Arc::new(RwLock::new(loaded.active_scene.spawn_zone)),
+            ambience: Arc::new(RwLock::new(loaded.active_scene.ambience)),
             audio: Arc::new(RwLock::new(AudioState::default())),
             users: Arc::new(RwLock::new(HashMap::new())),
         }

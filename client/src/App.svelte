@@ -1,6 +1,8 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
   import VttBoard, { type BoardTool } from './board/VttBoard.svelte';
+  import VttBoard3D from './board/VttBoard3D.svelte';
+  import AmbiencePanel from './components/AmbiencePanel.svelte';
   import AssetsPropsModal from './components/AssetsPropsModal.svelte';
   import BestiaryModal from './components/BestiaryModal.svelte';
   import CampaignHub from './components/CampaignHub.svelte';
@@ -12,41 +14,54 @@
   import JournalModal from './components/JournalModal.svelte';
   import JukeboxModal from './components/JukeboxModal.svelte';
   import LootModal from './components/LootModal.svelte';
+  import MapSizeModal from './components/MapSizeModal.svelte';
+  import MiniaturesGalleryModal from './components/MiniaturesGalleryModal.svelte';
+  import SceneryGalleryModal from './components/SceneryGalleryModal.svelte';
+  import SessionActionModal from './components/SessionActionModal.svelte';
   import TokenActionBar from './components/TokenActionBar.svelte';
+  import TokenEditorModal from './components/TokenEditorModal.svelte';
   import { VttAudioEngine } from './lib/audio';
+  import type { MiniatureSpec } from './lib/models3d/miniaturesCatalog';
   import { VttSocket, getApiBase, type ConnectionStatus } from './lib/ws';
-  import type {
-    AmbientLight,
-    AudioState,
-    CampaignInfo,
-    CharacterSheet,
-    CompendiumEntry,
-    DiceRollResult,
-    DrawPoint,
-    FogReveal,
-    GridConfig,
-    Handout,
-    LootItemInput,
-    MapDrawing,
-    MapPin,
-    MapPing,
-    MapProp,
-    MonsterTemplate,
-    PinnedTemplate,
-    RoomUser,
-    SceneInfo,
-    ServerMessage,
-    SheetAction,
-    SpawnEntry,
-    SpellEntry,
-    TemplateKind,
-    TimedEffect,
-    Token,
-    TokenLayer,
-    TokenMove,
-    Wall,
-    WallKind,
-    WeatherType,
+  import {
+    DEFAULT_AMBIENCE,
+    LAYER_MENU_ORDER,
+    type AmbientLight,
+    type AmbientSettings,
+    type AudioState,
+    type CampaignInfo,
+    type CharacterSheet,
+    type CompendiumEntry,
+    type DiagonalRule,
+    type DiceRollResult,
+    type DrawPoint,
+    type FogReveal,
+    type GridConfig,
+    type Handout,
+    type LayerConfig,
+    type LootItemInput,
+    type MapDrawing,
+    type MapPin,
+    type MapPing,
+    type MapProp,
+    type MonsterTemplate,
+    type PinnedTemplate,
+    type RoomUser,
+    type SceneInfo,
+    type ServerMessage,
+    type SheetAction,
+    type SnapMode,
+    type SpawnEntry,
+    type SpawnZone,
+    type SpellEntry,
+    type TemplateKind,
+    type TimedEffect,
+    type Token,
+    type TokenLayer,
+    type TokenMove,
+    type Wall,
+    type WallKind,
+    type WeatherType,
   } from './lib/protocol';
 
   interface ChatEntry {
@@ -56,10 +71,28 @@
     system?: boolean;
   }
 
-  type MenuId = 'tools' | 'table' | 'map' | 'fog' | 'scenes' | 'campaign' | null;
+  type MenuId =
+    | 'tools'
+    | 'layers'
+    | 'map'
+    | 'vision'
+    | 'scenes'
+    | 'tokens'
+    | 'session'
+    | 'dice'
+    | 'campaign'
+    | 'settings'
+    | null;
   type SidebarTab = 'chat' | 'combat';
 
   let activeView = $state<'hub' | 'board'>('hub');
+  let activeLayer = $state<TokenLayer>('tokens');
+  let layersState = $state<Record<string, LayerConfig>>({});
+  let showMovementTrail = $state(false);
+  let cameraLocked = $state(false);
+  let spawnZone = $state<SpawnZone | null>(null);
+  let cloneSceneName = $state('');
+  let sessionModalMode = $state<'hp' | 'rest' | 'xp' | null>(null);
 
   interface QuickMacro {
     id: string;
@@ -116,10 +149,46 @@
   let tokens = $state<Token[]>([]);
   let mapUrl = $state<string | null>(null);
   let mapInput = $state('');
-  let grid = $state<GridConfig>({ size: 50, offset_x: 0, offset_y: 0, alpha: 0.45 });
+  let grid = $state<GridConfig>({
+    size: 50,
+    offset_x: 0,
+    offset_y: 0,
+    alpha: 0.45,
+    map_cols: 0,
+    map_rows: 0,
+    diagonal_rule: 'free',
+    snap_mode: 'center',
+  });
 
   let round = $state(1);
   let activeTurnId = $state<string | null>(null);
+  let turnTimerLimit = $state(0);
+  let turnTimerLeft = $state(0);
+  let turnTimerPaused = $state(false);
+  let lastTimerTurnKey = '';
+
+  $effect(() => {
+    const key = `${round}:${activeTurnId ?? ''}:${turnTimerLimit}`;
+    if (key !== lastTimerTurnKey) {
+      lastTimerTurnKey = key;
+      turnTimerLeft = turnTimerLimit;
+    }
+  });
+
+  $effect(() => {
+    if (turnTimerLimit <= 0 || turnTimerPaused || activeView !== 'board') return;
+    const id = setInterval(() => {
+      if (turnTimerLeft > 0) turnTimerLeft -= 1;
+    }, 1000);
+    return () => clearInterval(id);
+  });
+
+  function formatTimer(sec: number): string {
+    const s = Math.max(0, Math.floor(sec));
+    const m = Math.floor(s / 60);
+    const r = s % 60;
+    return `${m}:${r.toString().padStart(2, '0')}`;
+  }
 
   let fogEnabled = $state(false);
   let fogExplorer = $state(true);
@@ -170,12 +239,30 @@
 
   onMount(() => {
     fetchCompendium();
+    if (typeof window !== 'undefined') {
+      const urlRoom = new URLSearchParams(window.location.search).get('room')?.trim();
+      if (urlRoom) {
+        roomId = urlRoom;
+        messages = [
+          ...messages,
+          {
+            sender: 'Invitación',
+            text: `Sala "${urlRoom}" preseleccionada desde enlace de invitación.`,
+            system: true,
+          },
+        ];
+      }
+    }
   });
 
   let tool = $state<BoardTool>('select');
   let selectedTokenId = $state<string | null>(null);
   let selectedTokenIds = $state<string[]>([]);
   let openSheetTokenId = $state<string | null>(null);
+  let editingTokenId = $state<string | null>(null);
+  let showMiniaturesGallery = $state(false);
+  let showSceneryGallery = $state(false);
+  let miniatureTargetTokenId = $state<string | null>(null);
   let showHelp = $state(false);
   let openMenu = $state<MenuId>(null);
   let sidebarTab = $state<SidebarTab>('chat');
@@ -194,12 +281,16 @@
       'high'
   );
   let ambientLight = $state<AmbientLight>('day');
+  let ambience = $state<AmbientSettings>({ ...DEFAULT_AMBIENCE });
+  let lightningSeq = $state(0);
+  let showAmbiencePanel = $state(false);
   let cameraFocusSeq = 0;
   let cameraFocus = $state<{ id: number; x: number; y: number; zoom?: number } | null>(null);
   let viewportCenter = $state<{ x: number; y: number; zoom: number }>({ x: 400, y: 300, zoom: 1 });
   let awardXpAmount = $state(100);
   let awardXpReason = $state('');
   let uvttFileInputEl = $state<HTMLInputElement | null>(null);
+  let mapSizeDialog = $state<{ url: string; w: number; h: number; isNew: boolean } | null>(null);
 
   let props = $state<MapProp[]>([]);
   let pins = $state<MapPin[]>([]);
@@ -264,6 +355,7 @@
     draw_free: 'Pincel libre',
     draw_text: 'Texto en mapa',
     pin: 'Pin en mapa',
+    spawn_zone: 'Zona reaparición',
   };
 
   const quickRolls = [
@@ -278,8 +370,14 @@
     { label: '4dF', formula: '4dF' },
   ];
 
+  const campaignCompendium = $derived(
+    compendium.filter((e) => !(campaign.disabled_manuals ?? []).includes(e.manual_id))
+  );
+
   const selectedToken = $derived(tokens.find((t) => t.id === selectedTokenId) ?? null);
   const sheetToken = $derived(tokens.find((t) => t.id === openSheetTokenId) ?? null);
+  const editingToken = $derived(tokens.find((t) => t.id === editingTokenId) ?? null);
+  const miniatureTargetToken = $derived(tokens.find((t) => t.id === miniatureTargetTokenId) ?? null);
   const selectedHasMultiattack = $derived(
     (selectedToken?.sheet?.actions ?? []).reduce(
       (acc, a) => acc + (a.multiattack_reps ?? 0),
@@ -289,8 +387,18 @@
 
   const effectiveIsGm = $derived(isGm && !viewAsPlayer);
 
+  const activeLayerMeta = $derived(
+    LAYER_MENU_ORDER.find((l) => l.id === activeLayer) ?? LAYER_MENU_ORDER[2]
+  );
+  const activeLayerConfig = $derived(
+    layersState[activeLayer] ?? { hidden: false, locked: false }
+  );
+
   const visibleTokens = $derived(
-    tokens.filter((t) => t.layer !== 'gm' || effectiveIsGm)
+    tokens.filter(
+      (t) =>
+        effectiveIsGm || (t.layer !== 'gm' && !(layersState[t.layer]?.hidden ?? false))
+    )
   );
 
   const sortedCombatTokens = $derived(
@@ -333,6 +441,10 @@
           ambientLight = msg.ambient_light ?? 'day';
           props = msg.props ?? [];
           pins = msg.pins ?? [];
+          layersState = msg.layers_state ?? {};
+          cameraLocked = msg.camera_locked ?? false;
+          spawnZone = msg.spawn_zone ?? null;
+          ambience = msg.ambience ?? { ...DEFAULT_AMBIENCE };
           scenes = msg.scenes;
           activeSceneId = msg.active_scene_id;
           bestiary = msg.bestiary ?? [];
@@ -394,7 +506,9 @@
           break;
         case 'token_moved':
           tokens = tokens.map((t) =>
-            t.id === msg.id ? { ...t, x: msg.x, y: msg.y } : t
+            t.id === msg.id
+              ? { ...t, x: msg.x, y: msg.y, last_trail: msg.last_trail ?? t.last_trail }
+              : t
           );
           break;
         case 'tokens_moved': {
@@ -411,6 +525,13 @@
           break;
         case 'ambient_light_updated':
           ambientLight = msg.ambient;
+          break;
+        case 'ambience_updated':
+          ambience = msg.ambience;
+          break;
+        case 'lightning_triggered':
+          lightningSeq += 1;
+          audioEngine.playSfx('spell');
           break;
         case 'audio_updated':
           audioState = msg.audio;
@@ -444,6 +565,11 @@
         case 'token_updated':
           tokens = tokens.map((t) => (t.id === msg.token.id ? msg.token : t));
           break;
+        case 'tokens_updated': {
+          const updatedMap = new Map(msg.tokens.map((t) => [t.id, t]));
+          tokens = tokens.map((t) => updatedMap.get(t.id) ?? t);
+          break;
+        }
         case 'token_removed':
           tokens = tokens.filter((t) => t.id !== msg.id);
           if (selectedTokenId === msg.id) {
@@ -501,8 +627,20 @@
           ambientLight = msg.ambient_light ?? 'day';
           props = msg.props ?? [];
           pins = msg.pins ?? [];
+          layersState = msg.layers_state ?? {};
+          spawnZone = msg.spawn_zone ?? null;
+          ambience = msg.ambience ?? { ...DEFAULT_AMBIENCE };
           selectedTokenId = null;
           selectedTokenIds = [];
+          break;
+        case 'layer_state_updated':
+          layersState = msg.layers_state ?? {};
+          break;
+        case 'camera_lock_updated':
+          cameraLocked = msg.locked;
+          break;
+        case 'spawn_zone_updated':
+          spawnZone = msg.spawn_zone ?? null;
           break;
         case 'map_pinged':
           pingSeq += 1;
@@ -527,6 +665,27 @@
     openMenu = null;
   }
 
+  function selectActiveLayer(layer: TokenLayer) {
+    if (layer === 'gm' && !isGm) return;
+    activeLayer = layer;
+    newTokenLayer = layer;
+    drawLayer = layer === 'gm' ? 'gm' : 'tokens';
+  }
+
+  function toggleLayerFlag(layer: TokenLayer, field: 'hidden' | 'locked') {
+    if (!effectiveIsGm || status !== 'connected') return;
+    const curr = layersState[layer] ?? { hidden: false, locked: false };
+    const nextHidden = field === 'hidden' ? !curr.hidden : curr.hidden;
+    const nextLocked = field === 'locked' ? !curr.locked : curr.locked;
+    layersState = { ...layersState, [layer]: { hidden: nextHidden, locked: nextLocked } };
+    socket.send({
+      type: 'set_layer_state',
+      layer,
+      hidden: nextHidden,
+      locked: nextLocked,
+    });
+  }
+
   function handleConnect() {
     if (!roomId.trim() || !userName.trim()) return;
     socket.connect(roomId.trim(), userName.trim(), isGm, gmSecret);
@@ -548,13 +707,23 @@
     }
   }
 
-  function handleUpdateCampaign(name: string, description: string, newSecret?: string) {
+  function handleUpdateCampaign(
+    name: string,
+    description: string,
+    newSecret?: string,
+    privateNotes?: string,
+    allowGuest?: boolean,
+    disabledManuals?: string[]
+  ) {
     if (status !== 'connected') return;
     socket.send({
       type: 'update_campaign',
       name,
       description,
       gm_secret: newSecret,
+      private_notes: privateNotes,
+      allow_guest: allowGuest,
+      disabled_manuals: disabledManuals,
     });
   }
 
@@ -599,6 +768,8 @@
 
   function handleQuickRoll(formula: string) {
     if (status !== 'connected') return;
+    sidebarTab = 'chat';
+    sidebarCollapsed = false;
     socket.send({
       type: 'roll_dice',
       sender: userName.trim(),
@@ -622,6 +793,8 @@
     if (status !== 'connected') return;
     const cmd = macro.command.trim();
     if (!cmd) return;
+    sidebarTab = 'chat';
+    sidebarCollapsed = false;
     if (/^\/r(?:oll)?\s+/i.test(cmd)) {
       const formula = cmd.replace(/^\/r(?:oll)?\s+/i, '').trim();
       if (formula) handleQuickRoll(formula);
@@ -698,15 +871,20 @@
     const size = Number(newTokenSize) || 1;
     const hp = Math.max(1, Number(newTokenHp) || 10);
     const ac = Number(newTokenAc) || 10;
-    const offset = (size * 50) / 2;
+    const gs = Math.max(20, grid.size || 50);
+    const halfSpan = (size * gs) / 2;
+    const targetLayer = isGm ? newTokenLayer : 'tokens';
+    const base = targetLayer === 'tokens' && spawnZone ? spawnZone : viewportCenter;
+    const sx = Math.round((base.x - grid.offset_x - halfSpan) / gs) * gs + halfSpan + grid.offset_x;
+    const sy = Math.round((base.y - grid.offset_y - halfSpan) / gs) * gs + halfSpan + grid.offset_y;
     socket.send({
       type: 'add_token',
       label: newTokenLabel.trim(),
       color: newTokenColor,
       size,
-      layer: isGm ? newTokenLayer : 'tokens',
-      x: 100 + offset,
-      y: 100 + offset,
+      layer: targetLayer,
+      x: sx,
+      y: sy,
       hp,
       max_hp: hp,
       ac,
@@ -1063,12 +1241,6 @@
     socket.send({ type: 'update_token', id: token.id, timed_effects: next });
   }
 
-  function handleAmbientLightChange(next: AmbientLight) {
-    if (status !== 'connected') return;
-    ambientLight = next;
-    socket.send({ type: 'set_ambient_light', ambient: next });
-  }
-
   function handleFocusCameraAll() {
     if (status !== 'connected') return;
     socket.send({
@@ -1173,7 +1345,7 @@
       socket.send({
         type: 'import_uvtt',
         map_url: dataUrl,
-        grid: { size: gridPx, offset_x: 0, offset_y: 0, alpha: 0.45 },
+        grid: { size: gridPx, offset_x: 0, offset_y: 0, alpha: 0.45, map_cols: 0, map_rows: 0 },
         walls: wallsOut,
       });
       messages = [
@@ -1209,13 +1381,16 @@
   }) {
     if (status !== 'connected') return;
     const gs = Math.max(20, grid.size || 50);
-    const offset = (payload.size * gs) / 2;
+    const halfSpan = (payload.size * gs) / 2;
+    const base = spawnZone ?? viewportCenter;
+    const sx = Math.round((base.x - grid.offset_x - halfSpan) / gs) * gs + halfSpan + grid.offset_x;
+    const sy = Math.round((base.y - grid.offset_y - halfSpan) / gs) * gs + halfSpan + grid.offset_y;
     socket.send({
       type: 'add_token',
       ...payload,
       owner: isGm ? undefined : userName.trim(),
-      x: 150 + offset,
-      y: 150 + offset,
+      x: sx,
+      y: sy,
     });
   }
 
@@ -1391,11 +1566,6 @@
     openMenu = null;
   }
 
-  function handleWeatherChange(next: WeatherType) {
-    if (status !== 'connected') return;
-    socket.send({ type: 'set_weather', weather: next });
-  }
-
   function handleGridUpdate(partial: Partial<GridConfig>) {
     const next = { ...grid, ...partial };
     grid = next;
@@ -1451,6 +1621,79 @@
     socket.send({ type: 'delete_scene', scene_id: sceneId });
   }
 
+  function handleCloneScene() {
+    if (status !== 'connected') return;
+    const currName = scenes.find((s) => s.id === activeSceneId)?.name ?? 'Escena';
+    const name = cloneSceneName.trim() || `${currName} (Copia)`;
+    socket.send({ type: 'clone_scene', name });
+    cloneSceneName = '';
+    openMenu = null;
+  }
+
+  function handleSetSpawnZone(x: number, y: number) {
+    if (status !== 'connected' || !effectiveIsGm) return;
+    socket.send({ type: 'set_spawn_zone', spawn_zone: { x, y } });
+    tool = 'select';
+    messages = [
+      ...messages,
+      { sender: 'Escena', text: '📍 Zona de reaparición actualizada para esta escena.', system: true },
+    ];
+  }
+
+  function handleClearSpawnZone() {
+    if (status !== 'connected' || !effectiveIsGm) return;
+    socket.send({ type: 'set_spawn_zone', spawn_zone: null });
+    openMenu = null;
+  }
+
+  function handleToggleCameraLock() {
+    if (status !== 'connected' || !isGm) return;
+    socket.send({ type: 'set_camera_lock', locked: !cameraLocked });
+  }
+
+  async function handleInviteLink() {
+    openMenu = null;
+    if (typeof window === 'undefined') return;
+    const url = `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(roomId)}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      messages = [
+        ...messages,
+        { sender: 'Sala', text: `🔗 Enlace de invitación copiado: ${url}`, system: true },
+      ];
+    } catch {
+      messages = [
+        ...messages,
+        { sender: 'Sala', text: `🔗 Comparte este enlace: ${url}`, system: true },
+      ];
+    }
+  }
+
+  function handleToggleFullscreen() {
+    openMenu = null;
+    if (typeof document === 'undefined') return;
+    if (!document.fullscreenElement) {
+      document.documentElement.requestFullscreen?.().catch(() => {});
+    } else {
+      document.exitFullscreen?.().catch(() => {});
+    }
+  }
+
+  function handleGroupHpAdjust(tokenIds: string[], delta: number) {
+    if (status !== 'connected' || tokenIds.length === 0 || delta === 0) return;
+    socket.send({ type: 'group_hp_adjust', token_ids: tokenIds, delta });
+  }
+
+  function handleGroupRest(kind: 'short' | 'long', tokenIds: string[]) {
+    if (status !== 'connected') return;
+    socket.send({ type: 'group_rest', kind, token_ids: tokenIds });
+  }
+
+  function handleAwardXpIds(tokenIds: string[], xpEach: number, reason: string) {
+    if (status !== 'connected' || tokenIds.length === 0 || xpEach <= 0) return;
+    socket.send({ type: 'award_xp', token_ids: tokenIds, xp_each: xpEach, reason });
+  }
+
   function handleDeleteSelected() {
     if (status !== 'connected' || !selectedTokenId) return;
     socket.send({ type: 'remove_token', id: selectedTokenId });
@@ -1458,10 +1701,40 @@
     openMenu = null;
   }
 
-  function handleSetMapUrl() {
+  function loadImageSize(url: string): Promise<{ w: number; h: number } | null> {
+    return new Promise((resolve) => {
+      const img = new Image();
+      if (!url.startsWith('data:')) {
+        img.crossOrigin = 'anonymous';
+      }
+      img.onload = () => {
+        resolve({
+          w: img.naturalWidth || img.width || 1,
+          h: img.naturalHeight || img.height || 1,
+        });
+      };
+      img.onerror = () => resolve(null);
+      img.src = url;
+    });
+  }
+
+  async function handleSetMapUrl() {
     if (status !== 'connected') return;
     const url = mapInput.trim() || null;
-    socket.send({ type: 'set_map', url });
+    if (!url) {
+      socket.send({ type: 'set_map', url: null });
+      handleGridUpdate({ map_cols: 0, map_rows: 0 });
+      openMenu = null;
+      return;
+    }
+    const dims = await loadImageSize(url);
+    if (!dims) {
+      socket.send({ type: 'set_map', url });
+      handleGridUpdate({ map_cols: 0, map_rows: 0 });
+      openMenu = null;
+      return;
+    }
+    mapSizeDialog = { url, w: dims.w, h: dims.h, isNew: true };
     openMenu = null;
   }
 
@@ -1469,13 +1742,17 @@
     if (status !== 'connected') return;
     mapInput = '';
     socket.send({ type: 'set_map', url: null });
+    handleGridUpdate({ map_cols: 0, map_rows: 0 });
     openMenu = null;
   }
 
   function handleMapFileChange(e: Event) {
     const input = e.target as HTMLInputElement;
     const file = input.files?.[0];
-    if (!file || status !== 'connected') return;
+    if (!file || status !== 'connected') {
+      input.value = '';
+      return;
+    }
 
     const reader = new FileReader();
     reader.onload = () => {
@@ -1496,7 +1773,7 @@
         if (ctx) {
           ctx.drawImage(img, 0, 0, width, height);
           const compressed = canvas.toDataURL('image/webp', 0.85);
-          socket.send({ type: 'set_map', url: compressed });
+          mapSizeDialog = { url: compressed, w: width, h: height, isNew: true };
           openMenu = null;
         }
       };
@@ -1504,6 +1781,34 @@
     };
     reader.readAsDataURL(file);
     input.value = '';
+  }
+
+  async function handleOpenCurrentMapSize() {
+    if (status !== 'connected' || !mapUrl) return;
+    const targetUrl = mapUrl;
+    openMenu = null;
+    const dims = await loadImageSize(targetUrl);
+    if (!dims) {
+      messages = [
+        ...messages,
+        { sender: 'Sistema', text: 'No se pudo leer el tamaño de la imagen del mapa actual.', system: true },
+      ];
+      return;
+    }
+    mapSizeDialog = { url: targetUrl, w: dims.w, h: dims.h, isNew: false };
+  }
+
+  function handleConfirmMapSize(cols: number, rows: number) {
+    if (!mapSizeDialog || status !== 'connected') {
+      mapSizeDialog = null;
+      return;
+    }
+    const { url, isNew } = mapSizeDialog;
+    if (isNew) {
+      socket.send({ type: 'set_map', url });
+    }
+    handleGridUpdate({ map_cols: cols, map_rows: rows, offset_x: 0, offset_y: 0 });
+    mapSizeDialog = null;
   }
 
   function handleMapError(errorMsg: string) {
@@ -1569,6 +1874,9 @@
       propsCount={props.length}
       {roomUsers}
       {lightTheme}
+      {messages}
+      {round}
+      {activeTurnId}
       onUpdateUserName={(v) => (userName = v)}
       onUpdateRoomId={(v) => (roomId = v)}
       onUpdateGmSecret={(v) => (gmSecret = v)}
@@ -1592,6 +1900,15 @@
       }}
       onOpenHelp={() => (showHelp = true)}
       onToggleTheme={() => (lightTheme = !lightTheme)}
+      onSendChat={(text) => {
+        if (status === 'connected') socket.send({ type: 'chat', sender: userName.trim(), text });
+      }}
+      onRollFormula={(formula) => handleQuickRoll(formula)}
+      onNextTurn={handleNextTurn}
+      onResetCombat={handleResetCombat}
+      onAdjustHp={(tid, delta) => handleGroupHpAdjust([tid], delta)}
+      onSavePrivateNotes={(notes) =>
+        handleUpdateCampaign(campaign.name, campaign.description, undefined, notes, campaign.allow_guest)}
     />
   {:else}
   <header class="topbar" bind:this={topbarEl}>
@@ -1623,7 +1940,7 @@
       </div>
 
       <nav class="menu-bar">
-        <!-- Menú: Herramientas y Reglas -->
+        <!-- Menú: Herramientas -->
         <div class="dropdown">
           <button
             class="menu-trigger"
@@ -1631,558 +1948,531 @@
             class:active-tool={tool !== 'select'}
             onclick={() => toggleMenu('tools')}
           >
-            {toolLabels[tool]} <span class="caret">▾</span>
+            🛠 {toolLabels[tool]} <span class="caret">▾</span>
           </button>
           {#if openMenu === 'tools'}
-            <div class="dropdown-panel list-panel">
-              <button
-                class="dropdown-item"
-                class:selected={tool === 'select'}
-                onclick={() => selectTool('select')}
-              >
-                Mover / Seleccionar
-              </button>
-              <button
-                class="dropdown-item"
-                class:selected={tool === 'ping'}
-                onclick={() => selectTool('ping')}
-              >
-                Ping en mapa (Alt+Clic)
-              </button>
-              <button
-                class="dropdown-item"
-                class:selected={tool === 'pin'}
-                onclick={() => selectTool('pin')}
-              >
-                📍 Colocar Pin en mapa
-              </button>
-              <div class="panel-sep"></div>
-              <div class="panel-label">Medidores y Áreas</div>
-              <button
-                class="dropdown-item"
-                class:selected={tool === 'ruler'}
-                onclick={() => selectTool('ruler')}
-              >
-                Regla lineal
-              </button>
-              <button
-                class="dropdown-item"
-                class:selected={tool === 'circle'}
-                onclick={() => selectTool('circle')}
-              >
-                Área circular
-              </button>
-              <button
-                class="dropdown-item"
-                class:selected={tool === 'cone'}
-                onclick={() => selectTool('cone')}
-              >
-                Cono (D&D 5e)
-              </button>
-              <button
-                class="dropdown-item"
-                class:selected={tool === 'cube'}
-                onclick={() => selectTool('cube')}
-              >
-                Cubo (D&D 5e)
-              </button>
-              <button
-                class="dropdown-item"
-                class:selected={tool === 'line_aoe'}
-                onclick={() => selectTool('line_aoe')}
-              >
-                Línea / Rayo (5 ft)
-              </button>
-              <label class="checkbox-field pad-inline">
-                <input type="checkbox" bind:checked={pinTemplates} />
-                <span>📌 Fijar plantilla al soltar</span>
-              </label>
-              {#if templates.length > 0}
-                <button class="btn danger-outline full" onclick={handleClearTemplates}>
-                  Quitar plantillas ({templates.length})
-                </button>
-              {/if}
-
-              <div class="panel-sep"></div>
-              <div class="panel-label">Dibujo y Texto</div>
-              <button
-                class="dropdown-item"
-                class:selected={tool === 'draw_free'}
-                onclick={() => selectTool('draw_free')}
-              >
-                Pincel libre
-              </button>
-              <button
-                class="dropdown-item"
-                class:selected={tool === 'draw_text'}
-                onclick={() => selectTool('draw_text')}
-              >
-                Texto en el mapa
-              </button>
-              <div class="draw-opts-row">
-                <input type="color" class="color-picker" bind:value={drawColor} title="Color de trazo/texto" />
-                {#if isGm}
-                  <select bind:value={drawLayer}>
-                    <option value="tokens">Visible</option>
-                    <option value="gm">Nota DM</option>
-                  </select>
-                {/if}
-              </div>
-              {#if drawings.length > 0}
-                <button class="btn danger-outline full" onclick={handleClearDrawings}>
-                  Borrar dibujos ({drawings.length})
-                </button>
-              {/if}
-            </div>
-          {/if}
-        </div>
-
-        <!-- Menú: Mesa (Tokens, Crear PJ, Bestiario, Escenografía, Botín) -->
-        <div class="dropdown">
-          <button
-            class="menu-trigger"
-            class:open={openMenu === 'table'}
-            onclick={() => toggleMenu('table')}
-          >
-            Mesa <span class="caret">▾</span>
-          </button>
-          {#if openMenu === 'table'}
             <div class="dropdown-panel form-panel">
-              <div class="panel-label">Módulos de Partida</div>
-              <button
-                class="dropdown-item"
-                onclick={() => {
-                  openMenu = null;
-                  showCharCreator = true;
-                }}
-                disabled={status !== 'connected'}
-              >
-                ✨ Asistente Crear PJ (5e)
-              </button>
-              <button
-                class="dropdown-item"
-                onclick={() => {
-                  openMenu = null;
-                  showBestiary = true;
-                }}
-                disabled={status !== 'connected'}
-              >
-                🐉 Bestiario y Encuentros ({bestiary.length})
-              </button>
-              <button
-                class="dropdown-item"
-                onclick={() => {
-                  openMenu = null;
-                  showAssetsProps = true;
-                }}
-                disabled={status !== 'connected'}
-              >
-                🌲 Escenografía y Galería ({props.length})
-              </button>
-              <button
-                class="dropdown-item"
-                onclick={() => {
-                  openMenu = null;
-                  showLoot = true;
-                }}
-                disabled={status !== 'connected'}
-              >
-                💰 Botín y Tienda
-              </button>
-
-              <div class="panel-sep"></div>
-              <div class="panel-label">Nuevo Token rápido</div>
-              <div class="field">
-                <span>Nombre</span>
-                <input
-                  type="text"
-                  placeholder="Ej. Orco"
-                  bind:value={newTokenLabel}
-                  disabled={status !== 'connected'}
-                />
-              </div>
-              <div class="field-row">
-                <label class="field">
-                  <span>Color</span>
-                  <input
-                    type="color"
-                    class="color-picker"
-                    bind:value={newTokenColor}
-                    disabled={status !== 'connected'}
-                  />
-                </label>
-                <label class="field">
-                  <span>Tamaño</span>
-                  <select bind:value={newTokenSize} disabled={status !== 'connected'}>
-                    <option value={1}>1x1 (Mediano)</option>
-                    <option value={2}>2x2 (Grande)</option>
-                    <option value={3}>3x3 (Enorme)</option>
-                  </select>
-                </label>
-              </div>
-              <div class="field-row">
-                <label class="field half">
-                  <span>HP Máx</span>
-                  <input
-                    type="number"
-                    min="1"
-                    bind:value={newTokenHp}
-                    disabled={status !== 'connected'}
-                  />
-                </label>
-                <label class="field half">
-                  <span>CA</span>
-                  <input
-                    type="number"
-                    min="1"
-                    bind:value={newTokenAc}
-                    disabled={status !== 'connected'}
-                  />
-                </label>
-              </div>
-              {#if isGm}
-                <label class="field">
-                  <span>Capa</span>
-                  <select bind:value={newTokenLayer} disabled={status !== 'connected'}>
-                    <option value="tokens">Jugadores (Visible)</option>
-                    <option value="gm">Capa DM (Oculta)</option>
-                  </select>
-                </label>
-              {/if}
-              <div class="field">
-                <span>Imagen / Avatar (opcional)</span>
-                <input
-                  type="file"
-                  accept="image/*"
-                  class="hidden-file"
-                  bind:this={newTokenAvatarInputEl}
-                  onchange={handleNewTokenAvatarChange}
-                />
-                <div class="avatar-upload-row">
-                  {#if newTokenAvatar}
-                    <img src={newTokenAvatar} alt="Avatar" class="preview-avatar" />
-                  {/if}
+              <div class="menu-section">
+                <div class="panel-label">Selección</div>
+                <div class="tool-grid">
                   <button
-                    class="btn secondary full"
-                    onclick={() => newTokenAvatarInputEl?.click()}
-                    disabled={status !== 'connected'}
+                    type="button"
+                    class="tool-tile"
+                    class:selected={tool === 'select'}
+                    onclick={() => selectTool('select')}
                   >
-                    {newTokenAvatar ? 'Cambiar imagen' : 'Elegir imagen...'}
+                    <span class="tool-ico">🖐️</span>
+                    <span>Mover</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="tool-tile"
+                    class:selected={tool === 'ping'}
+                    onclick={() => selectTool('ping')}
+                    title="Alt+Clic en el mapa"
+                  >
+                    <span class="tool-ico">📡</span>
+                    <span>Ping</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="tool-tile"
+                    class:selected={tool === 'pin'}
+                    onclick={() => selectTool('pin')}
+                  >
+                    <span class="tool-ico">📍</span>
+                    <span>Pin</span>
                   </button>
                 </div>
               </div>
-              <button
-                class="btn primary full"
-                onclick={handleAddToken}
-                disabled={status !== 'connected'}
-              >
-                + Añadir Token-Ficha
-              </button>
 
-              {#if selectedToken}
-                <div class="panel-sep"></div>
-                <div class="panel-label">Seleccionado: {selectedToken.label}</div>
-                {#if isGm}
-                  <label class="field">
-                    <span>Propietario (permisos y visión)</span>
-                    <select
-                      value={selectedToken.owner ?? ''}
-                      onchange={(e) => {
-                        const val = (e.currentTarget as HTMLSelectElement).value;
-                        socket.send({
-                          type: 'update_token',
-                          id: selectedToken.id,
-                          owner: val ? val : null,
-                        });
-                      }}
-                    >
-                      <option value="">Todos (libre)</option>
-                      <option value="__GM__">Solo DM</option>
-                      {#each roomUsers.filter((u) => !u.is_gm) as u (u.user_id)}
-                        <option value={u.user_name}>{u.user_name}</option>
-                      {/each}
-                    </select>
-                  </label>
+              <div class="panel-sep"></div>
+
+              <div class="menu-section">
+                <div class="panel-label">Medir y áreas</div>
+                <div class="tool-grid">
+                  <button
+                    type="button"
+                    class="tool-tile"
+                    class:selected={tool === 'ruler'}
+                    onclick={() => selectTool('ruler')}
+                  >
+                    <span class="tool-ico">📏</span>
+                    <span>Regla</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="tool-tile"
+                    class:selected={tool === 'circle'}
+                    onclick={() => selectTool('circle')}
+                  >
+                    <span class="tool-ico">⭕</span>
+                    <span>Círculo</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="tool-tile"
+                    class:selected={tool === 'cone'}
+                    onclick={() => selectTool('cone')}
+                  >
+                    <span class="tool-ico">🔺</span>
+                    <span>Cono</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="tool-tile"
+                    class:selected={tool === 'cube'}
+                    onclick={() => selectTool('cube')}
+                  >
+                    <span class="tool-ico">🟦</span>
+                    <span>Cubo</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="tool-tile"
+                    class:selected={tool === 'line_aoe'}
+                    onclick={() => selectTool('line_aoe')}
+                  >
+                    <span class="tool-ico">➖</span>
+                    <span>Línea</span>
+                  </button>
+                </div>
+                <label class="checkbox-field pad-inline">
+                  <input type="checkbox" bind:checked={pinTemplates} />
+                  <span>📌 Fijar plantilla al soltar</span>
+                </label>
+                {#if templates.length > 0}
+                  <button class="btn danger-outline full" onclick={handleClearTemplates}>
+                    Quitar plantillas ({templates.length})
+                  </button>
                 {/if}
-                <button class="btn danger full" onclick={handleDeleteSelected}>
-                  Eliminar token
+              </div>
+
+              <div class="panel-sep"></div>
+
+              <div class="menu-section">
+                <div class="panel-label">Dibujo</div>
+                <div class="tool-grid">
+                  <button
+                    type="button"
+                    class="tool-tile"
+                    class:selected={tool === 'draw_free'}
+                    onclick={() => selectTool('draw_free')}
+                  >
+                    <span class="tool-ico">✏️</span>
+                    <span>Pincel</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="tool-tile"
+                    class:selected={tool === 'draw_text'}
+                    onclick={() => selectTool('draw_text')}
+                  >
+                    <span class="tool-ico">🔤</span>
+                    <span>Texto</span>
+                  </button>
+                </div>
+                <div class="draw-opts-row">
+                  <input type="color" class="color-picker" bind:value={drawColor} title="Color de trazo/texto" />
+                  {#if isGm}
+                    <select bind:value={drawLayer}>
+                      <option value="tokens">Visible</option>
+                      <option value="gm">Nota DM</option>
+                    </select>
+                  {/if}
+                </div>
+                {#if drawings.length > 0}
+                  <button class="btn danger-outline full" onclick={handleClearDrawings}>
+                    Borrar dibujos ({drawings.length})
+                  </button>
+                {/if}
+              </div>
+            </div>
+          {/if}
+        </div>
+
+        <!-- Menú: Capas (7 capas estilo Nivel20) -->
+        <div class="dropdown">
+          <button
+            class="menu-trigger"
+            class:open={openMenu === 'layers'}
+            class:active-tool={activeLayerConfig.hidden || activeLayerConfig.locked || activeLayer === 'gm'}
+            onclick={() => toggleMenu('layers')}
+            title="Capa activa, ocultar o bloquear capas"
+          >
+            {activeLayerMeta.icon} {activeLayerMeta.label} <span class="caret">▾</span>
+          </button>
+          {#if openMenu === 'layers'}
+            <div class="dropdown-panel layers-panel">
+              <div class="panel-label">Capa activa</div>
+              {#each LAYER_MENU_ORDER.filter((l) => l.id !== 'gm' || effectiveIsGm) as l (l.id)}
+                {@const cfg = layersState[l.id] ?? { hidden: false, locked: false }}
+                <div class="layer-item-row" class:active={activeLayer === l.id}>
+                  <button
+                    type="button"
+                    class="layer-pick-btn"
+                    onclick={() => selectActiveLayer(l.id)}
+                  >
+                    <span>{l.icon}</span>
+                    <span>{l.label}</span>
+                    {#if activeLayer === l.id}<small class="active-mark">✓</small>{/if}
+                  </button>
+                  {#if effectiveIsGm && l.id !== 'gm'}
+                    <button
+                      type="button"
+                      class="layer-flag-btn"
+                      class:flagged={cfg.hidden}
+                      onclick={() => toggleLayerFlag(l.id, 'hidden')}
+                      title={cfg.hidden ? 'Mostrar capa' : 'Ocultar capa'}
+                    >
+                      {cfg.hidden ? '🚫' : '👁️'}
+                    </button>
+                    <button
+                      type="button"
+                      class="layer-flag-btn"
+                      class:flagged={cfg.locked}
+                      onclick={() => toggleLayerFlag(l.id, 'locked')}
+                      title={cfg.locked ? 'Desbloquear capa' : 'Bloquear capa'}
+                    >
+                      {cfg.locked ? '🔒' : '🔓'}
+                    </button>
+                  {/if}
+                </div>
+              {/each}
+              {#if effectiveIsGm && activeLayer !== 'gm'}
+                <div class="panel-sep"></div>
+                <button
+                  type="button"
+                  class="dropdown-item"
+                  onclick={() => toggleLayerFlag(activeLayer, 'hidden')}
+                >
+                  {activeLayerConfig.hidden ? '👁️ Mostrar capa activa' : '🚫 Ocultar capa activa'}
+                </button>
+                <button
+                  type="button"
+                  class="dropdown-item"
+                  onclick={() => toggleLayerFlag(activeLayer, 'locked')}
+                >
+                  {activeLayerConfig.locked ? '🔓 Desbloquear capa activa' : '🔒 Bloquear capa activa'}
                 </button>
               {/if}
             </div>
           {/if}
         </div>
 
-        <!-- Menú: Mapa / Tablero -->
+        <!-- Menú: Mapa -->
         <div class="dropdown">
           <button
             class="menu-trigger"
             class:open={openMenu === 'map'}
             onclick={() => toggleMenu('map')}
           >
-            Tablero <span class="caret">▾</span>
+            🗺️ Mapa <span class="caret">▾</span>
           </button>
           {#if openMenu === 'map'}
             <div class="dropdown-panel form-panel">
-              <div class="panel-label">Imagen del mapa</div>
-              <div class="field">
-                <span>Desde URL</span>
+              <div class="menu-section">
+                <div class="panel-label">Imagen del mapa</div>
                 <input
-                  type="text"
-                  placeholder="https://..."
-                  bind:value={mapInput}
-                  disabled={status !== 'connected'}
+                  type="file"
+                  accept="image/*"
+                  class="hidden-file"
+                  bind:this={fileInputEl}
+                  onchange={handleMapFileChange}
                 />
-              </div>
-              <button
-                class="btn secondary full"
-                onclick={handleSetMapUrl}
-                disabled={status !== 'connected'}
-              >
-                Cargar URL
-              </button>
-
-              <div class="panel-sep"></div>
-
-              <input
-                type="file"
-                accept="image/*"
-                class="hidden-file"
-                bind:this={fileInputEl}
-                onchange={handleMapFileChange}
-              />
-              <button
-                class="btn primary full"
-                onclick={() => fileInputEl?.click()}
-                disabled={status !== 'connected'}
-              >
-                Subir desde carpeta...
-              </button>
-
-              <input
-                type="file"
-                accept=".dd2vtt,.uvtt,application/json"
-                class="hidden-file"
-                bind:this={uvttFileInputEl}
-                onchange={handleUvttFileChange}
-              />
-              <button
-                class="btn secondary full"
-                onclick={() => uvttFileInputEl?.click()}
-                disabled={status !== 'connected'}
-                title="Importar imagen, rejilla y muros/puertas desde Dungeondraft / Universal VTT"
-              >
-                🗺️ Importar UVTT (.dd2vtt)
-              </button>
-
-              {#if mapUrl}
-                <button class="btn danger-outline full" onclick={handleClearMap}>
-                  Quitar mapa actual
+                <button
+                  class="btn primary full"
+                  onclick={() => fileInputEl?.click()}
+                  disabled={status !== 'connected'}
+                >
+                  Subir desde carpeta...
                 </button>
-              {/if}
 
-              {#if isGm}
+                <div class="field">
+                  <span>Desde URL</span>
+                  <div class="url-row">
+                    <input
+                      type="text"
+                      placeholder="https://..."
+                      bind:value={mapInput}
+                      disabled={status !== 'connected'}
+                    />
+                    <button
+                      class="btn secondary small"
+                      onclick={handleSetMapUrl}
+                      disabled={status !== 'connected'}
+                    >
+                      Cargar
+                    </button>
+                  </div>
+                </div>
+
+                <input
+                  type="file"
+                  accept=".dd2vtt,.uvtt,application/json"
+                  class="hidden-file"
+                  bind:this={uvttFileInputEl}
+                  onchange={handleUvttFileChange}
+                />
                 <button
                   class="btn secondary full"
-                  onclick={handleFocusCameraAll}
+                  onclick={() => uvttFileInputEl?.click()}
                   disabled={status !== 'connected'}
-                  title="Centrar la cámara de todos los jugadores en tu vista actual"
+                  title="Importar imagen, rejilla y muros/puertas desde Dungeondraft / Universal VTT"
                 >
-                  📍 Centrar cámara de todos
+                  🗺️ Importar UVTT (.dd2vtt)
                 </button>
-              {/if}
+
+                <button
+                  class="btn secondary full"
+                  onclick={handleOpenCurrentMapSize}
+                  disabled={status !== 'connected' || !mapUrl}
+                >
+                  📐 Ajustar casillas del mapa…
+                </button>
+
+                {#if mapUrl}
+                  <button class="btn danger-outline full" onclick={handleClearMap}>
+                    Quitar mapa actual
+                  </button>
+                {/if}
+
+                <div class="map-dims-info">
+                  {#if (grid.map_cols ?? 0) > 0 && (grid.map_rows ?? 0) > 0}
+                    Mapa: {grid.map_cols}×{grid.map_rows} casillas
+                  {:else}
+                    Mapa: tamaño original
+                  {/if}
+                </div>
+              </div>
 
               <div class="panel-sep"></div>
-              <div class="panel-label">Luz Ambiental</div>
-              <select
-                value={ambientLight}
-                onchange={(e) =>
-                  handleAmbientLightChange((e.target as HTMLSelectElement).value as AmbientLight)}
-                disabled={status !== 'connected'}
-              >
-                <option value="day">☀️ Día (Normal)</option>
-                <option value="dusk">🌅 Atardecer</option>
-                <option value="night">🌙 Noche</option>
-                <option value="pitch_black">🌑 Oscuridad total</option>
-              </select>
 
-              <div class="panel-sep"></div>
-              <div class="panel-label">Clima / Ambiente</div>
-              <select
-                value={weather}
-                onchange={(e) =>
-                  handleWeatherChange((e.target as HTMLSelectElement).value as WeatherType)}
-                disabled={status !== 'connected'}
-              >
-                <option value="none">Ninguno</option>
-                <option value="rain">Lluvia</option>
-                <option value="storm">⛈️ Tormenta (Relámpagos)</option>
-                <option value="wind">💨 Viento</option>
-                <option value="embers">Brasas / Fuego</option>
-                <option value="snow">Nieve</option>
-              </select>
-
-              <div class="panel-sep"></div>
-              <div class="panel-label">Calidad Gráfica</div>
-              <select
-                value={graphicsQuality}
-                onchange={(e) => {
-                  const q = (e.target as HTMLSelectElement).value as 'low' | 'medium' | 'high';
-                  graphicsQuality = q;
-                  try {
-                    localStorage.setItem('vtt_graphics_quality', q);
-                  } catch {
-                    // ignore
-                  }
-                }}
-              >
-                <option value="high">Alta (Retina / Full FX)</option>
-                <option value="medium">Media (Equilibrada)</option>
-                <option value="low">Baja (Ahorro GPU / Móvil)</option>
-              </select>
-
-              <div class="panel-sep"></div>
-              <div class="panel-label">Ajuste de Rejilla ({grid.size}px)</div>
-              <div class="field-row">
-                <label class="field half">
-                  <span>Tamaño px</span>
+              <div class="menu-section">
+                <div class="panel-label">Rejilla</div>
+                <div class="field">
+                  <span>Tamaño de casilla ({grid.size}px)</span>
+                  <div class="range-row">
+                    <input
+                      type="range"
+                      min="20"
+                      max="150"
+                      value={grid.size}
+                      onchange={(e) =>
+                        handleGridUpdate({ size: Number((e.currentTarget as HTMLInputElement).value) || 50 })}
+                    />
+                    <input
+                      type="number"
+                      min="20"
+                      max="150"
+                      value={grid.size}
+                      onchange={(e) =>
+                        handleGridUpdate({ size: Number((e.currentTarget as HTMLInputElement).value) || 50 })}
+                    />
+                  </div>
+                </div>
+                <div class="field">
+                  <span>Opacidad ({Math.round(grid.alpha * 100)}%)</span>
                   <input
-                    type="number"
-                    min="20"
-                    max="150"
-                    value={grid.size}
-                    onchange={(e) =>
-                      handleGridUpdate({ size: Number((e.target as HTMLInputElement).value) || 50 })}
-                  />
-                </label>
-                <label class="field half">
-                  <span>Opacidad</span>
-                  <input
-                    type="number"
+                    type="range"
                     min="0"
                     max="1"
-                    step="0.1"
+                    step="0.05"
                     value={grid.alpha}
                     onchange={(e) =>
-                      handleGridUpdate({ alpha: Number((e.target as HTMLInputElement).value) })}
+                      handleGridUpdate({ alpha: Number((e.currentTarget as HTMLInputElement).value) })}
                   />
+                </div>
+                <div class="field-row">
+                  <label class="field half">
+                    <span>Offset X</span>
+                    <input
+                      type="number"
+                      value={grid.offset_x}
+                      onchange={(e) =>
+                        handleGridUpdate({
+                          offset_x: Number((e.currentTarget as HTMLInputElement).value) || 0,
+                        })}
+                    />
+                  </label>
+                  <label class="field half">
+                    <span>Offset Y</span>
+                    <input
+                      type="number"
+                      value={grid.offset_y}
+                      onchange={(e) =>
+                        handleGridUpdate({
+                          offset_y: Number((e.currentTarget as HTMLInputElement).value) || 0,
+                        })}
+                    />
+                  </label>
+                </div>
+                <label class="field">
+                  <span>Cálculo de distancia</span>
+                  <select
+                    value={grid.diagonal_rule ?? 'free'}
+                    onchange={(e) =>
+                      handleGridUpdate({
+                        diagonal_rule: (e.currentTarget as HTMLSelectElement).value as DiagonalRule,
+                      })}
+                  >
+                    <option value="free">Diagonal libre (1:1)</option>
+                    <option value="dnd5e">Diagonal alterna (5/10/5)</option>
+                    <option value="euclidean">Distancia real</option>
+                    <option value="manhattan">Sin diagonales</option>
+                  </select>
+                </label>
+                <label class="field">
+                  <span>Magnetismo de rejilla</span>
+                  <select
+                    value={grid.snap_mode ?? 'center'}
+                    onchange={(e) =>
+                      handleGridUpdate({
+                        snap_mode: (e.currentTarget as HTMLSelectElement).value as SnapMode,
+                      })}
+                  >
+                    <option value="center">Centro de casilla</option>
+                    <option value="corners">Centros y vértices</option>
+                    <option value="free">Libre (sin imán)</option>
+                  </select>
                 </label>
               </div>
-              <div class="field-row">
-                <label class="field half">
-                  <span>Offset X</span>
-                  <input
-                    type="number"
-                    value={grid.offset_x}
-                    onchange={(e) =>
-                      handleGridUpdate({
-                        offset_x: Number((e.target as HTMLInputElement).value) || 0,
-                      })}
-                  />
-                </label>
-                <label class="field half">
-                  <span>Offset Y</span>
-                  <input
-                    type="number"
-                    value={grid.offset_y}
-                    onchange={(e) =>
-                      handleGridUpdate({
-                        offset_y: Number((e.target as HTMLInputElement).value) || 0,
-                      })}
-                  />
-                </label>
+
+              <div class="panel-sep"></div>
+
+              <div class="menu-section">
+                <div class="panel-label">Escenografía</div>
+                <button
+                  class="dropdown-item"
+                  onclick={() => {
+                    openMenu = null;
+                    showAssetsProps = true;
+                  }}
+                  disabled={status !== 'connected'}
+                >
+                  🌲 Escenografía y Galería ({props.length})
+                </button>
+                <button
+                  class="dropdown-item"
+                  onclick={() => {
+                    openMenu = null;
+                    showSceneryGallery = true;
+                  }}
+                  disabled={status !== 'connected'}
+                >
+                  🏛️ Galería de Escenografía 3D (78)
+                </button>
               </div>
             </div>
           {/if}
         </div>
 
-        <!-- Menú: Niebla de Guerra -->
+        <!-- Menú: Visión (Niebla, Muros, Luz y Clima) -->
         <div class="dropdown">
           <button
             class="menu-trigger"
-            class:open={openMenu === 'fog'}
+            class:open={openMenu === 'vision'}
             class:active-tool={fogEnabled}
-            onclick={() => toggleMenu('fog')}
+            onclick={() => toggleMenu('vision')}
           >
-            Niebla <span class="caret">▾</span>
+            👁️ Visión <span class="caret">▾</span>
           </button>
-          {#if openMenu === 'fog'}
+          {#if openMenu === 'vision'}
             <div class="dropdown-panel form-panel">
-              <div class="panel-label">Niebla de Guerra</div>
-              <label class="checkbox-field">
-                <input
-                  type="checkbox"
-                  checked={fogEnabled}
-                  onchange={handleToggleFog}
-                  disabled={status !== 'connected'}
-                />
-                <span>Activar niebla en sala</span>
-              </label>
-              <label class="checkbox-field">
-                <input
-                  type="checkbox"
-                  checked={fogExplorer}
-                  onchange={handleToggleFogExplorer}
+              <div class="menu-section">
+                <div class="panel-label">Niebla de Guerra</div>
+                <label class="checkbox-field">
+                  <input
+                    type="checkbox"
+                    checked={fogEnabled}
+                    onchange={handleToggleFog}
+                    disabled={status !== 'connected'}
+                  />
+                  <span>Activar niebla en sala</span>
+                </label>
+                <label class="checkbox-field">
+                  <input
+                    type="checkbox"
+                    checked={fogExplorer}
+                    onchange={handleToggleFogExplorer}
+                    disabled={status !== 'connected' || !fogEnabled}
+                  />
+                  <span>Memoria de exploración</span>
+                </label>
+
+                <button
+                  class="btn secondary full"
+                  onclick={() => selectTool('fog_reveal')}
                   disabled={status !== 'connected' || !fogEnabled}
-                />
-                <span>Memoria de exploración</span>
-              </label>
-
-              <div class="panel-sep"></div>
-
-              <button
-                class="btn secondary full"
-                onclick={() => selectTool('fog_reveal')}
-                disabled={status !== 'connected' || !fogEnabled}
-              >
-                Pincel revelador (arrastrar)
-              </button>
-              <button
-                class="btn primary full"
-                onclick={handleRevealAroundTokens}
-                disabled={status !== 'connected' || !fogEnabled}
-              >
-                Revelar alrededor de tokens
-              </button>
-              <button
-                class="btn danger-outline full"
-                onclick={handleResetFog}
-                disabled={status !== 'connected' || !fogEnabled}
-              >
-                Cubrir todo de nuevo
-              </button>
-
-              <div class="panel-sep"></div>
-              <div class="panel-label">Muros, Puertas y Ventanas ({walls.length})</div>
-              <button
-                class="btn secondary full"
-                onclick={() => selectTool('wall')}
-                disabled={status !== 'connected'}
-              >
-                Dibujar muro sólido
-              </button>
-              <button
-                class="btn secondary full"
-                onclick={() => selectTool('door')}
-                disabled={status !== 'connected'}
-              >
-                🚪 Dibujar puerta interactiva
-              </button>
-              <button
-                class="btn secondary full"
-                onclick={() => selectTool('window')}
-                disabled={status !== 'connected'}
-              >
-                🪟 Dibujar ventana (pasa luz)
-              </button>
-              {#if walls.length > 0}
+                >
+                  Pincel revelador (arrastrar)
+                </button>
+                <button
+                  class="btn primary full"
+                  onclick={handleRevealAroundTokens}
+                  disabled={status !== 'connected' || !fogEnabled}
+                >
+                  Revelar alrededor de tokens
+                </button>
                 <button
                   class="btn danger-outline full"
-                  onclick={handleClearWalls}
+                  onclick={handleResetFog}
+                  disabled={status !== 'connected' || !fogEnabled}
+                >
+                  Cubrir todo de nuevo
+                </button>
+              </div>
+
+              <div class="panel-sep"></div>
+
+              <div class="menu-section">
+                <div class="panel-label">Muros, Puertas y Ventanas ({walls.length})</div>
+                <button
+                  class="btn secondary full"
+                  onclick={() => selectTool('wall')}
                   disabled={status !== 'connected'}
                 >
-                  Borrar barreras ({walls.length})
+                  Dibujar muro sólido
                 </button>
-              {/if}
+                <button
+                  class="btn secondary full"
+                  onclick={() => selectTool('door')}
+                  disabled={status !== 'connected'}
+                >
+                  🚪 Dibujar puerta interactiva
+                </button>
+                <button
+                  class="btn secondary full"
+                  onclick={() => selectTool('window')}
+                  disabled={status !== 'connected'}
+                >
+                  🪟 Dibujar ventana (pasa luz)
+                </button>
+                {#if walls.length > 0}
+                  <button
+                    class="btn danger-outline full"
+                    onclick={handleClearWalls}
+                    disabled={status !== 'connected'}
+                  >
+                    Borrar barreras ({walls.length})
+                  </button>
+                {/if}
+              </div>
+
+              <div class="panel-sep"></div>
+
+              <div class="menu-section">
+                <div class="panel-label">Ambientación</div>
+                <button
+                  class="btn secondary full"
+                  onclick={() => {
+                    showAmbiencePanel = !showAmbiencePanel;
+                    openMenu = null;
+                  }}
+                >
+                  ☀️ Panel de ambientación
+                </button>
+              </div>
             </div>
           {/if}
         </div>
@@ -2194,7 +2484,7 @@
             class:open={openMenu === 'scenes'}
             onclick={() => toggleMenu('scenes')}
           >
-            Escenas <span class="caret">▾</span>
+            🎬 Escenas <span class="caret">▾</span>
           </button>
           {#if openMenu === 'scenes'}
             <div class="dropdown-panel form-panel">
@@ -2238,21 +2528,394 @@
               >
                 + Crear y cambiar
               </button>
+
+              {#if effectiveIsGm}
+                <div class="panel-sep"></div>
+                <div class="field">
+                  <span>Guardar escena actual como nueva</span>
+                  <input
+                    type="text"
+                    placeholder="Nombre de la copia (opcional)"
+                    bind:value={cloneSceneName}
+                    disabled={status !== 'connected'}
+                  />
+                </div>
+                <button
+                  class="btn secondary full"
+                  onclick={handleCloneScene}
+                  disabled={status !== 'connected'}
+                >
+                  ➕ Guardar como nueva
+                </button>
+                <div class="panel-sep"></div>
+                <button
+                  class="dropdown-item"
+                  class:selected={tool === 'spawn_zone'}
+                  onclick={() => selectTool('spawn_zone')}
+                  disabled={status !== 'connected'}
+                >
+                  📍 Marcar zona de reaparición
+                </button>
+                {#if spawnZone}
+                  <button
+                    class="btn danger-outline full"
+                    onclick={handleClearSpawnZone}
+                    disabled={status !== 'connected'}
+                  >
+                    Quitar zona de reaparición
+                  </button>
+                {/if}
+              {/if}
             </div>
           {/if}
         </div>
 
-        <!-- Menú: Campaña y Sala -->
+        <!-- Menú: Fichas (Crear PJ, Bestiario, Miniaturas 3D, Token rápido) -->
+        <div class="dropdown">
+          <button
+            class="menu-trigger"
+            class:open={openMenu === 'tokens'}
+            onclick={() => toggleMenu('tokens')}
+          >
+            🧝 Fichas <span class="caret">▾</span>
+          </button>
+          {#if openMenu === 'tokens'}
+            <div class="dropdown-panel form-panel">
+              <div class="menu-section">
+                <div class="panel-label">Personajes y Criaturas</div>
+                <button
+                  class="dropdown-item"
+                  onclick={() => {
+                    openMenu = null;
+                    showCharCreator = true;
+                  }}
+                  disabled={status !== 'connected'}
+                >
+                  ✨ Asistente Crear PJ (5e)
+                </button>
+                <button
+                  class="dropdown-item"
+                  onclick={() => {
+                    openMenu = null;
+                    showBestiary = true;
+                  }}
+                  disabled={status !== 'connected'}
+                >
+                  🐉 Bestiario y Encuentros ({bestiary.length})
+                </button>
+                <button
+                  class="dropdown-item"
+                  onclick={() => {
+                    openMenu = null;
+                    miniatureTargetTokenId = null;
+                    showMiniaturesGallery = true;
+                  }}
+                  disabled={status !== 'connected'}
+                >
+                  🧙 Galería de Miniaturas 3D (48)
+                </button>
+              </div>
+
+              <div class="panel-sep"></div>
+
+              <details class="menu-collapse">
+                <summary>Nuevo token rápido</summary>
+                <div class="collapse-body">
+                  <div class="field">
+                    <span>Nombre</span>
+                    <input
+                      type="text"
+                      placeholder="Ej. Orco"
+                      bind:value={newTokenLabel}
+                      disabled={status !== 'connected'}
+                    />
+                  </div>
+                  <div class="field-row">
+                    <label class="field">
+                      <span>Color</span>
+                      <input
+                        type="color"
+                        class="color-picker"
+                        bind:value={newTokenColor}
+                        disabled={status !== 'connected'}
+                      />
+                    </label>
+                    <label class="field">
+                      <span>Tamaño</span>
+                      <select bind:value={newTokenSize} disabled={status !== 'connected'}>
+                        <option value={1}>1x1 (Mediano)</option>
+                        <option value={2}>2x2 (Grande)</option>
+                        <option value={3}>3x3 (Enorme)</option>
+                      </select>
+                    </label>
+                  </div>
+                  <div class="field-row">
+                    <label class="field half">
+                      <span>HP Máx</span>
+                      <input
+                        type="number"
+                        min="1"
+                        bind:value={newTokenHp}
+                        disabled={status !== 'connected'}
+                      />
+                    </label>
+                    <label class="field half">
+                      <span>CA</span>
+                      <input
+                        type="number"
+                        min="1"
+                        bind:value={newTokenAc}
+                        disabled={status !== 'connected'}
+                      />
+                    </label>
+                  </div>
+                  {#if isGm}
+                    <label class="field">
+                      <span>Capa</span>
+                      <select bind:value={newTokenLayer} disabled={status !== 'connected'}>
+                        {#each LAYER_MENU_ORDER as l (l.id)}
+                          <option value={l.id}>{l.icon} {l.label}</option>
+                        {/each}
+                      </select>
+                    </label>
+                  {/if}
+                  <div class="field">
+                    <span>Imagen / Avatar (opcional)</span>
+                    <input
+                      type="file"
+                      accept="image/*"
+                      class="hidden-file"
+                      bind:this={newTokenAvatarInputEl}
+                      onchange={handleNewTokenAvatarChange}
+                    />
+                    <div class="avatar-upload-row">
+                      {#if newTokenAvatar}
+                        <img src={newTokenAvatar} alt="Avatar" class="preview-avatar" />
+                      {/if}
+                      <button
+                        class="btn secondary full"
+                        onclick={() => newTokenAvatarInputEl?.click()}
+                        disabled={status !== 'connected'}
+                      >
+                        {newTokenAvatar ? 'Cambiar imagen' : 'Elegir imagen...'}
+                      </button>
+                    </div>
+                  </div>
+                  <button
+                    class="btn primary full"
+                    onclick={handleAddToken}
+                    disabled={status !== 'connected'}
+                  >
+                    + Añadir Token-Ficha
+                  </button>
+                </div>
+              </details>
+
+              {#if selectedToken}
+                <div class="panel-sep"></div>
+                <div class="menu-section">
+                  <div class="panel-label">Seleccionado: {selectedToken.label}</div>
+                  {#if isGm}
+                    <label class="field">
+                      <span>Propietario (permisos y visión)</span>
+                      <select
+                        value={selectedToken.owner ?? ''}
+                        onchange={(e) => {
+                          const val = (e.currentTarget as HTMLSelectElement).value;
+                          socket.send({
+                            type: 'update_token',
+                            id: selectedToken.id,
+                            owner: val ? val : null,
+                          });
+                        }}
+                      >
+                        <option value="">Todos (libre)</option>
+                        <option value="__GM__">Solo DM</option>
+                        {#each roomUsers.filter((u) => !u.is_gm) as u (u.user_id)}
+                          <option value={u.user_name}>{u.user_name}</option>
+                        {/each}
+                      </select>
+                    </label>
+                  {/if}
+                  <button class="btn danger full" onclick={handleDeleteSelected}>
+                    Eliminar token
+                  </button>
+                </div>
+              {/if}
+            </div>
+          {/if}
+        </div>
+
+        <!-- Menú: Sesión (DM) -->
+        {#if effectiveIsGm}
+          <div class="dropdown">
+            <button
+              class="menu-trigger"
+              class:open={openMenu === 'session'}
+              onclick={() => toggleMenu('session')}
+            >
+              ⚔️ Sesión <span class="caret">▾</span>
+            </button>
+            {#if openMenu === 'session'}
+              <div class="dropdown-panel list-panel">
+                <div class="panel-label">Sesión</div>
+                <button
+                  class="dropdown-item"
+                  disabled={status !== 'connected'}
+                  onclick={() => {
+                    openMenu = null;
+                    sessionModalMode = 'hp';
+                  }}
+                >
+                  ❤️‍🩹 Aplicar daño o curación
+                </button>
+                <button
+                  class="dropdown-item"
+                  disabled={status !== 'connected'}
+                  onclick={() => {
+                    openMenu = null;
+                    showBestiary = true;
+                  }}
+                >
+                  ⚔️ Encuentro ({bestiary.length})
+                </button>
+                <button
+                  class="dropdown-item"
+                  onclick={() => {
+                    openMenu = null;
+                    sidebarTab = 'combat';
+                    sidebarCollapsed = false;
+                  }}
+                >
+                  ☰ Iniciativa ({sortedCombatTokens.length})
+                </button>
+                <button
+                  class="dropdown-item"
+                  disabled={status !== 'connected'}
+                  onclick={() => {
+                    openMenu = null;
+                    sessionModalMode = 'rest';
+                  }}
+                >
+                  🌙 Descanso
+                </button>
+                <button
+                  class="dropdown-item"
+                  disabled={status !== 'connected'}
+                  onclick={() => {
+                    openMenu = null;
+                    sessionModalMode = 'xp';
+                  }}
+                >
+                  ⭐ Repartir experiencia
+                </button>
+              </div>
+            {/if}
+          </div>
+        {/if}
+
+        <!-- Menú: Dados y Macros -->
+        <div class="dropdown">
+          <button
+            class="menu-trigger"
+            class:open={openMenu === 'dice'}
+            onclick={() => toggleMenu('dice')}
+          >
+            🎲 Dados <span class="caret">▾</span>
+          </button>
+          {#if openMenu === 'dice'}
+            <div class="dropdown-panel form-panel">
+              <div class="quick-dice-header">
+                <span class="panel-label">Tirada rápida</span>
+                <label class="secret-toggle">
+                  <input type="checkbox" bind:checked={secretRoll} />
+                  <span>Secreta</span>
+                </label>
+              </div>
+              <div class="dice-grid">
+                {#each quickRolls as q}
+                  <button
+                    type="button"
+                    class="dice-btn"
+                    onclick={() => handleQuickRoll(q.formula)}
+                    disabled={status !== 'connected'}
+                    title={`Tirar ${q.formula}`}
+                  >
+                    {q.label}
+                  </button>
+                {/each}
+              </div>
+
+              <div class="panel-sep"></div>
+
+              <div class="macros-section">
+                <div class="macros-head">
+                  <span>Macros</span>
+                  <button
+                    type="button"
+                    class="macro-add-toggle"
+                    onclick={() => (showMacroForm = !showMacroForm)}
+                    title="Crear o cerrar formulario de macro"
+                  >
+                    {showMacroForm ? 'Cerrar' : '+ Macro'}
+                  </button>
+                </div>
+                {#if showMacroForm}
+                  <form class="macro-form" onsubmit={addMacro}>
+                    <input
+                      type="text"
+                      placeholder="Nombre (ej. Ataque)"
+                      bind:value={newMacroName}
+                      maxlength={24}
+                    />
+                    <input
+                      type="text"
+                      placeholder="Fórmula o texto (ej. 1d20+5)"
+                      bind:value={newMacroCmd}
+                      maxlength={80}
+                    />
+                    <button type="submit">Guardar</button>
+                  </form>
+                {/if}
+                <div class="macros-list">
+                  {#each macros as macro (macro.id)}
+                    <div class="macro-chip">
+                      <button
+                        type="button"
+                        class="macro-run"
+                        onclick={() => runMacro(macro)}
+                        disabled={status !== 'connected'}
+                        title={`Ejecutar: ${macro.command}`}
+                      >
+                        ⚡ {macro.name}
+                      </button>
+                      <button
+                        type="button"
+                        class="macro-del"
+                        onclick={() => removeMacro(macro.id)}
+                        title="Eliminar macro"
+                      >
+                        ×
+                      </button>
+                    </div>
+                  {/each}
+                </div>
+              </div>
+            </div>
+          {/if}
+        </div>
+
+        <!-- Menú: Campaña -->
         <div class="dropdown">
           <button
             class="menu-trigger"
             class:open={openMenu === 'campaign'}
             onclick={() => toggleMenu('campaign')}
           >
-            Campaña <span class="caret">▾</span>
+            📜 Campaña <span class="caret">▾</span>
           </button>
           {#if openMenu === 'campaign'}
-            <div class="dropdown-panel form-panel">
+            <div class="dropdown-panel list-panel">
               <div class="panel-label">Recursos de Campaña</div>
               <button
                 class="dropdown-item"
@@ -2277,37 +2940,21 @@
                 class="dropdown-item"
                 onclick={() => {
                   openMenu = null;
+                  showLoot = true;
+                }}
+                disabled={status !== 'connected'}
+              >
+                💰 Botín y Tienda
+              </button>
+              <button
+                class="dropdown-item"
+                onclick={() => {
+                  openMenu = null;
                   showCampaigns = true;
                 }}
               >
                 🏰 Gestor de Campañas
               </button>
-
-              <div class="panel-sep"></div>
-              <div class="panel-label">Conexión a mesa ({roomId})</div>
-              <label class="field">
-                <span>ID de Sala</span>
-                <input type="text" bind:value={roomId} disabled={status === 'connected'} />
-              </label>
-              <label class="field">
-                <span>Tu Nombre</span>
-                <input type="text" bind:value={userName} disabled={status === 'connected'} />
-              </label>
-              <label class="checkbox-field">
-                <input type="checkbox" bind:checked={isGm} disabled={status === 'connected'} />
-                <span>Modo DM (ver capa oculta)</span>
-              </label>
-              {#if isGm && status !== 'connected'}
-                <label class="field">
-                  <span>PIN de DM (si la campaña tiene)</span>
-                  <input type="password" bind:value={gmSecret} placeholder="Opcional" />
-                </label>
-              {/if}
-              {#if status === 'connected'}
-                <button class="btn danger full" onclick={handleDisconnect}>Desconectar</button>
-              {:else}
-                <button class="btn primary full" onclick={handleConnect}>Conectar</button>
-              {/if}
             </div>
           {/if}
         </div>
@@ -2315,6 +2962,10 @@
     </div>
 
     <div class="nav-right">
+      <span class="users-pill" title="Participantes conectados en la sala">
+        <span class="dot" class:online={status === 'connected'}></span>
+        👤 {Math.max(1, roomUsers.length)}
+      </span>
       <button
         class="menu-trigger"
         class:active-tool={audioState.playing}
@@ -2324,15 +2975,15 @@
         }}
         title="Jukebox de música ambiental y efectos de sonido (SFX)"
       >
-        {audioState.playing ? '🎵 Audio ●' : '🎵 Audio'}
+        <span>🎵</span><span class="nav-label"> {audioState.playing ? 'Audio ●' : 'Audio'}</span>
       </button>
       <button
         class="menu-trigger"
         class:active-tool={view3D}
         onclick={() => (view3D = !view3D)}
-        title="Alternar vista 2D cenital / 3D isométrica inclinable"
+        title="Alternar vista 2D cenital / Motor 3D Real (Three.js)"
       >
-        {view3D ? '🧊 3D Activo' : '🧊 3D'}
+        <span>🧊</span><span class="nav-label"> {view3D ? '3D Activo' : '3D'}</span>
       </button>
       {#if isGm}
         <button
@@ -2341,19 +2992,144 @@
           onclick={() => (viewAsPlayer = !viewAsPlayer)}
           title="Alternar vista de jugador para probar niebla y capas ocultas"
         >
-          {viewAsPlayer ? '👁️ Viendo como Jugador' : '👁️ Vista Jugador'}
+          <span>👁️</span><span class="nav-label"> {viewAsPlayer ? 'Viendo como Jugador' : 'Vista Jugador'}</span>
         </button>
       {/if}
-      <button
-        class="menu-trigger"
-        onclick={() => (lightTheme = !lightTheme)}
-        title="Alternar tema claro / oscuro"
-      >
-        {lightTheme ? '🌙' : '☀️'}
-      </button>
-      <button class="menu-trigger" onclick={() => (showHelp = true)} title="Guía de funciones y controles">
-        ? Guía
-      </button>
+      <div class="dropdown">
+        <button
+          class="menu-trigger"
+          class:open={openMenu === 'settings'}
+          onclick={() => toggleMenu('settings')}
+          title="Ajustes de sala, conexión, vista y ayuda"
+        >
+          <span>⚙️</span><span class="nav-label"> Ajustes</span> <span class="caret">▾</span>
+        </button>
+        {#if openMenu === 'settings'}
+          <div class="dropdown-panel form-panel align-right">
+            <div class="menu-section">
+              <div class="panel-label">Sala ({roomId})</div>
+              <button class="dropdown-item" onclick={handleInviteLink}>
+                👤+ Invitar (copiar enlace)
+              </button>
+              <details class="menu-collapse">
+                <summary>Conexión</summary>
+                <div class="collapse-body">
+                  <label class="field">
+                    <span>ID de Sala</span>
+                    <input type="text" bind:value={roomId} disabled={status === 'connected'} />
+                  </label>
+                  <label class="field">
+                    <span>Tu Nombre</span>
+                    <input type="text" bind:value={userName} disabled={status === 'connected'} />
+                  </label>
+                  <label class="checkbox-field">
+                    <input type="checkbox" bind:checked={isGm} disabled={status === 'connected'} />
+                    <span>Modo DM (ver capa oculta)</span>
+                  </label>
+                  {#if isGm && status !== 'connected'}
+                    <label class="field">
+                      <span>PIN de DM (si la campaña tiene)</span>
+                      <input type="password" bind:value={gmSecret} placeholder="Opcional" />
+                    </label>
+                  {/if}
+                  {#if status === 'connected'}
+                    <button class="btn danger full" onclick={handleDisconnect}>Desconectar</button>
+                  {:else}
+                    <button class="btn primary full" onclick={handleConnect}>Conectar</button>
+                  {/if}
+                </div>
+              </details>
+            </div>
+
+            <div class="panel-sep"></div>
+
+            <div class="menu-section">
+              <div class="panel-label">Vista</div>
+              <button
+                class="dropdown-item menu-check-item"
+                onclick={() => (showMovementTrail = !showMovementTrail)}
+              >
+                <span>〰️ Mostrar estela de movimiento</span>
+                {#if showMovementTrail}<small class="active-mark">✓</small>{/if}
+              </button>
+              <label class="field">
+                <span>Calidad gráfica</span>
+                <select
+                  value={graphicsQuality}
+                  onchange={(e) => {
+                    const q = (e.target as HTMLSelectElement).value as 'low' | 'medium' | 'high';
+                    graphicsQuality = q;
+                    try {
+                      localStorage.setItem('vtt_graphics_quality', q);
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                >
+                  <option value="high">Alta (Retina / Full FX)</option>
+                  <option value="medium">Media (Equilibrada)</option>
+                  <option value="low">Baja (Ahorro GPU / Móvil)</option>
+                </select>
+              </label>
+              <button
+                class="dropdown-item menu-check-item"
+                onclick={() => (lightTheme = !lightTheme)}
+              >
+                <span>🌙 Modo oscuro</span>
+                {#if !lightTheme}<small class="active-mark">✓</small>{/if}
+              </button>
+              <button class="dropdown-item" onclick={handleToggleFullscreen}>
+                ⛶ Alternar pantalla completa
+              </button>
+            </div>
+
+            {#if isGm}
+              <div class="panel-sep"></div>
+              <div class="menu-section">
+                <div class="panel-label">Cámara de jugadores</div>
+                <button
+                  class="dropdown-item menu-check-item"
+                  disabled={status !== 'connected'}
+                  onclick={handleToggleCameraLock}
+                >
+                  <span>🔒 Bloquear cámara participantes</span>
+                  {#if cameraLocked}<small class="active-mark">✓</small>{/if}
+                </button>
+                <button
+                  class="dropdown-item"
+                  disabled={status !== 'connected'}
+                  onclick={() => {
+                    openMenu = null;
+                    handleFocusCameraAll();
+                  }}
+                >
+                  🎯 Centrar cámara de todos
+                </button>
+              </div>
+            {/if}
+
+            <div class="panel-sep"></div>
+            <button
+              class="dropdown-item"
+              onclick={() => {
+                openMenu = null;
+                showHelp = true;
+              }}
+            >
+              ❓ Guía y Novedades
+            </button>
+            <button
+              class="dropdown-item"
+              onclick={() => {
+                openMenu = null;
+                activeView = 'hub';
+              }}
+            >
+              ↪ Salir al Centro de Campaña
+            </button>
+          </div>
+        {/if}
+      </div>
       <button
         class="menu-trigger"
         class:active-tool={sidebarCollapsed}
@@ -2372,6 +3148,44 @@
 
   <main class="workspace">
     <section class="board-pane">
+      {#if view3D}
+        <VttBoard3D
+          {tokens}
+          {mapUrl}
+          {grid}
+          {tool}
+          {activeLayer}
+          {layersState}
+          isGm={effectiveIsGm}
+          {userName}
+          {selectedTokenId}
+          {activeTurnId}
+          {latestPing}
+          {fogEnabled}
+          {walls}
+          {props}
+          {ambience}
+          {lightningSeq}
+          {tiltDeg}
+          {yawDeg}
+          {standees3D}
+          {cameraFocus}
+          {showMovementTrail}
+          {cameraLocked}
+          {spawnZone}
+          onSetSpawnZone={handleSetSpawnZone}
+          onSelectToken={(id) => (selectedTokenId = id)}
+          onSelectTokens={(ids) => (selectedTokenIds = ids)}
+          onMoveToken={handleMoveToken}
+          onToggleDoor={handleToggleDoor}
+          onPingMap={handlePingMap}
+          onViewportCenterChange={(x, y, zoom) => {
+            viewportCenter = { x, y, zoom };
+          }}
+          onBlockedMove={handleBlockedMove}
+          onUnauthorizedDrag={handleUnauthorizedDrag}
+        />
+      {:else}
       {#key graphicsQuality}
       <VttBoard
         sceneId={activeSceneId}
@@ -2382,6 +3196,8 @@
         {pinTemplates}
         {drawColor}
         {drawLayer}
+        {activeLayer}
+        {layersState}
         isGm={effectiveIsGm}
         {userName}
         {selectedTokenId}
@@ -2399,12 +3215,18 @@
         {pins}
         {weather}
         {ambientLight}
+        {ambience}
+        {lightningSeq}
         {view3D}
         {tiltDeg}
         {yawDeg}
         {standees3D}
         {graphicsQuality}
         {cameraFocus}
+        {showMovementTrail}
+        {cameraLocked}
+        {spawnZone}
+        onSetSpawnZone={handleSetSpawnZone}
         onSelectToken={(id) => (selectedTokenId = id)}
         onSelectTokens={(ids) => (selectedTokenIds = ids)}
         onMoveToken={handleMoveToken}
@@ -2435,6 +3257,49 @@
         onMapError={handleMapError}
       />
       {/key}
+      {/if}
+
+      {#if tool !== 'select'}
+        <div class="tool-context-bar">
+          <span class="ctx-name">🛠 {toolLabels[tool]}</span>
+          {#if tool === 'ruler' || tool === 'circle' || tool === 'cone' || tool === 'cube' || tool === 'line_aoe'}
+            <label class="ctx-check" title="Mantener nuevas plantillas en el mapa hasta borrarlas">
+              <input type="checkbox" bind:checked={pinTemplates} />
+              <span>📌 Fijar</span>
+            </label>
+            {#if templates.length > 0}
+              <button type="button" class="ctx-btn danger" onclick={handleClearTemplates}>
+                🗑️ ({templates.length})
+              </button>
+            {/if}
+          {/if}
+          {#if tool === 'draw_free' || tool === 'draw_text'}
+            <input type="color" class="color-picker ctx-color" bind:value={drawColor} title="Color de dibujo" />
+            {#if drawings.length > 0}
+              <button type="button" class="ctx-btn danger" onclick={handleClearDrawings}>
+                🗑️ ({drawings.length})
+              </button>
+            {/if}
+          {/if}
+          <button type="button" class="ctx-btn" onclick={() => selectTool('select')}>
+            🖐️ Mover
+          </button>
+        </div>
+      {/if}
+
+      {#if showAmbiencePanel}
+        <AmbiencePanel
+          {ambience}
+          isGm={effectiveIsGm}
+          connected={status === 'connected'}
+          onClose={() => (showAmbiencePanel = false)}
+          onChangeAmbience={(next) => {
+            ambience = next;
+            socket.send({ type: 'set_ambience', ambience: next });
+          }}
+          onTriggerLightning={() => socket.send({ type: 'trigger_lightning' })}
+        />
+      {/if}
 
       {#if view3D}
         <div class="cam3d-hud">
@@ -2548,6 +3413,8 @@
         <TokenActionBar
           token={selectedToken}
           connected={status === 'connected'}
+          isGm={effectiveIsGm}
+          gridSize={grid.size}
           hasMultiattack={selectedHasMultiattack}
           availableConditions={AVAILABLE_CONDITIONS}
           onAdjustHp={(delta) => adjustTokenHp(selectedToken, delta)}
@@ -2563,6 +3430,9 @@
           onSetVisionAngle={(angle) => setSelectedVisionAngle(angle)}
           onDuplicate={handleDuplicateSelected}
           onUpdateAura={(rad, col) => updateSelectedAura(rad, col)}
+          onUpdateTokenFields={(fields) =>
+            socket.send({ type: 'update_token', id: selectedToken.id, ...fields } as never)}
+          onOpenTokenEditor={() => (editingTokenId = selectedToken.id)}
           onUploadAvatar={handleUploadAvatarFile}
           onDelete={handleDeleteSelected}
           onToggleCondition={(cond) => toggleTokenCondition(selectedToken, cond)}
@@ -2634,6 +3504,38 @@
                   <span>Total</span>
                   <strong>{entry.roll.total}</strong>
                 </div>
+                {#if status === 'connected' && (!entry.roll.secret || isGm) && entry.roll.total !== 0}
+                  {@const targetIds =
+                    selectedTokenIds.length > 0
+                      ? selectedTokenIds
+                      : selectedTokenId
+                        ? [selectedTokenId]
+                        : []}
+                  <div class="dice-apply-row">
+                    <button
+                      type="button"
+                      class="dice-apply-btn dmg"
+                      disabled={targetIds.length === 0}
+                      onclick={() => handleGroupHpAdjust(targetIds, -Math.abs(entry.roll!.total))}
+                      title={targetIds.length > 0
+                        ? `Aplicar -${Math.abs(entry.roll.total)} PG a ${targetIds.length} token(s)`
+                        : 'Selecciona un token en el mapa'}
+                    >
+                      💥 -{Math.abs(entry.roll.total)}
+                    </button>
+                    <button
+                      type="button"
+                      class="dice-apply-btn heal"
+                      disabled={targetIds.length === 0}
+                      onclick={() => handleGroupHpAdjust(targetIds, Math.abs(entry.roll!.total))}
+                      title={targetIds.length > 0
+                        ? `Curar +${Math.abs(entry.roll.total)} PG a ${targetIds.length} token(s)`
+                        : 'Selecciona un token en el mapa'}
+                    >
+                      💚 +{Math.abs(entry.roll.total)}
+                    </button>
+                  </div>
+                {/if}
               </div>
             {:else}
               <div class="msg" class:system={entry.system}>
@@ -2644,82 +3546,6 @@
           {/each}
         </div>
 
-        <div class="macros-bar">
-          <div class="macros-head">
-            <span>Macros rápidas</span>
-            <button
-              type="button"
-              class="macro-add-toggle"
-              onclick={() => (showMacroForm = !showMacroForm)}
-              title="Crear o cerrar formulario de macro"
-            >
-              {showMacroForm ? 'Cerrar' : '+ Macro'}
-            </button>
-          </div>
-          {#if showMacroForm}
-            <form class="macro-form" onsubmit={addMacro}>
-              <input
-                type="text"
-                placeholder="Nombre (ej. Ataque)"
-                bind:value={newMacroName}
-                maxlength={24}
-              />
-              <input
-                type="text"
-                placeholder="Fórmula o texto (ej. 1d20+5)"
-                bind:value={newMacroCmd}
-                maxlength={80}
-              />
-              <button type="submit">Guardar</button>
-            </form>
-          {/if}
-          <div class="macros-list">
-            {#each macros as macro (macro.id)}
-              <div class="macro-chip">
-                <button
-                  type="button"
-                  class="macro-run"
-                  onclick={() => runMacro(macro)}
-                  disabled={status !== 'connected'}
-                  title={`Ejecutar: ${macro.command}`}
-                >
-                  ⚡ {macro.name}
-                </button>
-                <button
-                  type="button"
-                  class="macro-del"
-                  onclick={() => removeMacro(macro.id)}
-                  title="Eliminar macro"
-                >
-                  ×
-                </button>
-              </div>
-            {/each}
-          </div>
-        </div>
-
-        <div class="quick-dice">
-          <div class="quick-dice-header">
-            <span>Tirada rápida</span>
-            <label class="secret-toggle">
-              <input type="checkbox" bind:checked={secretRoll} />
-              <span>Secreta</span>
-            </label>
-          </div>
-          <div class="quick-dice-grid">
-            {#each quickRolls as q}
-              <button
-                class="dice-btn"
-                onclick={() => handleQuickRoll(q.formula)}
-                disabled={status !== 'connected'}
-                title={`Tirar ${q.formula}`}
-              >
-                {q.label}
-              </button>
-            {/each}
-          </div>
-        </div>
-
         <form class="chat-form" onsubmit={handleSendChat}>
           <input
             type="text"
@@ -2728,6 +3554,15 @@
             disabled={status !== 'connected'}
           />
           <button type="submit" disabled={status !== 'connected'}>Enviar</button>
+          <button
+            type="button"
+            class="chat-clear-btn"
+            title="Limpiar mensajes del chat"
+            onclick={() =>
+              (messages = [{ sender: 'Sistema', text: 'Chat limpiado.', system: true }])}
+          >
+            🗑️
+          </button>
         </form>
       {:else}
         <div class="combat-panel">
@@ -2750,6 +3585,47 @@
                 ↺
               </button>
             </div>
+          </div>
+
+          <div class="turn-timer-bar">
+            <label class="timer-select-wrap">
+              <span>⏱️ Turno</span>
+              <select bind:value={turnTimerLimit}>
+                <option value={0}>Sin límite</option>
+                <option value={30}>30 s</option>
+                <option value={60}>1 min</option>
+                <option value={90}>1m 30s</option>
+                <option value={120}>2 min</option>
+              </select>
+            </label>
+            {#if turnTimerLimit > 0}
+              <span
+                class="timer-countdown"
+                class:warn={turnTimerLeft > 0 && turnTimerLeft <= 15}
+                class:expired={turnTimerLeft === 0}
+              >
+                {turnTimerLeft === 0 ? '¡Tiempo!' : formatTimer(turnTimerLeft)}
+              </span>
+              <button
+                type="button"
+                class="timer-icon-btn"
+                onclick={() => (turnTimerPaused = !turnTimerPaused)}
+                title={turnTimerPaused ? 'Reanudar reloj' : 'Pausar reloj'}
+              >
+                {turnTimerPaused ? '▶' : '⏸'}
+              </button>
+              <button
+                type="button"
+                class="timer-icon-btn"
+                onclick={() => {
+                  turnTimerLeft = turnTimerLimit;
+                  turnTimerPaused = false;
+                }}
+                title="Reiniciar reloj"
+              >
+                ↺
+              </button>
+            {/if}
           </div>
 
           <div class="combat-list">
@@ -2903,16 +3779,110 @@
     </aside>
   </main>
   {/if}
+  {#if mapSizeDialog}
+    <MapSizeModal
+      imageUrl={mapSizeDialog.url}
+      naturalWidth={mapSizeDialog.w}
+      naturalHeight={mapSizeDialog.h}
+      gridSize={grid.size}
+      initialCols={mapSizeDialog.isNew ? 0 : (grid.map_cols ?? 0)}
+      initialRows={mapSizeDialog.isNew ? 0 : (grid.map_rows ?? 0)}
+      onConfirm={handleConfirmMapSize}
+      onCancel={() => (mapSizeDialog = null)}
+    />
+  {/if}
 </div>
 
 {#if sheetToken}
   <CharacterSheetModal
     token={sheetToken}
+    {bestiary}
     onClose={() => (openSheetTokenId = null)}
     onSave={(updates) => handleSaveSheet(sheetToken.id, updates)}
     onRollFormula={handleRollFormula}
     onRollInitiative={handleRollSheetInitiative}
     onChatNotice={handleChatNotice}
+    onSpawnCompanion={(comp) => {
+      if (status !== 'connected') return;
+      const gs = Math.max(20, grid.size || 50);
+      socket.send({
+        type: 'add_token',
+        label: comp.name,
+        color: comp.color || '#22c55e',
+        size: comp.size || 1,
+        layer: 'tokens',
+        x: sheetToken.x + gs,
+        y: sheetToken.y,
+        hp: comp.hp,
+        max_hp: comp.max_hp,
+        ac: comp.ac,
+        avatar: comp.avatar ?? null,
+        owner: sheetToken.owner ?? null,
+        team: sheetToken.team ?? 'players',
+      });
+      handleChatNotice(sheetToken.label, `🐾 Despliega a ${comp.name} en el mapa.`);
+    }}
+  />
+{/if}
+
+{#if editingToken}
+  <TokenEditorModal
+    token={editingToken}
+    isGm={effectiveIsGm}
+    gridSize={grid.size}
+    {roomUsers}
+    onClose={() => (editingTokenId = null)}
+    onSave={(fields) =>
+      socket.send({ type: 'update_token', id: editingToken.id, ...fields } as never)}
+    onOpenMiniaturesGallery={() => {
+      miniatureTargetTokenId = editingToken.id;
+      showMiniaturesGallery = true;
+    }}
+  />
+{/if}
+
+{#if showMiniaturesGallery}
+  <MiniaturesGalleryModal
+    targetToken={miniatureTargetToken}
+    isGm={effectiveIsGm}
+    connected={status === 'connected'}
+    onClose={() => {
+      showMiniaturesGallery = false;
+      miniatureTargetTokenId = null;
+    }}
+    onAssignToToken={(tok, modelId, thumbUrl) =>
+      socket.send({
+        type: 'update_token',
+        id: tok.id,
+        display_3d: 'model3d',
+        model_id: modelId,
+        avatar: tok.avatar ?? thumbUrl,
+      })}
+    onSpawnMiniature={(spec: MiniatureSpec, thumbUrl: string) => {
+      const gs = Math.max(20, grid.size || 50);
+      const halfSpan = (spec.defaultSize * gs) / 2;
+      const isPlayer = spec.group === 'characters';
+      const base = isPlayer && spawnZone ? spawnZone : viewportCenter;
+      const sx = Math.round((base.x - grid.offset_x - halfSpan) / gs) * gs + halfSpan + grid.offset_x;
+      const sy = Math.round((base.y - grid.offset_y - halfSpan) / gs) * gs + halfSpan + grid.offset_y;
+      socket.send({
+        type: 'add_token',
+        label: spec.name,
+        color: spec.primaryColor,
+        size: spec.defaultSize,
+        layer: isPlayer ? 'tokens' : 'rivals',
+        x: sx,
+        y: sy,
+        hp: spec.defaultHp,
+        max_hp: spec.defaultHp,
+        ac: spec.defaultAc,
+        avatar: thumbUrl,
+        owner: !effectiveIsGm ? userName.trim() : null,
+        team: isPlayer ? 'players' : 'rivals',
+        display_3d: 'model3d',
+        model_id: spec.id,
+      });
+    }}
   />
 {/if}
 
@@ -2920,7 +3890,7 @@
   <CharacterCreatorModal
     {isGm}
     gridSize={grid.size}
-    {compendium}
+    compendium={campaignCompendium}
     onClose={() => (showCharCreator = false)}
     onCreateCharacter={handleCreateCharacterWizard}
   />
@@ -2937,6 +3907,18 @@
 
 {#if showHelp}
   <HelpModal onClose={() => (showHelp = false)} />
+{/if}
+
+{#if sessionModalMode}
+  <SessionActionModal
+    mode={sessionModalMode}
+    tokens={visibleTokens}
+    selectedIds={selectedTokenIds.length > 0 ? selectedTokenIds : selectedTokenId ? [selectedTokenId] : []}
+    onClose={() => (sessionModalMode = null)}
+    onGroupHpAdjust={handleGroupHpAdjust}
+    onGroupRest={handleGroupRest}
+    onAwardXp={handleAwardXpIds}
+  />
 {/if}
 
 {#if showBestiary}
@@ -2987,6 +3969,7 @@
     onRemoveProp={(id) => socket.send({ type: 'remove_prop', id })}
     onClearProps={() => socket.send({ type: 'clear_props' })}
     onUseAssetAsMap={(url) => socket.send({ type: 'set_map', url })}
+    onOpenSceneryGallery={() => (showSceneryGallery = true)}
     onUseAssetAsToken={(name, url) =>
       socket.send({
         type: 'add_token',
@@ -3001,6 +3984,17 @@
         ac: 12,
         avatar: url,
       })}
+  />
+{/if}
+
+{#if showSceneryGallery}
+  <SceneryGalleryModal
+    isGm={effectiveIsGm}
+    connected={status === 'connected'}
+    gridSize={grid.size}
+    {viewportCenter}
+    onClose={() => (showSceneryGallery = false)}
+    onAddProp={(p) => socket.send({ type: 'add_prop', prop: p })}
   />
 {/if}
 
@@ -3083,10 +4077,10 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0.45rem 0.85rem;
+    padding: 0.4rem 0.65rem;
     background: #0f172a;
     border-bottom: 1px solid #1e293b;
-    gap: 1rem;
+    gap: 0.5rem;
     position: relative;
     z-index: 20;
   }
@@ -3094,19 +4088,21 @@
   .nav-left {
     display: flex;
     align-items: center;
-    gap: 1rem;
+    gap: 0.55rem;
+    min-width: 0;
   }
 
   .nav-right {
     display: flex;
     align-items: center;
-    gap: 0.5rem;
+    gap: 0.35rem;
+    flex-shrink: 0;
   }
 
   .brand {
     display: flex;
     align-items: center;
-    gap: 0.5rem;
+    gap: 0.4rem;
     white-space: nowrap;
   }
 
@@ -3141,7 +4137,7 @@
   .menu-bar {
     display: flex;
     align-items: center;
-    gap: 0.35rem;
+    gap: 0.25rem;
   }
 
   .dropdown {
@@ -3152,13 +4148,13 @@
     background: #1e293b;
     color: #e2e8f0;
     border: 1px solid #334155;
-    padding: 0.32rem 0.65rem;
+    padding: 0.28rem 0.52rem;
     border-radius: 6px;
-    font-size: 0.82rem;
+    font-size: 0.78rem;
     cursor: pointer;
     display: flex;
     align-items: center;
-    gap: 0.35rem;
+    gap: 0.3rem;
     white-space: nowrap;
   }
   .menu-trigger:hover,
@@ -3186,22 +4182,134 @@
     border-radius: 8px;
     box-shadow: 0 10px 25px rgba(0, 0, 0, 0.55);
     z-index: 50;
+    max-height: calc(100vh - 70px);
+    overflow-y: auto;
   }
 
   .list-panel {
-    min-width: 195px;
-    padding: 0.35rem;
+    min-width: 210px;
+    padding: 0.4rem;
     display: flex;
     flex-direction: column;
     gap: 0.2rem;
   }
 
   .form-panel {
-    width: 245px;
+    width: 280px;
     padding: 0.75rem;
     display: flex;
     flex-direction: column;
     gap: 0.55rem;
+  }
+
+  .menu-section {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+  }
+
+  .tool-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 0.35rem;
+  }
+
+  .tool-tile {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 0.15rem;
+    min-height: 54px;
+    padding: 0.35rem 0.2rem;
+    background: #1e293b;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    color: #e2e8f0;
+    font-size: 0.71rem;
+    cursor: pointer;
+  }
+  .tool-tile:hover {
+    background: #334155;
+  }
+  .tool-tile.selected {
+    background: #2563eb;
+    border-color: #3b82f6;
+    color: #ffffff;
+    font-weight: 600;
+  }
+  .tool-ico {
+    font-size: 1.05rem;
+    line-height: 1;
+  }
+
+  .dice-grid {
+    display: grid;
+    grid-template-columns: repeat(5, 1fr);
+    gap: 0.3rem;
+  }
+
+  details.menu-collapse {
+    border: 1px solid #1e293b;
+    border-radius: 6px;
+    padding: 0.35rem 0.45rem;
+    background: rgba(15, 23, 42, 0.55);
+  }
+  details.menu-collapse > summary {
+    cursor: pointer;
+    font-size: 0.72rem;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: #94a3b8;
+    list-style: none;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    user-select: none;
+  }
+  details.menu-collapse > summary::-webkit-details-marker {
+    display: none;
+  }
+  details.menu-collapse > summary::after {
+    content: '▸';
+    font-size: 0.75rem;
+  }
+  details.menu-collapse[open] > summary::after {
+    content: '▾';
+  }
+  .collapse-body {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    margin-top: 0.5rem;
+  }
+
+  .range-row {
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+  }
+  .range-row input[type='range'] {
+    flex: 1;
+    min-width: 0;
+  }
+  .range-row input[type='number'] {
+    width: 64px;
+    flex-shrink: 0;
+  }
+  .url-row {
+    display: flex;
+    gap: 0.35rem;
+    align-items: center;
+  }
+  .url-row input {
+    flex: 1;
+    min-width: 0;
+  }
+  .map-dims-info {
+    font-size: 0.74rem;
+    color: #94a3b8;
+    padding: 0.1rem 0.05rem;
   }
 
   .dropdown-item {
@@ -3221,6 +4329,100 @@
     background: #2563eb;
     color: white;
     font-weight: 600;
+  }
+
+  .layers-panel {
+    min-width: 235px;
+    padding: 0.45rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+  }
+  .layer-item-row {
+    display: flex;
+    align-items: center;
+    gap: 0.25rem;
+    border-radius: 6px;
+    padding: 0.1rem;
+  }
+  .layer-item-row.active {
+    background: rgba(37, 99, 235, 0.2);
+  }
+  .layer-pick-btn {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    background: transparent;
+    border: none;
+    color: #e2e8f0;
+    font-size: 0.78rem;
+    padding: 0.35rem 0.45rem;
+    border-radius: 5px;
+    cursor: pointer;
+    text-align: left;
+  }
+  .layer-pick-btn:hover {
+    background: #1e293b;
+  }
+  .active-mark {
+    margin-left: auto;
+    color: #60a5fa;
+    font-weight: 700;
+  }
+  .layer-flag-btn {
+    background: transparent;
+    border: 1px solid transparent;
+    color: #94a3b8;
+    border-radius: 5px;
+    padding: 0.25rem 0.35rem;
+    font-size: 0.75rem;
+    cursor: pointer;
+  }
+  .layer-flag-btn:hover {
+    background: #1e293b;
+    color: #f8fafc;
+  }
+  .layer-flag-btn.flagged {
+    background: rgba(239, 68, 68, 0.18);
+    border-color: rgba(239, 68, 68, 0.4);
+    color: #fca5a5;
+  }
+
+  :global(.layout.light-theme) .layer-pick-btn {
+    color: #1e293b;
+  }
+  :global(.layout.light-theme) .layer-pick-btn:hover,
+  :global(.layout.light-theme) .layer-flag-btn:hover {
+    background: #e2e8f0;
+    color: #0f172a;
+  }
+
+  .menu-check-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+  }
+  .dropdown-panel.align-right {
+    left: auto;
+    right: 0;
+  }
+  .users-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    background: #0f172a;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    padding: 0.28rem 0.55rem;
+    font-size: 0.78rem;
+    color: #e2e8f0;
+  }
+  :global(.layout.light-theme) .users-pill {
+    background: #f1f5f9;
+    border-color: #cbd5e1;
+    color: #0f172a;
   }
 
   .panel-label {
@@ -3388,6 +4590,11 @@
     color: #1e40af;
   }
 
+  .chat-form button.chat-clear-btn {
+    background: #1e293b;
+    border: 1px solid #334155;
+    padding: 0.35rem 0.5rem;
+  }
   .sidebar {
     width: 320px;
     background: #0f172a;
@@ -3539,15 +4746,6 @@
     color: #38bdf8;
   }
 
-  .quick-dice {
-    border-top: 1px solid #1e293b;
-    padding: 0.5rem 0.75rem;
-    background: #0b1120;
-    display: flex;
-    flex-direction: column;
-    gap: 0.4rem;
-  }
-
   .quick-dice-header {
     display: flex;
     justify-content: space-between;
@@ -3564,12 +4762,6 @@
     text-transform: none;
     cursor: pointer;
     color: #cbd5e1;
-  }
-
-  .quick-dice-grid {
-    display: grid;
-    grid-template-columns: repeat(5, 1fr);
-    gap: 0.3rem;
   }
 
   .dice-btn {
@@ -4044,10 +5236,7 @@
     cursor: pointer;
   }
 
-  .macros-bar {
-    border-top: 1px solid #1e293b;
-    padding: 0.45rem 0.75rem;
-    background: #0c1426;
+  .macros-section {
     display: flex;
     flex-direction: column;
     gap: 0.35rem;
@@ -4140,17 +5329,260 @@
     background: rgba(239, 68, 68, 0.12);
   }
 
-  .layout.light-theme .macros-bar {
+  :global(.layout.light-theme) .tool-tile {
+    background: #ffffff;
+    border-color: #cbd5e1;
+    color: #0f172a;
+  }
+  :global(.layout.light-theme) .tool-tile:hover {
+    background: #e2e8f0;
+  }
+  :global(.layout.light-theme) .tool-tile.selected {
+    background: #2563eb;
+    border-color: #3b82f6;
+    color: #ffffff;
+  }
+  :global(.layout.light-theme) details.menu-collapse {
+    background: #f1f5f9;
+    border-color: #cbd5e1;
+  }
+  :global(.layout.light-theme) details.menu-collapse > summary,
+  :global(.layout.light-theme) .map-dims-info {
+    color: #475569;
+  }
+  :global(.layout.light-theme) .secret-toggle {
+    color: #334155;
+  }
+  :global(.layout.light-theme) .dice-btn {
+    background: #ffffff;
+    border-color: #cbd5e1;
+    color: #0f172a;
+  }
+  :global(.layout.light-theme) .dropdown-item {
+    color: #0f172a;
+  }
+  :global(.layout.light-theme) .dropdown-item:hover {
+    background: #e2e8f0;
+  }
+  :global(.layout.light-theme) .field,
+  :global(.layout.light-theme) .checkbox-field {
+    color: #334155;
+  }
+  :global(.layout.light-theme) .macro-chip,
+  :global(.layout.light-theme) .macro-add-toggle {
+    background: #ffffff;
+    border-color: #cbd5e1;
+    color: #0f172a;
+  }
+  :global(.layout.light-theme) .macro-run {
+    color: #0f172a;
+  }
+  :global(.layout.light-theme) .macro-form {
     background: #f8fafc;
     border-color: #cbd5e1;
   }
-  .layout.light-theme .macro-chip,
-  .layout.light-theme .macro-add-toggle {
-    background: #ffffff;
-    border-color: #cbd5e1;
+
+  @media (max-width: 1360px) {
+    .topbar {
+      padding: 0.32rem 0.45rem;
+      gap: 0.3rem;
+    }
+    .nav-left {
+      gap: 0.28rem;
+    }
+    .nav-right {
+      gap: 0.2rem;
+    }
+    .brand {
+      gap: 0.25rem;
+      font-size: 0.82rem;
+    }
+    .brand strong {
+      max-width: 72px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .menu-bar {
+      gap: 0.14rem;
+    }
+    .menu-trigger {
+      padding: 0.22rem 0.34rem;
+      font-size: 0.72rem;
+      gap: 0.18rem;
+    }
+    .users-pill {
+      padding: 0.2rem 0.38rem;
+      font-size: 0.72rem;
+    }
+    .btn-chip {
+      padding: 0.22rem 0.45rem;
+      font-size: 0.72rem;
+    }
+    .nav-right .nav-label {
+      display: none;
+    }
+    .ping {
+      display: none;
+    }
   }
-  .layout.light-theme .macro-run {
+
+  .tool-context-bar {
+    position: absolute;
+    top: 0.7rem;
+    left: 0.7rem;
+    z-index: 25;
+    display: flex;
+    align-items: center;
+    gap: 0.45rem;
+    background: rgba(15, 23, 42, 0.9);
+    border: 1px solid #334155;
+    border-radius: 8px;
+    padding: 0.32rem 0.55rem;
+    font-size: 0.76rem;
+    color: #e2e8f0;
+    backdrop-filter: blur(4px);
+    box-shadow: 0 8px 20px rgba(0, 0, 0, 0.45);
+  }
+  .ctx-name {
+    font-weight: 600;
+    color: #93c5fd;
+  }
+  .ctx-check {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.25rem;
+    cursor: pointer;
+    color: #cbd5e1;
+  }
+  .ctx-color {
+    width: 24px;
+    height: 22px;
+  }
+  .ctx-btn {
+    background: #1e293b;
+    border: 1px solid #334155;
+    color: #e2e8f0;
+    border-radius: 5px;
+    padding: 0.18rem 0.45rem;
+    font-size: 0.74rem;
+    cursor: pointer;
+  }
+  .ctx-btn:hover {
+    background: #334155;
+  }
+  .ctx-btn.danger {
+    border-color: rgba(239, 68, 68, 0.45);
+    color: #fca5a5;
+  }
+
+  .dice-apply-row {
+    display: flex;
+    gap: 0.35rem;
+    margin-top: 0.15rem;
+  }
+  .dice-apply-btn {
+    flex: 1;
+    border: 1px solid #334155;
+    border-radius: 5px;
+    background: #0f172a;
+    color: #e2e8f0;
+    padding: 0.22rem 0.4rem;
+    font-size: 0.72rem;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .dice-apply-btn.dmg:hover:not(:disabled) {
+    background: rgba(220, 38, 38, 0.22);
+    border-color: #ef4444;
+    color: #fca5a5;
+  }
+  .dice-apply-btn.heal:hover:not(:disabled) {
+    background: rgba(22, 163, 74, 0.22);
+    border-color: #22c55e;
+    color: #86efac;
+  }
+  .dice-apply-btn:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  .turn-timer-bar {
+    display: flex;
+    align-items: center;
+    gap: 0.35rem;
+    padding: 0.35rem 0.75rem;
+    background: #0b1120;
+    border-bottom: 1px solid #1e293b;
+    font-size: 0.74rem;
+    color: #cbd5e1;
+  }
+  .timer-select-wrap {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    flex: 1;
+    min-width: 0;
+  }
+  .timer-select-wrap span {
+    white-space: nowrap;
+  }
+  .timer-select-wrap select {
+    padding: 0.18rem 0.35rem;
+    font-size: 0.74rem;
+    width: auto;
+  }
+  .timer-countdown {
+    font-family: monospace;
+    font-weight: 700;
+    font-size: 0.82rem;
+    padding: 0.12rem 0.4rem;
+    border-radius: 5px;
+    background: #1e293b;
+    color: #38bdf8;
+  }
+  .timer-countdown.warn {
+    color: #fbbf24;
+    background: rgba(245, 158, 11, 0.16);
+  }
+  .timer-countdown.expired {
+    color: #f87171;
+    background: rgba(239, 68, 68, 0.2);
+  }
+  .timer-icon-btn {
+    background: #1e293b;
+    border: 1px solid #334155;
+    color: #cbd5e1;
+    border-radius: 5px;
+    padding: 0.14rem 0.35rem;
+    font-size: 0.72rem;
+    cursor: pointer;
+  }
+  .timer-icon-btn:hover {
+    background: #334155;
+  }
+
+  :global(.layout.light-theme) .tool-context-bar {
+    background: rgba(255, 255, 255, 0.94);
+    border-color: #cbd5e1;
     color: #0f172a;
+  }
+  :global(.layout.light-theme) .ctx-name {
+    color: #1d4ed8;
+  }
+  :global(.layout.light-theme) .ctx-check {
+    color: #334155;
+  }
+  :global(.layout.light-theme) .ctx-btn,
+  :global(.layout.light-theme) .dice-apply-btn,
+  :global(.layout.light-theme) .timer-icon-btn {
+    background: #f1f5f9;
+    border-color: #cbd5e1;
+    color: #0f172a;
+  }
+  :global(.layout.light-theme) .turn-timer-bar {
+    background: #f8fafc;
+    border-color: #cbd5e1;
+    color: #334155;
   }
 
   @media (max-width: 900px) {
@@ -4173,7 +5605,12 @@
     .board-pane {
       min-height: 45vh;
     }
-    .sidebar {
+    .chat-form button.chat-clear-btn {
+    background: #1e293b;
+    border: 1px solid #334155;
+    padding: 0.35rem 0.5rem;
+  }
+  .sidebar {
       width: 100%;
       max-height: 42vh;
       border-left: none;

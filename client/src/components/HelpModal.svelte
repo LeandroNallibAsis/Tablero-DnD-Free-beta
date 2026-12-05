@@ -65,21 +65,22 @@
       </section>
 
       <section class="help-section">
-        <h3>5. Tablero, Ajuste de Rejilla, Clima y Escenas</h3>
+        <h3>5. Mapa, Ajuste de Rejilla y Escenas</h3>
         <ul>
-          <li><strong>Cargar Mapa:</strong> En <strong>Tablero ▾</strong> puedes pegar una URL o subir una imagen desde tu carpeta (se optimiza automáticamente a WebP).</li>
-          <li><strong>Ajuste de Rejilla:</strong> En <strong>Tablero ▾</strong> ajusta el <strong>Tamaño de casilla (px)</strong>, <strong>Desplazamiento X/Y</strong> y <strong>Opacidad</strong> para alinear la cuadrícula con cualquier mapa.</li>
-          <li><strong>Clima / VFX:</strong> Activa <em>Lluvia</em>, <em>Brasas / Fuego</em> o <em>Nieve</em> desde <strong>Tablero ▾</strong>.</li>
-          <li><strong>Múltiples Escenas:</strong> En <strong>Escenas ▾</strong> crea nuevas escenas y cambia entre ellas en vivo para toda la sala.</li>
+          <li><strong>Cargar Mapa:</strong> En <strong>🗺️ Mapa ▾</strong> puedes subir una imagen desde tu carpeta (se optimiza automáticamente a WebP) o pegar una URL, e indicar cuántas casillas de ancho y alto ocupa el mapa para alinearlo automáticamente.</li>
+          <li><strong>Ajustar casillas del mapa:</strong> Usa <strong>📐 Ajustar casillas del mapa…</strong> en <strong>🗺️ Mapa ▾</strong> en cualquier momento para reescalar la imagen a una cantidad exacta de casillas.</li>
+          <li><strong>Ajuste de Rejilla:</strong> En <strong>🗺️ Mapa ▾</strong> ajusta el <strong>Tamaño de casilla (px)</strong>, <strong>Desplazamiento X/Y</strong> y <strong>Opacidad</strong> para alinear la cuadrícula con cualquier mapa.</li>
+          <li><strong>Múltiples Escenas:</strong> En <strong>🎬 Escenas ▾</strong> crea nuevas escenas y cambia entre ellas en vivo para toda la sala.</li>
         </ul>
       </section>
 
       <section class="help-section">
-        <h3>6. Modo DM, Niebla con Memoria, Puertas y Ventanas</h3>
+        <h3>6. Modo DM, Visión, Niebla, Luz y Clima</h3>
         <ul>
-          <li><strong>Modo DM:</strong> Actívalo en <strong>Sala ▾</strong> para ver la <strong>Capa DM</strong>, ver las barreras trazadas, atravesar muros libremente y ver la niebla semitransparente.</li>
+          <li><strong>Modo DM:</strong> Actívalo en <strong>⚙️ Ajustes ▾ → Conexión</strong> para ver la <strong>Capa DM</strong>, ver las barreras trazadas, atravesar muros libremente y ver la niebla semitransparente.</li>
           <li><strong>Niebla con Memoria de Exploración:</strong> Las zonas que tus tokens ya visitaron quedan en penumbra tenue para recordar el mapa explorado, mientras la visión actual se ve nítida.</li>
-          <li><strong>Muros, Puertas Interactivas (<code>🚪</code>) y Ventanas (<code>🪟</code>):</strong> En <strong>Niebla ▾</strong> dibuja muros sólidos (bloquean luz y paso), <strong>Puertas</strong> (con botón clicable sobre el mapa para abrir/cerrar en vivo) y <strong>Ventanas</strong> (dejan pasar la visión pero bloquean el movimiento de jugadores).</li>
+          <li><strong>Muros, Puertas Interactivas (<code>🚪</code>) y Ventanas (<code>🪟</code>):</strong> En <strong>👁️ Visión ▾</strong> dibuja muros sólidos (bloquean luz y paso), <strong>Puertas</strong> (con botón clicable sobre el mapa para abrir/cerrar en vivo) y <strong>Ventanas</strong> (dejan pasar la visión pero bloquean el movimiento de jugadores).</li>
+          <li><strong>Iluminación y Clima:</strong> También en <strong>👁️ Visión ▾</strong> cambia luz ambiental, clima VFX o abre el <em>Panel de ambientación avanzado</em>.</li>
         </ul>
       </section>
 
@@ -113,10 +114,10 @@
       <section class="help-section">
         <h3>10. Iluminación Ambiental, Selección Múltiple, XP y PDF (Mejoras Roll20/Nivel20)</h3>
         <ul>
-          <li><strong>Vista como Jugador y Cámara Grupal:</strong> Como DM podés activar <strong>👁️ Vista Jugador</strong> en la barra superior para simular la niebla y ocultamiento real, o usar <strong>📍 Centrar cámara de todos</strong> en <em>Tablero ▾</em> para enfocar a toda la mesa en tu vista.</li>
+          <li><strong>Vista como Jugador y Cámara Grupal:</strong> Como DM podés activar <strong>👁️ Vista Jugador</strong> en la barra superior para simular la niebla y ocultamiento real, o usar <strong>📍 Centrar cámara de todos</strong> en <em>⚙️ Ajustes ▾</em> para enfocar a toda la mesa en tu vista.</li>
           <li><strong>Selección Múltiple y Duplicado Rápido:</strong> Usá <code>Shift + Clic</code> en varios tokens o <code>Shift + Arrastrar</code> en el fondo para mover grupos enteros juntos (y <code>Ctrl + Arrastrar</code> para regla rápida). El botón <strong>📋 Duplicar</strong> clona el token numerándolo automáticamente.</li>
           <li><strong>Rotación, Cono de Visión y PG Temporales:</strong> Rotá tokens con <code>↺ / ↻</code> (o teclas <code>Q</code> / <code>E</code>) y elegí un cono de visión (<code>60°–360°</code>). Los <strong>PG Temporales</strong> muestran barra cyan y absorben daño antes de restar PG normales.</li>
-          <li><strong>Luz Ambiental, Climas y UVTT:</strong> En <em>Tablero ▾</em> alterná <em>Día / Atardecer / Noche / Oscuridad</em>, climas <em>Tormenta (relámpagos)</em> o <em>Viento</em>, e importá mapas <code>.dd2vtt / .uvtt</code> con cuadrícula, muros y puertas automáticas.</li>
+          <li><strong>Luz Ambiental, Climas y UVTT:</strong> En <em>👁️ Visión ▾</em> alterná <em>Día / Atardecer / Noche / Oscuridad</em> y climas <em>Tormenta (relámpagos)</em> o <em>Viento</em>, y en <em>🗺️ Mapa ▾</em> importá mapas <code>.dd2vtt / .uvtt</code> con cuadrícula, muros y puertas automáticas.</li>
           <li><strong>Efectos con Duración, PX y PDF:</strong> Añadí efectos temporales por rondas en la barra del token (se descuentan al avanzar turnos), repartí <strong>⭐ PX</strong> en la pestaña <em>Combate</em>, subí de nivel desde la hoja y exportala con <strong>🖨️ PDF</strong> o alterná tema <strong>☀️ / 🌙</strong>.</li>
         </ul>
       </section>
@@ -136,7 +137,7 @@
         <ul>
           <li><strong>Modo 3D (🧊 3D):</strong> Alterná entre vista cenital 2D y perspectiva 3D inclinable con rotación libre de mesa (<code>↺ -45° / 0° / ↻ +45°</code>) y control de inclinación (<code>20°–62°</code>).</li>
           <li><strong>Miniaturas Verticales (Standees):</strong> En modo 3D las fichas se levantan sobre peanas con sombra proyectada, orden de profundidad y orientación automática hacia la cámara. Al seleccionar un token podés usar <strong>📷 Vista desde ficha</strong> para acercar la perspectiva.</li>
-          <li><strong>Calidad Gráfica:</strong> En <em>Tablero ▾</em> elegí entre <em>Alta</em>, <em>Media</em> o <em>Baja (Ahorro GPU)</em> para ajustar resolución, antialias y densidad de clima según el equipo.</li>
+          <li><strong>Calidad Gráfica:</strong> En <em>⚙️ Ajustes ▾</em> elegí entre <em>Alta</em>, <em>Media</em> o <em>Baja (Ahorro GPU)</em> para ajustar resolución, antialias y densidad de clima según el equipo.</li>
         </ul>
       </section>
 
@@ -145,7 +146,7 @@
         <ul>
           <li><strong>Jukebox sincronizado:</strong> Abre <em>🎵 Audio</em> en la barra superior para reproducir 5 pistas ambientales procedurales sin conexión (Taberna, Mazmorra, Bosque nocturno, Batalla épica, Lluvia y truenos) o una URL externa MP3/OGG sincronizada para toda la sala.</li>
           <li><strong>Efectos de sonido (SFX) y volumen local:</strong> El DM (o la mesa) puede disparar efectos en vivo (Dados, Espada, Crítico, Hechizo, Puerta, Monedas, Pifia); las tiradas de dados reproducen sonido automáticamente. Cada jugador ajusta su propio volumen o silencia el audio localmente.</li>
-          <li><strong>Macros rápidas:</strong> En la pestaña <em>Chat y Dados</em> puedes lanzar accesos rápidos (Iniciativa, Percepción, Ventaja, Curación) o pulsar <em>+ Macro</em> para guardar fórmulas de dados o mensajes personalizados en tu navegador.</li>
+          <li><strong>Tirada rápida y Macros rápidas:</strong> En el menú <strong>🎲 Dados ▾</strong> de la barra superior puedes tirar dados al instante (con opción <em>Secreta</em>), lanzar accesos rápidos (Iniciativa, Percepción, Ventaja, Curación) o pulsar <em>+ Macro</em> para guardar fórmulas o mensajes personalizados en tu navegador.</li>
           <li><strong>Modo móvil y panel colapsable:</strong> Usa el botón <code>◨ / ◧</code> en la barra superior para ocultar o mostrar la barra lateral y aprovechar toda la pantalla, con diseño adaptable en pantallas de menos de 900 px.</li>
         </ul>
       </section>
@@ -154,7 +155,7 @@
         <h3>14. Centro de Campaña Pre-Tablero y Barra Táctica de Token</h3>
         <ul>
           <li><strong>Centro de Campaña (Hub):</strong> Al abrir la aplicación accedes primero a la pantalla de campaña (estilo Nivel20) para elegir o crear campaña, configurar tu nombre/rol DM, revisar personajes y fichas, preparar escenas, abrir el Bestiario, Diario, Manuales o Botín, y luego pulsar <strong>🎲 Entrar al Tablero Virtual</strong>. Dentro del tablero puedes volver en cualquier momento con <strong>← Campaña</strong>.</li>
-          <li><strong>Barra superior ordenada:</strong> Los módulos de partida están agrupados de forma limpia en <em>Herramientas</em>, <em>Mesa</em>, <em>Tablero</em>, <em>Niebla</em>, <em>Escenas</em> y <em>Campaña</em>.</li>
+          <li><strong>Barra superior ordenada:</strong> Los módulos de partida están agrupados de forma limpia en <em>Herramientas</em>, <em>Capas</em>, <em>Mapa</em>, <em>Visión</em>, <em>Escenas</em>, <em>Fichas</em>, <em>Sesión</em>, <em>Dados</em> y <em>Campaña</em>.</li>
           <li><strong>Barra Táctica de Token:</strong> Al seleccionar cualquier personaje o criatura en el mapa aparece su barra inferior con barra de PG e Iniciativa rápida (<em>🎲 Init</em>), además de 5 pestañas desplegables:
             <ul>
               <li><em>⚔️ Ataques:</em> Multiataque, ataques y recargas con tirada completa o de ataque/daño por separado.</li>
@@ -168,7 +169,49 @@
       </section>
 
       <section class="help-section">
-        <h3>15. Persistencia y Modo Ejecutable Único</h3>
+        <h3>15. Sistema de 7 Capas, Visión por Equipos y Luz/Visualización de Token (Bloque 5)</h3>
+        <ul>
+          <li><strong>Menú Capas (7 capas):</strong> Desde <em>Capas</em> en la barra superior puedes elegir la capa activa (<code>Suelo</code>, <code>Mobiliario</code>, <code>Rivales</code>, <code>Tokens</code>, <code>Entorno</code>, <code>Techos</code> y <code>Capa DM</code>) y, como DM, ocultar (<code>👁️/🚫</code>) o bloquear (<code>🔒/🔓</code>) cada capa en tiempo real para todos.</li>
+          <li><strong>Visión compartida por equipos:</strong> Asigna el equipo de cada ficha (<code>Jugadores</code>, <code>Aliados</code>, <code>Rivales</code> o <code>Neutral</code>) para que los jugadores compartan automáticamente la niebla de guerra con sus aliados.</li>
+          <li><strong>Luz propia y propiedades visuales del token:</strong> En la pestaña <em>⚙️ Token</em> de la barra inferior puedes ajustar radio y color de luz propia, ocultar el nombre a los jugadores, cambiar el token de capa o alternar su visualización en modo 3D entre peón vertical y ficha plana sobre el suelo.</li>
+        </ul>
+      </section>
+
+      <section class="help-section">
+        <h3>16. Controles de Ajustes, Sesión y Escenas (Bloque 6)</h3>
+        <ul>
+          <li><strong>Menú Ajustes (⚙️ Ajustes ▾):</strong> Copia un enlace directo de invitación (<code>?room=...</code>), gestiona la conexión a la sala, muestra la <em>estela de movimiento</em>, ajusta la calidad gráfica, modo oscuro/claro, pantalla completa, abre la Guía o vuelve al Centro de Campaña; como DM también puedes bloquear o centrar la cámara de todos los jugadores.</li>
+          <li><strong>Menú Sesión (DM):</strong> Aplica daño o curación grupal, ejecuta descansos cortos o largos automáticos (PG, dados de golpe, espacios de conjuro, Pacto y recursos), accede a Encuentro/Iniciativa y reparte PX.</li>
+          <li><strong>Menú Escenas:</strong> Clona la escena actual completa con <em>Guardar como nueva</em> y marca una <em>Zona de reaparición</em> donde aparecerán los nuevos personajes.</li>
+        </ul>
+      </section>
+
+      <section class="help-section">
+        <h3>17. Biblioteca con Carpetas y Editor Avanzado de Token (Bloque 7)</h3>
+        <ul>
+          <li><strong>Biblioteca organizada:</strong> En <em>Escenografía y Biblioteca</em> organiza mapas, tokens y objetos en carpetas privadas (<code>🔒</code>) o públicas (<code>🌐</code>), busca por texto y filtra por etiquetas (<code>#etiquetas</code>).</li>
+          <li><strong>Editor avanzado de Token:</strong> Pulsa <em>✏️ Editar</em> en la barra inferior del token para configurar sus 6 secciones: Lo esencial, Aspecto 2D/3D, Visión, Iluminación/Aura, Capa/Permisos y Guardado en Biblioteca.</li>
+        </ul>
+      </section>
+
+      <section class="help-section">
+        <h3>18. Galerías 3D de Miniaturas (48) y Escenografía (78) (Bloques 8–9)</h3>
+        <ul>
+          <li><strong>Galería de Miniaturas 3D:</strong> Desde <em>Mesa → Galería de Miniaturas 3D</em> (o desde el Editor de Token) elige entre 48 modelos 3D listos para usar (14 Personajes, 18 Criaturas y 16 Rivales) con buscador y filtros.</li>
+          <li><strong>Galería de Escenografía y Construcciones:</strong> Explora 78 piezas modulares 3D (31 de Entorno, 25 Objetos —muchos con luz cálida— y 22 Construcciones/Tejados) con rotación, escala y asignación de capa antes de colocarlas.</li>
+        </ul>
+      </section>
+
+      <section class="help-section">
+        <h3>19. Motor 3D Real (Three.js) y Panel de Ambientación (Bloque 10)</h3>
+        <ul>
+          <li><strong>Vista 3D Real:</strong> Al activar <em>🧊 3D</em>, el tablero pasa a una escena tridimensional con suelo iluminado, luces puntuales dinámicas de antorchas/hogueras/tokens, miniaturas y standees sobre peana circular de equipo, muros y puertas 3D clicables, estelas y partículas climáticas.</li>
+          <li><strong>Panel de Ambientación:</strong> Abre <em>☀️ Ambientación</em> para usar la brújula solar (<code>0°–360°</code>), 9 presets de iluminación, 10 presets climáticos sin alterar la luz, controles individuales de lluvia, nieve, viento, niebla atmosférica, selector de cielo y botón <em>⚡ Lanzar relámpago</em> sincronizado.</li>
+        </ul>
+      </section>
+
+      <section class="help-section">
+        <h3>20. Persistencia y Modo Ejecutable Único</h3>
         <ul>
           <li><strong>Guardado automático:</strong> Todas las campañas, escenas, mapas, muros, escenografía, pines, galería, handouts, manuales, tokens y turnos se guardan automáticamente en SQLite (<code>vtt.db</code>).</li>
           <li><strong>Un solo ejecutable:</strong> Al compilar el cliente (<code>npm run build</code>) y el servidor (<code>cargo build --release</code>), el binario de Rust sirve tanto la web como los WebSockets en el puerto <code>3000</code>.</li>

@@ -1,9 +1,10 @@
 <script lang="ts">
-  import type {
-    MonsterTemplate,
-    SheetAction,
-    SpawnEntry,
-    TokenLayer,
+  import {
+    LAYER_MENU_ORDER,
+    type MonsterTemplate,
+    type SheetAction,
+    type SpawnEntry,
+    type TokenLayer,
   } from '../lib/protocol';
 
   interface Props {
@@ -566,8 +567,9 @@
               <label class="layer-row">
                 <span>Capa de despliegue:</span>
                 <select bind:value={spawnLayer}>
-                  <option value="tokens">Jugadores (Visible)</option>
-                  <option value="gm">Capa DM (Emboscada oculta)</option>
+                  {#each LAYER_MENU_ORDER as l (l.id)}
+                    <option value={l.id}>{l.icon} {l.label}</option>
+                  {/each}
                 </select>
               </label>
             {/if}

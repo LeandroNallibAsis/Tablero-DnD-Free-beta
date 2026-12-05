@@ -1,6 +1,12 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import type { AssetItem, MapProp } from '../lib/protocol';
+  import {
+    LAYER_MENU_ORDER,
+    type AssetFolder,
+    type AssetItem,
+    type MapProp,
+    type TokenLayer,
+  } from '../lib/protocol';
   import { getApiBase } from '../lib/ws';
 
   interface Props {
@@ -16,6 +22,7 @@
     onClearProps: () => void;
     onUseAssetAsMap: (url: string) => void;
     onUseAssetAsToken: (name: string, url: string) => void;
+    onOpenSceneryGallery?: () => void;
   }
 
   let {
@@ -31,40 +38,94 @@
     onClearProps,
     onUseAssetAsMap,
     onUseAssetAsToken,
+    onOpenSceneryGallery,
   }: Props = $props();
 
   type TabId = 'props' | 'gallery';
   let tab = $state<TabId>('props');
   let assets = $state<AssetItem[]>([]);
+  let folders = $state<AssetFolder[]>([]);
   let loading = $state(false);
   let catFilter = $state('all');
+  let folderFilter = $state<'__all' | '__public' | '__private' | string>('__all');
+  let tagFilter = $state<string | null>(null);
+  let searchQ = $state('');
+
+  // Form carpeta nueva
+  let newFolderName = $state('');
+  let newFolderVis = $state<'private' | 'public'>('private');
+  let editingFolderId = $state<string | null>(null);
+  let editingFolderName = $state('');
 
   // Form galería
   let assetName = $state('');
   let assetCat = $state<'map' | 'token' | 'prop'>('prop');
   let assetUrl = $state('');
+  let assetFolder = $state('General');
+  let assetVisibility = $state<'private' | 'public'>('private');
+  let assetTagsInput = $state('');
+  let editingAssetId = $state<string | null>(null);
   let fileEl = $state<HTMLInputElement | null>(null);
 
   const presets = [
-    { label: 'Hoguera', icon: '🔥', lightCells: 4, layer: 'tokens' as const },
-    { label: 'Antorcha', icon: '🕯️', lightCells: 3, layer: 'tokens' as const },
-    { label: 'Cofre', icon: '📦', lightCells: 0, layer: 'tokens' as const },
-    { label: 'Árbol', icon: '🌲', lightCells: 0, layer: 'tokens' as const },
-    { label: 'Roca', icon: '🪨', lightCells: 0, layer: 'tokens' as const },
-    { label: 'Columna', icon: '🏛️', lightCells: 0, layer: 'tokens' as const },
-    { label: 'Mesa', icon: '🪑', lightCells: 0, layer: 'tokens' as const },
+    { label: 'Hoguera', icon: '🔥', lightCells: 4, layer: 'environment' as const },
+    { label: 'Antorcha', icon: '🕯️', lightCells: 3, layer: 'furniture' as const },
+    { label: 'Cofre', icon: '📦', lightCells: 0, layer: 'furniture' as const },
+    { label: 'Árbol', icon: '🌲', lightCells: 0, layer: 'environment' as const },
+    { label: 'Roca', icon: '🪨', lightCells: 0, layer: 'environment' as const },
+    { label: 'Columna', icon: '🏛️', lightCells: 0, layer: 'environment' as const },
+    { label: 'Mesa', icon: '🪑', lightCells: 0, layer: 'furniture' as const },
     { label: 'Trampa DM', icon: '⚠️', lightCells: 0, layer: 'gm' as const },
   ];
 
+  const folderNames = $derived(
+    Array.from(
+      new Set([
+        'General',
+        ...folders.map((f) => f.name),
+        ...assets.map((a) => a.folder || 'General'),
+      ])
+    )
+  );
+
+  const allTags = $derived(
+    Array.from(new Set(assets.flatMap((a) => a.tags ?? []).filter(Boolean))).sort()
+  );
+
   const filteredAssets = $derived(
-    assets.filter((a) => catFilter === 'all' || a.category === catFilter)
+    assets.filter((a) => {
+      if (catFilter !== 'all' && a.category !== catFilter) return false;
+      const vis = a.visibility ?? 'private';
+      if (!isGm && vis === 'private') return false;
+      if (folderFilter === '__public' && vis !== 'public') return false;
+      if (folderFilter === '__private' && vis !== 'private') return false;
+      if (
+        folderFilter !== '__all' &&
+        folderFilter !== '__public' &&
+        folderFilter !== '__private' &&
+        (a.folder || 'General') !== folderFilter
+      ) {
+        return false;
+      }
+      if (tagFilter && !(a.tags ?? []).includes(tagFilter)) return false;
+      const q = searchQ.trim().toLowerCase();
+      if (q) {
+        const hay = `${a.name} ${a.folder ?? ''} ${(a.tags ?? []).join(' ')}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    })
   );
 
   async function fetchAssets() {
     loading = true;
     try {
-      const res = await fetch(`${getApiBase()}/api/assets`);
-      if (res.ok) assets = (await res.json()) as AssetItem[];
+      const [resAssets, resFolders] = await Promise.all([
+        fetch(`${getApiBase()}/api/assets`),
+        fetch(`${getApiBase()}/api/asset-folders`),
+      ]);
+      if (resAssets.ok) assets = (await resAssets.json()) as AssetItem[];
+      if (resFolders.ok) folders = (await resFolders.json()) as AssetFolder[];
     } finally {
       loading = false;
     }
@@ -85,6 +146,7 @@
       layer: p.layer,
       locked: false,
       light_radius: p.lightCells * gs,
+      light_color: '#f59e0b',
     });
   }
 
@@ -100,11 +162,19 @@
       width: gs * 1.5,
       height: gs * 1.5,
       rotation: 0,
-      layer: 'tokens',
+      layer: 'furniture',
       locked: false,
       light_radius: 0,
+      light_color: '#f59e0b',
     });
     onClose();
+  }
+
+  function parseTags(raw: string): string[] {
+    return raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
   }
 
   async function saveAsset() {
@@ -115,23 +185,92 @@
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          id: '',
+          id: editingAssetId ?? '',
           name: assetName.trim(),
           category: assetCat,
           url: assetUrl.trim(),
+          folder: assetFolder.trim() || 'General',
+          visibility: assetVisibility,
+          tags: parseTags(assetTagsInput),
           created_at: 0,
         }),
       });
       assetName = '';
       assetUrl = '';
+      assetTagsInput = '';
+      editingAssetId = null;
       await fetchAssets();
     } finally {
       loading = false;
     }
   }
 
+  function startEditAsset(a: AssetItem) {
+    editingAssetId = a.id;
+    assetName = a.name;
+    assetCat = (a.category as 'map' | 'token' | 'prop') || 'prop';
+    assetUrl = a.url;
+    assetFolder = a.folder || 'General';
+    assetVisibility = a.visibility ?? 'private';
+    assetTagsInput = (a.tags ?? []).join(', ');
+  }
+
+  function cancelEditAsset() {
+    editingAssetId = null;
+    assetName = '';
+    assetUrl = '';
+    assetTagsInput = '';
+  }
+
   async function deleteAsset(id: string) {
     await fetch(`${getApiBase()}/api/assets/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    await fetchAssets();
+  }
+
+  async function createFolder() {
+    const clean = newFolderName.trim();
+    if (!clean) return;
+    await fetch(`${getApiBase()}/api/asset-folders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: '',
+        name: clean,
+        category: catFilter,
+        visibility: newFolderVis,
+      }),
+    });
+    newFolderName = '';
+    assetFolder = clean;
+    await fetchAssets();
+  }
+
+  async function saveRenameFolder(f: AssetFolder) {
+    const clean = editingFolderName.trim();
+    if (!clean) return;
+    await fetch(`${getApiBase()}/api/asset-folders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...f, name: clean }),
+    });
+    if (folderFilter === f.name) folderFilter = clean;
+    editingFolderId = null;
+    await fetchAssets();
+  }
+
+  async function toggleFolderVisibility(f: AssetFolder) {
+    const nextVis = f.visibility === 'public' ? 'private' : 'public';
+    await fetch(`${getApiBase()}/api/asset-folders`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ...f, visibility: nextVis }),
+    });
+    await fetchAssets();
+  }
+
+  async function deleteFolder(id: string, name: string) {
+    await fetch(`${getApiBase()}/api/asset-folders/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (folderFilter === name) folderFilter = '__all';
     await fetchAssets();
   }
 
@@ -179,7 +318,7 @@
     class="ap-modal"
     role="dialog"
     aria-modal="true"
-    aria-label="Escenografía y Galería"
+    aria-label="Escenografía y Biblioteca"
     tabindex="-1"
     onclick={(e) => e.stopPropagation()}
     onkeydown={(e) => {
@@ -188,20 +327,34 @@
   >
     <header class="modal-header">
       <div>
-        <h2>🌲 Escenografía y Galería de Arte</h2>
+        <h2>🌲 Escenografía y Biblioteca de Recursos</h2>
         <p class="subtitle">
-          Colocá objetos interactivos, luces de antorcha y reutilizá mapas, tokens o props guardados.
+          Organizá mapas, tokens y escenografía por carpetas privadas o públicas, etiquetas y luces.
         </p>
       </div>
-      <button type="button" class="close-btn" onclick={onClose}>✕</button>
+      <div class="head-actions">
+        {#if onOpenSceneryGallery && isGm}
+          <button
+            type="button"
+            class="btn-primary"
+            onclick={() => {
+              onClose();
+              onOpenSceneryGallery();
+            }}
+          >
+            🏛️ Catálogo 3D de Escenografía
+          </button>
+        {/if}
+        <button type="button" class="close-btn" onclick={onClose}>✕</button>
+      </div>
     </header>
 
     <nav class="tabs">
       <button type="button" class:active={tab === 'props'} onclick={() => (tab = 'props')}>
-        🌲 Escenografía en escena ({propsList.length})
+        🌲 En escena ({propsList.length})
       </button>
       <button type="button" class:active={tab === 'gallery'} onclick={() => (tab = 'gallery')}>
-        🖼️ Galería ({assets.length})
+        🗂️ Biblioteca con Carpetas ({assets.length})
       </button>
     </nav>
 
@@ -247,7 +400,7 @@
                   <div>
                     <strong>{pr.label}</strong>
                     <span class="meta">
-                      {pr.layer === 'gm' ? '🔒 Solo DM' : 'Visible'} ·
+                      {LAYER_MENU_ORDER.find((l) => l.id === pr.layer)?.label ?? pr.layer} ·
                       {pr.light_radius > 0 ? `💡 ${Math.round((pr.light_radius / Math.max(20, gridSize)) * 5)} ft` : 'Sin luz'}
                     </span>
                   </div>
@@ -270,6 +423,17 @@
                         }}
                       />
                     </label>
+                    <input
+                      type="color"
+                      class="mini-color"
+                      value={pr.light_color ?? '#f59e0b'}
+                      onchange={(e) =>
+                        onUpdateProp({
+                          ...pr,
+                          light_color: (e.currentTarget as HTMLInputElement).value,
+                        })}
+                      title="Color de la luz"
+                    />
                     <button
                       type="button"
                       onclick={() => onUpdateProp({ ...pr, locked: !pr.locked })}
@@ -277,16 +441,19 @@
                     >
                       {pr.locked ? '🔒 Bloqueado' : '🔓 Libre'}
                     </button>
-                    <button
-                      type="button"
-                      onclick={() =>
+                    <select
+                      value={pr.layer}
+                      onchange={(e) =>
                         onUpdateProp({
                           ...pr,
-                          layer: pr.layer === 'gm' ? 'tokens' : 'gm',
+                          layer: (e.currentTarget as HTMLSelectElement).value as TokenLayer,
                         })}
+                      title="Capa de la escenografía"
                     >
-                      {pr.layer === 'gm' ? '👁️ Solo DM' : '👁️ Público'}
-                    </button>
+                      {#each LAYER_MENU_ORDER as l (l.id)}
+                        <option value={l.id}>{l.icon} {l.label}</option>
+                      {/each}
+                    </select>
                     <button type="button" class="btn-danger" onclick={() => onRemoveProp(pr.id)}>
                       🗑️
                     </button>
@@ -297,85 +464,268 @@
           {/if}
         </div>
       {:else}
-        <div class="gallery-add">
-          <input type="text" bind:value={assetName} placeholder="Nombre del recurso..." />
-          <select bind:value={assetCat}>
-            <option value="prop">Escenografía</option>
-            <option value="token">Token / Avatar</option>
-            <option value="map">Mapa</option>
-          </select>
-          <input type="text" bind:value={assetUrl} placeholder="URL o subir archivo..." />
-          <input
-            bind:this={fileEl}
-            type="file"
-            accept="image/*"
-            class="hidden-file"
-            onchange={handleFileUpload}
-          />
-          <button type="button" onclick={() => fileEl?.click()}>📂 Subir</button>
-          <button
-            type="button"
-            class="btn-primary"
-            disabled={loading || !assetName.trim() || !assetUrl.trim()}
-            onclick={saveAsset}
-          >
-            💾 Guardar
-          </button>
-        </div>
+        <div class="library-layout">
+          <aside class="folders-pane">
+            <div class="pane-title">Carpetas</div>
+            <button
+              type="button"
+              class="folder-btn"
+              class:active={folderFilter === '__all'}
+              onclick={() => (folderFilter = '__all')}
+            >
+              <span>📚 Todas</span>
+              <small>{assets.length}</small>
+            </button>
+            <button
+              type="button"
+              class="folder-btn"
+              class:active={folderFilter === '__public'}
+              onclick={() => (folderFilter = '__public')}
+            >
+              <span>🌐 Públicas</span>
+            </button>
+            {#if isGm}
+              <button
+                type="button"
+                class="folder-btn"
+                class:active={folderFilter === '__private'}
+                onclick={() => (folderFilter = '__private')}
+              >
+                <span>🔒 Privadas DM</span>
+              </button>
+            {/if}
+            <button
+              type="button"
+              class="folder-btn"
+              class:active={folderFilter === 'General'}
+              onclick={() => (folderFilter = 'General')}
+            >
+              <span>📁 General</span>
+            </button>
 
-        <div class="gallery-filter">
-          <button type="button" class:active={catFilter === 'all'} onclick={() => (catFilter = 'all')}>
-            Todos
-          </button>
-          <button type="button" class:active={catFilter === 'prop'} onclick={() => (catFilter = 'prop')}>
-            Escenografía
-          </button>
-          <button type="button" class:active={catFilter === 'token'} onclick={() => (catFilter = 'token')}>
-            Tokens
-          </button>
-          <button type="button" class:active={catFilter === 'map'} onclick={() => (catFilter = 'map')}>
-            Mapas
-          </button>
-        </div>
-
-        <div class="assets-grid">
-          {#each filteredAssets as a (a.id)}
-            <div class="asset-card">
-              <img src={a.url} alt={a.name} />
-              <strong>{a.name}</strong>
-              <span class="meta">{a.category}</span>
-              <div class="asset-actions">
-                {#if a.category === 'map'}
-                  <button
-                    type="button"
-                    onclick={() => {
-                      onUseAssetAsMap(a.url);
-                      onClose();
+            {#each folders as f (f.id)}
+              <div class="folder-item" class:active={folderFilter === f.name}>
+                {#if editingFolderId === f.id}
+                  <input
+                    type="text"
+                    class="folder-edit-input"
+                    bind:value={editingFolderName}
+                    onkeydown={(e) => {
+                      if (e.key === 'Enter') saveRenameFolder(f);
+                      if (e.key === 'Escape') editingFolderId = null;
                     }}
-                  >
-                    Usar Mapa
-                  </button>
-                {:else if a.category === 'token'}
-                  <button
-                    type="button"
-                    onclick={() => {
-                      onUseAssetAsToken(a.name, a.url);
-                      onClose();
-                    }}
-                  >
-                    + Token
-                  </button>
+                  />
+                  <button type="button" class="ico-btn" onclick={() => saveRenameFolder(f)}>✓</button>
                 {:else}
-                  <button type="button" onclick={() => spawnImageProp(a.name, a.url)}>
-                    + Escena
+                  <button
+                    type="button"
+                    class="folder-btn flex1"
+                    class:active={folderFilter === f.name}
+                    onclick={() => {
+                      folderFilter = f.name;
+                      assetFolder = f.name;
+                    }}
+                  >
+                    <span>{f.visibility === 'public' ? '🌐' : '🔒'} {f.name}</span>
                   </button>
+                  {#if isGm}
+                    <button
+                      type="button"
+                      class="ico-btn"
+                      title="Cambiar privacidad"
+                      onclick={() => toggleFolderVisibility(f)}
+                    >
+                      {f.visibility === 'public' ? '🌐' : '🔒'}
+                    </button>
+                    <button
+                      type="button"
+                      class="ico-btn"
+                      title="Renombrar carpeta"
+                      onclick={() => {
+                        editingFolderId = f.id;
+                        editingFolderName = f.name;
+                      }}
+                    >
+                      ✏️
+                    </button>
+                    <button
+                      type="button"
+                      class="ico-btn danger"
+                      title="Eliminar carpeta"
+                      onclick={() => deleteFolder(f.id, f.name)}
+                    >
+                      ✕
+                    </button>
+                  {/if}
                 {/if}
-                <button type="button" class="btn-danger" onclick={() => deleteAsset(a.id)}>
-                  🗑️
+              </div>
+            {/each}
+
+            {#if isGm}
+              <div class="folder-create">
+                <input type="text" placeholder="Nueva carpeta..." bind:value={newFolderName} />
+                <div class="folder-create-row">
+                  <select bind:value={newFolderVis}>
+                    <option value="private">🔒 Privada</option>
+                    <option value="public">🌐 Pública</option>
+                  </select>
+                  <button type="button" onclick={createFolder}>+ Crear</button>
+                </div>
+              </div>
+            {/if}
+          </aside>
+
+          <div class="library-main">
+            <div class="gallery-add">
+              <input type="text" bind:value={assetName} placeholder="Nombre del recurso..." />
+              <select bind:value={assetCat}>
+                <option value="prop">Escenografía</option>
+                <option value="token">Token / Avatar</option>
+                <option value="map">Mapa</option>
+              </select>
+              <select bind:value={assetFolder} title="Carpeta destino">
+                {#each folderNames as fname (fname)}
+                  <option value={fname}>📁 {fname}</option>
+                {/each}
+              </select>
+              <select bind:value={assetVisibility} title="Visibilidad">
+                <option value="private">🔒 Privado</option>
+                <option value="public">🌐 Público</option>
+              </select>
+              <input
+                type="text"
+                bind:value={assetTagsInput}
+                placeholder="Etiquetas (ej. bosque, taberna)"
+              />
+              <input type="text" bind:value={assetUrl} placeholder="URL o subir archivo..." />
+              <input
+                bind:this={fileEl}
+                type="file"
+                accept="image/*"
+                class="hidden-file"
+                onchange={handleFileUpload}
+              />
+              <button type="button" onclick={() => fileEl?.click()}>📂 Subir</button>
+              <button
+                type="button"
+                class="btn-primary"
+                disabled={loading || !assetName.trim() || !assetUrl.trim()}
+                onclick={saveAsset}
+              >
+                {editingAssetId ? '💾 Actualizar' : '💾 Guardar'}
+              </button>
+              {#if editingAssetId}
+                <button type="button" onclick={cancelEditAsset}>Cancelar</button>
+              {/if}
+            </div>
+
+            <div class="gallery-toolbar">
+              <div class="gallery-filter">
+                <button type="button" class:active={catFilter === 'all'} onclick={() => (catFilter = 'all')}>
+                  Todos
+                </button>
+                <button type="button" class:active={catFilter === 'prop'} onclick={() => (catFilter = 'prop')}>
+                  Escenografía
+                </button>
+                <button type="button" class:active={catFilter === 'token'} onclick={() => (catFilter = 'token')}>
+                  Tokens
+                </button>
+                <button type="button" class:active={catFilter === 'map'} onclick={() => (catFilter = 'map')}>
+                  Mapas
                 </button>
               </div>
+              <input
+                type="search"
+                class="lib-search"
+                placeholder="🔍 Buscar por nombre o etiqueta..."
+                bind:value={searchQ}
+              />
             </div>
-          {/each}
+
+            {#if allTags.length > 0}
+              <div class="tags-bar">
+                <button
+                  type="button"
+                  class="tag-pill"
+                  class:active={tagFilter === null}
+                  onclick={() => (tagFilter = null)}
+                >
+                  Todas las etiquetas
+                </button>
+                {#each allTags as tg (tg)}
+                  <button
+                    type="button"
+                    class="tag-pill"
+                    class:active={tagFilter === tg}
+                    onclick={() => (tagFilter = tagFilter === tg ? null : tg)}
+                  >
+                    #{tg}
+                  </button>
+                {/each}
+              </div>
+            {/if}
+
+            <div class="assets-grid">
+              {#if filteredAssets.length === 0}
+                <p class="muted">No hay recursos que coincidan con este filtro.</p>
+              {:else}
+                {#each filteredAssets as a (a.id)}
+                  <div class="asset-card">
+                    <div class="asset-thumb">
+                      <img src={a.url} alt={a.name} />
+                      <span class="vis-badge">
+                        {(a.visibility ?? 'private') === 'public' ? '🌐' : '🔒'}
+                      </span>
+                    </div>
+                    <strong>{a.name}</strong>
+                    <span class="meta">📁 {a.folder || 'General'} · {a.category}</span>
+                    {#if (a.tags?.length ?? 0) > 0}
+                      <div class="card-tags">
+                        {#each a.tags ?? [] as t (t)}
+                          <span>#{t}</span>
+                        {/each}
+                      </div>
+                    {/if}
+                    <div class="asset-actions">
+                      {#if a.category === 'map'}
+                        <button
+                          type="button"
+                          onclick={() => {
+                            onUseAssetAsMap(a.url);
+                            onClose();
+                          }}
+                        >
+                          Usar Mapa
+                        </button>
+                      {:else if a.category === 'token'}
+                        <button
+                          type="button"
+                          onclick={() => {
+                            onUseAssetAsToken(a.name, a.url);
+                            onClose();
+                          }}
+                        >
+                          + Token
+                        </button>
+                      {:else}
+                        <button type="button" onclick={() => spawnImageProp(a.name, a.url)}>
+                          + Escena
+                        </button>
+                      {/if}
+                      <div class="mini-btns">
+                        <button type="button" title="Editar carpeta/etiquetas" onclick={() => startEditAsset(a)}>
+                          ✏️
+                        </button>
+                        <button type="button" class="btn-danger" onclick={() => deleteAsset(a.id)}>
+                          🗑️
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                {/each}
+              {/if}
+            </div>
+          </div>
         </div>
       {/if}
     </div>
@@ -396,8 +746,8 @@
   }
 
   .ap-modal {
-    width: min(980px, 100%);
-    height: min(680px, 90vh);
+    width: min(1080px, 100%);
+    height: min(720px, 92vh);
     background: #0f172a;
     border: 1px solid #334155;
     border-radius: 14px;
@@ -418,6 +768,11 @@
   .modal-header h2 {
     margin: 0;
     font-size: 1.05rem;
+  }
+  .head-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
   }
   .subtitle {
     margin: 2px 0 0;
@@ -551,21 +906,149 @@
   .mini-field input {
     width: 56px;
   }
+  .mini-color {
+    width: 28px;
+    height: 26px;
+    padding: 1px;
+    background: #0b1120;
+    border: 1px solid #334155;
+    border-radius: 5px;
+    cursor: pointer;
+  }
 
+  .library-layout {
+    display: grid;
+    grid-template-columns: 220px 1fr;
+    gap: 14px;
+    min-height: 0;
+    flex: 1;
+  }
+  .folders-pane {
+    background: #0b1120;
+    border: 1px solid #1e293b;
+    border-radius: 10px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    overflow-y: auto;
+  }
+  .pane-title {
+    font-size: 0.72rem;
+    text-transform: uppercase;
+    color: #94a3b8;
+    letter-spacing: 0.05em;
+    margin-bottom: 4px;
+  }
+  .folder-btn {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    text-align: left;
+    background: transparent;
+    border: 1px solid transparent;
+    color: #cbd5e1;
+    padding: 6px 8px;
+    border-radius: 6px;
+    font-size: 0.78rem;
+  }
+  .folder-btn:hover {
+    background: #1e293b;
+  }
+  .folder-btn.active {
+    background: #1e3a8a;
+    border-color: #3b82f6;
+    color: #fff;
+  }
+  .folder-btn.flex1 {
+    flex: 1;
+    min-width: 0;
+  }
+  .folder-item {
+    display: flex;
+    align-items: center;
+    gap: 3px;
+  }
+  .folder-edit-input {
+    flex: 1;
+    min-width: 0;
+    background: #020617;
+    border: 1px solid #38bdf8;
+    color: #fff;
+    border-radius: 5px;
+    padding: 4px 6px;
+    font-size: 0.76rem;
+  }
+  .ico-btn {
+    padding: 3px 5px;
+    font-size: 0.7rem;
+    background: transparent;
+    border-color: transparent;
+  }
+  .ico-btn.danger:hover {
+    color: #fca5a5;
+  }
+  .folder-create {
+    margin-top: auto;
+    padding-top: 8px;
+    border-top: 1px solid #1e293b;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .folder-create input,
+  .folder-create select {
+    background: #020617;
+    border: 1px solid #334155;
+    color: #f8fafc;
+    border-radius: 6px;
+    padding: 5px 7px;
+    font-size: 0.75rem;
+  }
+  .folder-create-row {
+    display: flex;
+    gap: 5px;
+  }
+  .folder-create-row select {
+    flex: 1;
+  }
+
+  .library-main {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    min-width: 0;
+    overflow-y: auto;
+  }
   .gallery-add {
     display: flex;
     gap: 6px;
     flex-wrap: wrap;
+    background: #0b1120;
+    border: 1px solid #1e293b;
+    border-radius: 10px;
+    padding: 9px;
   }
   .gallery-add input,
   .gallery-add select,
-  .mini-field input {
-    background: #0b1120;
+  .mini-field input,
+  .lib-search {
+    background: #020617;
     border: 1px solid #334155;
     color: #f8fafc;
     border-radius: 7px;
     padding: 6px 8px;
     font-size: 0.78rem;
+  }
+  .gallery-toolbar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .lib-search {
+    min-width: 210px;
   }
   .gallery-filter {
     display: flex;
@@ -576,9 +1059,27 @@
     border-color: #3b82f6;
     color: #fff;
   }
+  .tags-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+  }
+  .tag-pill {
+    font-size: 0.72rem;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: #0b1120;
+    border-color: #334155;
+    color: #94a3b8;
+  }
+  .tag-pill.active {
+    background: #0284c7;
+    border-color: #38bdf8;
+    color: #fff;
+  }
   .assets-grid {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
     gap: 10px;
   }
   .asset-card {
@@ -590,6 +1091,9 @@
     flex-direction: column;
     gap: 6px;
   }
+  .asset-thumb {
+    position: relative;
+  }
   .asset-card img {
     width: 100%;
     height: 110px;
@@ -597,10 +1101,37 @@
     border-radius: 6px;
     background: #020617;
   }
+  .vis-badge {
+    position: absolute;
+    top: 5px;
+    right: 5px;
+    background: rgba(2, 6, 23, 0.78);
+    border-radius: 5px;
+    padding: 2px 5px;
+    font-size: 0.7rem;
+  }
+  .card-tags {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px;
+  }
+  .card-tags span {
+    background: #1e293b;
+    color: #7dd3fc;
+    border-radius: 4px;
+    padding: 1px 5px;
+    font-size: 0.67rem;
+  }
   .asset-actions {
+    margin-top: auto;
     display: flex;
     gap: 5px;
     justify-content: space-between;
+    align-items: center;
+  }
+  .mini-btns {
+    display: flex;
+    gap: 4px;
   }
   button {
     background: #1e293b;
@@ -627,5 +1158,10 @@
   .muted {
     color: #64748b;
     font-size: 0.84rem;
+  }
+  @media (max-width: 760px) {
+    .library-layout {
+      grid-template-columns: 1fr;
+    }
   }
 </style>

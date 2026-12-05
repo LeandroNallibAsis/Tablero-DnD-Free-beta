@@ -1,4 +1,88 @@
-export type TokenLayer = 'tokens' | 'gm';
+export type TokenLayer =
+  | 'floor'
+  | 'furniture'
+  | 'rivals'
+  | 'tokens'
+  | 'environment'
+  | 'roofs'
+  | 'gm';
+
+export interface LayerConfig {
+  hidden: boolean;
+  locked: boolean;
+}
+
+export interface SpawnZone {
+  x: number;
+  y: number;
+}
+
+export interface AmbientSettings {
+  light_preset:
+    | 'neutral'
+    | 'dawn'
+    | 'morning'
+    | 'noon'
+    | 'afternoon'
+    | 'dusk'
+    | 'night'
+    | 'full_moon'
+    | 'overcast';
+  sun_angle: number;
+  light_intensity: number;
+  light_color: string;
+  weather_preset:
+    | 'none'
+    | 'drizzle'
+    | 'rain'
+    | 'storm'
+    | 'snow'
+    | 'blizzard'
+    | 'mist'
+    | 'dense_fog'
+    | 'autumn_wind'
+    | 'dust';
+  rain_pct: number;
+  snow_pct: number;
+  wind_speed: number;
+  fog_density: number;
+  auto_lightning: boolean;
+  sky_preset: 'default' | 'twilight' | 'starry' | 'crimson' | 'cavern';
+}
+
+export const DEFAULT_AMBIENCE: AmbientSettings = {
+  light_preset: 'neutral',
+  sun_angle: 135,
+  light_intensity: 1,
+  light_color: '#ffffff',
+  weather_preset: 'none',
+  rain_pct: 0,
+  snow_pct: 0,
+  wind_speed: 0,
+  fog_density: 0,
+  auto_lightning: false,
+  sky_preset: 'default',
+};
+
+export const LAYER_MENU_ORDER: { id: TokenLayer; label: string; icon: string }[] = [
+  { id: 'roofs', label: 'Tejados', icon: '🏠' },
+  { id: 'environment', label: 'Entorno', icon: '🌲' },
+  { id: 'tokens', label: 'Personajes', icon: '👥' },
+  { id: 'rivals', label: 'Rivales', icon: '🛡️' },
+  { id: 'furniture', label: 'Mobiliario', icon: '🪑' },
+  { id: 'floor', label: 'Suelo', icon: '⬜' },
+  { id: 'gm', label: 'Oculta', icon: '🥷' },
+];
+
+export const LAYER_RENDER_ORDER: TokenLayer[] = [
+  'floor',
+  'furniture',
+  'rivals',
+  'tokens',
+  'environment',
+  'roofs',
+  'gm',
+];
 export type WeatherType = 'none' | 'rain' | 'embers' | 'snow' | 'storm' | 'wind';
 export type AmbientLight = 'day' | 'dusk' | 'night' | 'pitch_black';
 
@@ -27,6 +111,8 @@ export interface MapProp {
   layer: TokenLayer;
   locked: boolean;
   light_radius: number;
+  light_color?: string;
+  model_id?: string | null;
 }
 
 export interface MapPin {
@@ -45,7 +131,17 @@ export interface AssetItem {
   name: string;
   category: string;
   url: string;
+  folder?: string;
+  visibility?: 'private' | 'public';
+  tags?: string[];
   created_at: number;
+}
+
+export interface AssetFolder {
+  id: string;
+  name: string;
+  category: string;
+  visibility: 'private' | 'public';
 }
 
 export interface LootItemInput {
@@ -54,11 +150,18 @@ export interface LootItemInput {
   weight: number;
 }
 
+export type DiagonalRule = 'free' | 'dnd5e' | 'euclidean' | 'manhattan';
+export type SnapMode = 'center' | 'corners' | 'free';
+
 export interface GridConfig {
   size: number;
   offset_x: number;
   offset_y: number;
   alpha: number;
+  map_cols?: number;
+  map_rows?: number;
+  diagonal_rule?: DiagonalRule;
+  snap_mode?: SnapMode;
 }
 
 export interface FogReveal {
@@ -120,6 +223,20 @@ export interface SheetAction {
   multiattack_reps?: number;
   recharge?: string | null;
   recharged?: boolean;
+  folder?: string;
+}
+
+export interface CompanionEntry {
+  id: string;
+  name: string;
+  creature_type?: string;
+  hp: number;
+  max_hp: number;
+  ac: number;
+  size: number;
+  color: string;
+  avatar?: string | null;
+  notes?: string;
 }
 
 export interface MonsterTemplate {
@@ -232,6 +349,7 @@ export interface CharacterSheet {
   xp?: number;
   notes: string;
   actions: SheetAction[];
+  companions?: CompanionEntry[];
 }
 
 export interface ManualInfo {
@@ -277,6 +395,14 @@ export interface Token {
   rotation?: number;
   vision_angle?: number;
   timed_effects?: TimedEffect[];
+  team?: string;
+  hide_name?: boolean;
+  light_radius?: number;
+  light_color?: string;
+  display_2d?: 'circle' | 'image';
+  display_3d?: 'standee' | 'flat' | 'model3d';
+  model_id?: string | null;
+  last_trail?: DrawPoint[];
   sheet: CharacterSheet;
 }
 
@@ -286,6 +412,9 @@ export interface CampaignInfo {
   description: string;
   has_gm_pin: boolean;
   scene_count: number;
+  private_notes?: string;
+  allow_guest?: boolean;
+  disabled_manuals?: string[];
 }
 
 export interface RoomUser {
@@ -359,12 +488,22 @@ export type ClientMessage =
       vision_range?: number;
       avatar?: string | null;
       owner?: string | null;
+      team?: string;
+      hide_name?: boolean;
+      light_radius?: number;
+      light_color?: string;
+      display_2d?: 'circle' | 'image';
+      display_3d?: 'standee' | 'flat' | 'model3d';
+      model_id?: string | null;
       sheet?: CharacterSheet;
     }
   | {
       type: 'update_token';
       id: string;
       label?: string;
+      color?: string;
+      size?: number;
+      layer?: TokenLayer;
       hp?: number;
       max_hp?: number;
       ac?: number;
@@ -375,12 +514,25 @@ export type ClientMessage =
       vision_range?: number;
       conditions?: string[];
       owner?: string | null;
+      team?: string;
+      hide_name?: boolean;
+      light_radius?: number;
+      light_color?: string;
+      display_2d?: 'circle' | 'image';
+      display_3d?: 'standee' | 'flat' | 'model3d';
+      model_id?: string | null;
       temp_hp?: number;
       rotation?: number;
       vision_angle?: number;
       timed_effects?: TimedEffect[];
       sheet?: CharacterSheet;
     }
+  | { type: 'set_layer_state'; layer: TokenLayer; hidden: boolean; locked: boolean }
+  | { type: 'set_camera_lock'; locked: boolean }
+  | { type: 'set_spawn_zone'; spawn_zone: SpawnZone | null }
+  | { type: 'clone_scene'; name: string }
+  | { type: 'group_hp_adjust'; token_ids: string[]; delta: number }
+  | { type: 'group_rest'; kind: 'short' | 'long'; token_ids: string[] }
   | { type: 'remove_token'; id: string }
   | { type: 'next_turn' }
   | { type: 'reset_combat' }
@@ -418,6 +570,8 @@ export type ClientMessage =
   | { type: 'remove_drawing'; id: string }
   | { type: 'clear_drawings' }
   | { type: 'set_weather'; weather: WeatherType }
+  | { type: 'set_ambience'; ambience: AmbientSettings }
+  | { type: 'trigger_lightning' }
   | { type: 'create_scene'; name: string }
   | { type: 'switch_scene'; scene_id: string }
   | { type: 'delete_scene'; scene_id: string }
@@ -433,7 +587,15 @@ export type ClientMessage =
       origin_y: number;
     }
   | { type: 'ping_map'; sender: string; x: number; y: number; color: string }
-  | { type: 'update_campaign'; name: string; description: string; gm_secret?: string }
+  | {
+      type: 'update_campaign';
+      name: string;
+      description: string;
+      gm_secret?: string;
+      private_notes?: string;
+      allow_guest?: boolean;
+      disabled_manuals?: string[];
+    }
   | { type: 'upsert_handout'; handout: Handout }
   | { type: 'delete_handout'; id: string }
   | { type: 'show_handout_to_players'; id: string }
@@ -484,6 +646,10 @@ export type ServerMessage =
       ambient_light?: AmbientLight;
       props?: MapProp[];
       pins?: MapPin[];
+      layers_state?: Record<string, LayerConfig>;
+      camera_locked?: boolean;
+      spawn_zone?: SpawnZone | null;
+      ambience?: AmbientSettings;
       audio?: AudioState;
       scenes: SceneInfo[];
       active_scene_id: string;
@@ -502,7 +668,7 @@ export type ServerMessage =
   | { type: 'chat'; sender: string; text: string }
   | { type: 'dice_rolled'; sender: string; result: DiceRollResult }
   | { type: 'dice_error'; message: string }
-  | { type: 'token_moved'; id: string; x: number; y: number }
+  | { type: 'token_moved'; id: string; x: number; y: number; last_trail?: DrawPoint[] }
   | { type: 'tokens_moved'; moves: TokenMove[] }
   | { type: 'camera_focused'; x: number; y: number; zoom?: number }
   | { type: 'ambient_light_updated'; ambient: AmbientLight }
@@ -542,7 +708,16 @@ export type ServerMessage =
       ambient_light?: AmbientLight;
       props?: MapProp[];
       pins?: MapPin[];
+      layers_state?: Record<string, LayerConfig>;
+      spawn_zone?: SpawnZone | null;
+      ambience?: AmbientSettings;
     }
+  | { type: 'ambience_updated'; ambience: AmbientSettings }
+  | { type: 'lightning_triggered' }
+  | { type: 'layer_state_updated'; layers_state: Record<string, LayerConfig> }
+  | { type: 'camera_lock_updated'; locked: boolean }
+  | { type: 'spawn_zone_updated'; spawn_zone: SpawnZone | null }
+  | { type: 'tokens_updated'; tokens: Token[] }
   | { type: 'props_updated'; props: MapProp[] }
   | { type: 'pins_updated'; pins: MapPin[] }
   | { type: 'audio_updated'; audio: AudioState }

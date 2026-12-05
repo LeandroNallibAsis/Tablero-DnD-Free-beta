@@ -14,8 +14,10 @@
   import type {
     CharacterSheet,
     ClassResource,
+    CompanionEntry,
     Currency,
     InventoryItem,
+    MonsterTemplate,
     SheetAction,
     SpellEntry,
     SpellSlotLevel,
@@ -24,6 +26,7 @@
 
   interface Props {
     token: Token;
+    bestiary?: MonsterTemplate[];
     onClose: () => void;
     onSave: (updates: {
       label: string;
@@ -39,18 +42,21 @@
     onRollFormula: (formula: string, contextLabel: string) => void;
     onRollInitiative: (token: Token, dexMod: number) => void;
     onChatNotice: (sender: string, text: string) => void;
+    onSpawnCompanion?: (comp: CompanionEntry) => void;
   }
 
   let {
     token,
+    bestiary = [],
     onClose,
     onSave,
     onRollFormula,
     onRollInitiative,
     onChatNotice,
+    onSpawnCompanion,
   }: Props = $props();
 
-  type SheetTab = 'main' | 'actions' | 'spells' | 'inventory';
+  type SheetTab = 'main' | 'actions' | 'spells' | 'inventory' | 'companions';
 
   const initial = untrack(() => token);
   const initSheet = initial.sheet;
@@ -126,13 +132,25 @@
   let actions = $state<SheetAction[]>(
     initSheet?.actions ? initSheet.actions.map((a) => ({ ...a })) : []
   );
+  let companions = $state<CompanionEntry[]>(
+    initSheet?.companions ? initSheet.companions.map((c) => ({ ...c })) : []
+  );
 
   // Inputs para agregar elementos
   let newActName = $state('');
+  let newActFolder = $state('');
   let newActBonus = $state(5);
   let newActDamage = $state('1d8+3');
   let newActMulti = $state(0);
   let newActRecharge = $state('');
+
+  let selectedBestiaryCompId = $state('');
+  let newCompName = $state('');
+  let newCompType = $state('Familiar / Bestia');
+  let newCompHp = $state(7);
+  let newCompAc = $state(12);
+  let newCompSize = $state(1);
+  let newCompNotes = $state('');
 
   let newResName = $state('');
   let newResMax = $state(2);
@@ -230,6 +248,7 @@
       xp: Math.max(0, Number(xp) || 0),
       notes,
       actions,
+      companions,
     };
   }
 
@@ -261,7 +280,7 @@
     persistNow(false);
   }
 
-  function printSheetPdf() {
+  function printSheetPdf(compact = false) {
     const w = window.open('', '_blank', 'width=860,height=920');
     if (!w) return;
     const modStr = (val: number) => {
@@ -303,14 +322,14 @@
       .join('');
     const safeHtml = `<!DOCTYPE html><html lang="es"><head><meta charset="utf-8"><title>${label} - Hoja D&D 5e</title>
 <style>
-  body { font-family: system-ui, -apple-system, sans-serif; color: #0f172a; padding: 24px; max-width: 800px; margin: 0 auto; }
-  h1 { margin: 0; font-size: 24px; }
-  .sub { color: #475569; margin: 4px 0 14px; font-size: 13px; }
-  .grid6 { display: grid; grid-template-columns: repeat(6, 1fr); gap: 8px; margin-bottom: 14px; }
-  .box { border: 1px solid #cbd5e1; border-radius: 6px; padding: 8px; text-align: center; }
-  .box small { display: block; color: #64748b; font-size: 10px; text-transform: uppercase; }
-  .box strong { font-size: 18px; display: block; }
-  .cols { display: grid; grid-template-columns: 1fr 1.2fr; gap: 16px; }
+  body { font-family: system-ui, -apple-system, sans-serif; color: #0f172a; padding: ${compact ? '12px' : '24px'}; max-width: ${compact ? '960px' : '800px'}; margin: 0 auto; font-size: ${compact ? '11px' : '13px'}; }
+  h1 { margin: 0; font-size: ${compact ? '18px' : '24px'}; }
+  .sub { color: #475569; margin: 4px 0 ${compact ? '8px' : '14px'}; font-size: ${compact ? '11px' : '13px'}; }
+  .grid6 { display: grid; grid-template-columns: repeat(6, 1fr); gap: ${compact ? '4px' : '8px'}; margin-bottom: ${compact ? '8px' : '14px'}; }
+  .box { border: 1px solid #cbd5e1; border-radius: 6px; padding: ${compact ? '4px' : '8px'}; text-align: center; }
+  .box small { display: block; color: #64748b; font-size: ${compact ? '9px' : '10px'}; text-transform: uppercase; }
+  .box strong { font-size: ${compact ? '14px' : '18px'}; display: block; }
+  .cols { display: grid; grid-template-columns: ${compact ? '1fr 1fr 1fr' : '1fr 1.2fr'}; gap: ${compact ? '10px' : '16px'}; }
   h2 { font-size: 14px; border-bottom: 1px solid #cbd5e1; padding-bottom: 4px; margin: 14px 0 6px; text-transform: uppercase; }
   ul { list-style: none; padding: 0; margin: 0; font-size: 12px; }
   li { display: flex; justify-content: space-between; padding: 2px 0; border-bottom: 1px dotted #e2e8f0; }
@@ -505,11 +524,55 @@
         multiattack_reps: Number(newActMulti) || 0,
         recharge: newActRecharge || null,
         recharged: true,
+        folder: newActFolder.trim(),
       },
     ];
     newActName = '';
     newActMulti = 0;
     newActRecharge = '';
+  }
+
+  function addCustomCompanion() {
+    if (!newCompName.trim()) return;
+    const mhp = Math.max(1, Number(newCompHp) || 7);
+    companions = [
+      ...companions,
+      {
+        id: crypto.randomUUID(),
+        name: newCompName.trim(),
+        creature_type: newCompType.trim() || 'Compañero',
+        hp: mhp,
+        max_hp: mhp,
+        ac: Math.max(1, Number(newCompAc) || 12),
+        size: Math.max(1, Number(newCompSize) || 1),
+        color: '#22c55e',
+        avatar: null,
+        notes: newCompNotes.trim(),
+      },
+    ];
+    newCompName = '';
+    newCompNotes = '';
+  }
+
+  function importBestiaryCompanion() {
+    const m = bestiary.find((b) => b.id === selectedBestiaryCompId);
+    if (!m) return;
+    companions = [
+      ...companions,
+      {
+        id: crypto.randomUUID(),
+        name: m.name,
+        creature_type: `${m.creature_type} (VD ${m.cr})`,
+        hp: m.hp_avg,
+        max_hp: m.hp_avg,
+        ac: m.ac,
+        size: m.size,
+        color: m.color || '#22c55e',
+        avatar: m.avatar,
+        notes: '',
+      },
+    ];
+    selectedBestiaryCompId = '';
   }
 
   function addResource() {
@@ -693,8 +756,11 @@
       </div>
 
       <div class="rest-buttons">
-        <button class="rest-btn" onclick={printSheetPdf} title="Imprimir o guardar hoja en PDF">
+        <button class="rest-btn" onclick={() => printSheetPdf(false)} title="Imprimir o guardar hoja en PDF clásico">
           🖨️ PDF
+        </button>
+        <button class="rest-btn" onclick={() => printSheetPdf(true)} title="Hoja PDF compacta de 1 página">
+          📄 Compacto
         </button>
         <button class="rest-btn" onclick={handleShortRest} title="Gastar Dado de Golpe y recargar recursos cortos">
           ⛺ Descanso Corto
@@ -718,6 +784,9 @@
       </button>
       <button class:active={activeTab === 'inventory'} onclick={() => (activeTab = 'inventory')}>
         Inventario ({totalWeight}/{maxCarryWeight} lb)
+      </button>
+      <button class:active={activeTab === 'companions'} onclick={() => (activeTab = 'companions')}>
+        Compañeros ({companions.length})
       </button>
     </nav>
 
@@ -914,6 +983,7 @@
                 <button class="action-roll" onclick={() => rollAction(act)}>
                   <strong>{act.name}</strong>
                   <span>
+                    {#if act.folder?.trim()}[{act.folder.trim()}] · {/if}
                     {fmtMod(act.attack_bonus)} · {act.damage_formula}
                     {#if (act.multiattack_reps ?? 0) > 0}· Multi ×{act.multiattack_reps}{/if}
                     {#if act.recharge}· Recarga {act.recharge}{/if}
@@ -931,6 +1001,7 @@
 
           <div class="add-row">
             <input type="text" placeholder="Ataque (ej. Espada Larga)" bind:value={newActName} />
+            <input type="text" class="w-md" placeholder="Carpeta (opc.)" bind:value={newActFolder} />
             <input type="number" class="w-sm" bind:value={newActBonus} title="Bono ataque" />
             <input type="text" class="w-md" placeholder="1d8+3" bind:value={newActDamage} />
             <select class="w-md" bind:value={newActMulti}>
@@ -1067,7 +1138,7 @@
             <button class="btn-add" onclick={addCustomSpell}>+ Crear</button>
           </div>
         </div>
-      {:else}
+      {:else if activeTab === 'inventory'}
         <div class="section">
           <div class="section-title">Monedero</div>
           <div class="coins-row">
@@ -1157,6 +1228,70 @@
         <div class="section">
           <div class="section-title">Rasgos, Historia y Notas</div>
           <textarea rows="3" bind:value={notes} placeholder="Rasgos, dotes, notas de campaña..."></textarea>
+        </div>
+      {:else if activeTab === 'companions'}
+        <div class="section">
+          <div class="section-title">Compañeros, Familiares e Invocaciones ({companions.length})</div>
+          {#if bestiary.length > 0}
+            <div class="add-row">
+              <select bind:value={selectedBestiaryCompId}>
+                <option value="">Importar criatura del Bestiario...</option>
+                {#each bestiary as m (m.id)}
+                  <option value={m.id}>{m.name} (VD {m.cr} · PG {m.hp_avg})</option>
+                {/each}
+              </select>
+              <button class="btn-add" onclick={importBestiaryCompanion} disabled={!selectedBestiaryCompId}>
+                + Importar
+              </button>
+            </div>
+          {/if}
+
+          <div class="actions-list">
+            {#each companions as comp (comp.id)}
+              <div class="action-row">
+                <div class="action-roll">
+                  <strong>🐾 {comp.name}</strong>
+                  <span>
+                    {comp.creature_type || 'Compañero'} · PG {comp.hp}/{comp.max_hp} · CA {comp.ac} · {comp.size}×{comp.size}
+                    {#if comp.notes} · {comp.notes}{/if}
+                  </span>
+                </div>
+                {#if onSpawnCompanion}
+                  <button
+                    type="button"
+                    class="btn-add"
+                    onclick={() => {
+                      persistNow(false);
+                      onSpawnCompanion?.(comp);
+                    }}
+                    title="Colocar este compañero en el mapa junto al personaje"
+                  >
+                    📍 Desplegar
+                  </button>
+                {/if}
+                <button
+                  type="button"
+                  class="action-del"
+                  onclick={() => (companions = companions.filter((c) => c.id !== comp.id))}
+                >
+                  ✕
+                </button>
+              </div>
+            {/each}
+          </div>
+
+          <div class="add-row">
+            <input type="text" placeholder="Nombre (ej. Lobo, Búho)" bind:value={newCompName} />
+            <input type="text" class="w-md" placeholder="Tipo (ej. Bestia)" bind:value={newCompType} />
+            <input type="number" class="w-sm" min="1" bind:value={newCompHp} title="PG Máx" />
+            <input type="number" class="w-sm" min="1" bind:value={newCompAc} title="CA" />
+            <select class="w-sm" bind:value={newCompSize} title="Tamaño">
+              <option value={1}>1×1</option>
+              <option value={2}>2×2</option>
+            </select>
+            <button type="button" class="btn-add" onclick={addCustomCompanion}>+ Añadir</button>
+          </div>
+          <input type="text" placeholder="Notas del compañero (sentidos, orden, duración...)" bind:value={newCompNotes} />
         </div>
       {/if}
     </div>

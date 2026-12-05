@@ -25,12 +25,13 @@
     parseCharacterPdfText,
     type ParsedPdfCharacter,
   } from '../lib/pdfSheetImporter';
-  import type {
-    CharacterSheet,
-    CompendiumEntry,
-    InventoryItem,
-    SheetAction,
-    TokenLayer,
+  import {
+    LAYER_MENU_ORDER,
+    type CharacterSheet,
+    type CompendiumEntry,
+    type InventoryItem,
+    type SheetAction,
+    type TokenLayer,
   } from '../lib/protocol';
 
   interface Props {
@@ -86,6 +87,22 @@
   };
 
   let step = $state(0);
+  let systemMode = $state<'dnd5e' | 'universal'>('dnd5e');
+
+  // Modo Universal / Genérico
+  let uniSubtitle = $state('Personaje · Sistema Libre');
+  let uniHp = $state(20);
+  let uniAc = $state(12);
+  let uniSpeed = $state(30);
+  let uniVisionFt = $state(60);
+  let uniNotes = $state('');
+  let uniActions = $state<{ id: string; name: string; bonus: number; formula: string }[]>([
+    { id: 'u1', name: 'Prueba de habilidad', bonus: 2, formula: '1d6' },
+  ]);
+  let uniNewActName = $state('');
+  let uniNewActBonus = $state(0);
+  let uniNewActFormula = $state('1d10');
+  let lastExtractedPdfText = $state('');
 
   // Importador PDF Nivel20 / 5e
   let pdfFileEl = $state<HTMLInputElement | null>(null);
@@ -488,6 +505,7 @@
     try {
       const buf = await file.arrayBuffer();
       const rawText = await extractTextFromPdfBuffer(buf);
+      lastExtractedPdfText = rawText;
       const parsed = parseCharacterPdfText(rawText);
       importedPdf = parsed;
       pdfStatusMsg = `✅ Ficha detectada: ${parsed.summary}`;
@@ -500,6 +518,7 @@
 
   function handleParsePastedPdf() {
     if (!pdfPasteText.trim()) return;
+    lastExtractedPdfText = pdfPasteText;
     const parsed = parseCharacterPdfText(pdfPasteText);
     importedPdf = parsed;
     pdfStatusMsg = `✅ Texto analizado: ${parsed.summary}`;
@@ -581,6 +600,72 @@
     };
     reader.readAsDataURL(file);
     input.value = '';
+  }
+
+  function handleFinishUniversal() {
+    const gs = Math.max(20, gridSize || 50);
+    const visionPx = (Math.max(10, Number(uniVisionFt) || 60) / 5) * gs;
+    const maxHp = Math.max(1, Number(uniHp) || 20);
+    const sheet: CharacterSheet = {
+      race_class: uniSubtitle.trim() || 'Sistema Universal',
+      level: 1,
+      race: 'Universal',
+      class_name: uniSubtitle.trim() || 'Genérico',
+      subclass: '',
+      background: '',
+      hit_die: 8,
+      hit_dice_used: 0,
+      str: 10,
+      dex: 10,
+      con: 10,
+      int: 10,
+      wis: 10,
+      cha: 10,
+      proficiency: 0,
+      speed: Number(uniSpeed) || 30,
+      save_proficiencies: [],
+      skill_proficiencies: {},
+      spellcasting_ability: '',
+      pact_magic: false,
+      spell_slots: [],
+      spells: [],
+      resources: [],
+      inventory: [],
+      currency: { cp: 0, sp: 0, ep: 0, gp: 0, pp: 0 },
+      armor_type: 'custom',
+      armor_base_ac: Number(uniAc) || 10,
+      shield_equipped: false,
+      death_saves_success: 0,
+      death_saves_fail: 0,
+      feats: [],
+      use_spell_points: false,
+      spell_points_current: 0,
+      spell_points_max: 0,
+      notes: uniNotes,
+      actions: uniActions.map((a) => ({
+        id: a.id,
+        name: a.name,
+        attack_bonus: Number(a.bonus) || 0,
+        damage_formula: a.formula.trim() || '1d6',
+        multiattack_reps: 0,
+        recharge: null,
+        recharged: true,
+        folder: 'Universal',
+      })),
+    };
+    onCreateCharacter({
+      label: charName.trim() || 'Personaje',
+      color: tokenColor,
+      size: tokenSize,
+      layer: isGm ? tokenLayer : 'tokens',
+      hp: maxHp,
+      max_hp: maxHp,
+      ac: Number(uniAc) || 10,
+      vision_range: visionPx,
+      avatar,
+      sheet,
+    });
+    onClose();
   }
 
   function handleFinish() {
@@ -799,8 +884,23 @@
   >
     <header class="creator-header">
       <div>
-        <h2>Creador de Personaje D&D 5e</h2>
-        <span class="sub">Asistente reglamentario por clase/raza/trasfondo + importador PDF Nivel20</span>
+        <h2>{systemMode === 'dnd5e' ? 'Creador de Personaje D&D 5e' : 'Ficha Genérica (Sistema Universal)'}</h2>
+        <div class="mode-switch">
+          <button
+            type="button"
+            class:active={systemMode === 'dnd5e'}
+            onclick={() => (systemMode = 'dnd5e')}
+          >
+            🐉 D&amp;D 5e
+          </button>
+          <button
+            type="button"
+            class:active={systemMode === 'universal'}
+            onclick={() => (systemMode = 'universal')}
+          >
+            🌐 Sistema Universal
+          </button>
+        </div>
       </div>
       <div class="header-tools">
         <input
@@ -860,6 +960,108 @@
       </div>
     {/if}
 
+    {#if systemMode === 'universal'}
+      <div class="creator-body">
+        <div class="uni-grid">
+          <label class="field">
+            <span>Nombre del personaje</span>
+            <input type="text" bind:value={charName} placeholder="Ej. Investigador" />
+          </label>
+          <label class="field">
+            <span>Sistema / Rol / Arquetipo</span>
+            <input type="text" bind:value={uniSubtitle} placeholder="Ej. La Llamada · Fate · PF2" />
+          </label>
+          <label class="field">
+            <span>PG / Salud Máx</span>
+            <input type="number" min="1" bind:value={uniHp} />
+          </label>
+          <label class="field">
+            <span>Defensa / CA</span>
+            <input type="number" bind:value={uniAc} />
+          </label>
+          <label class="field">
+            <span>Velocidad (ft)</span>
+            <input type="number" min="0" bind:value={uniSpeed} />
+          </label>
+          <label class="field">
+            <span>Visión (ft)</span>
+            <input type="number" min="5" bind:value={uniVisionFt} />
+          </label>
+        </div>
+
+        <div class="uni-sec">
+          <strong>⚡ Acciones y Tiradas personalizadas</strong>
+          <div class="uni-acts-list">
+            {#each uniActions as act (act.id)}
+              <div class="uni-act-row">
+                <span><strong>{act.name}</strong> · 1d20{fmtMod(act.bonus)} · {act.formula}</span>
+                <button
+                  type="button"
+                  class="btn-sm"
+                  onclick={() => (uniActions = uniActions.filter((x) => x.id !== act.id))}
+                >
+                  ✕
+                </button>
+              </div>
+            {/each}
+          </div>
+          <div class="uni-act-add">
+            <input type="text" placeholder="Nombre (ej. Cordura, Disparo)" bind:value={uniNewActName} />
+            <input type="number" bind:value={uniNewActBonus} title="Bono d20" />
+            <input type="text" placeholder="Fórmula (ej. 1d100)" bind:value={uniNewActFormula} />
+            <button
+              type="button"
+              class="btn-sm primary"
+              onclick={() => {
+                if (!uniNewActName.trim()) return;
+                uniActions = [
+                  ...uniActions,
+                  {
+                    id: crypto.randomUUID(),
+                    name: uniNewActName.trim(),
+                    bonus: Number(uniNewActBonus) || 0,
+                    formula: uniNewActFormula.trim() || '1d6',
+                  },
+                ];
+                uniNewActName = '';
+              }}
+            >
+              + Añadir
+            </button>
+          </div>
+        </div>
+
+        <div class="uni-sec">
+          <div class="uni-notes-head">
+            <strong>📝 Notas / Contenido de ficha</strong>
+            {#if lastExtractedPdfText.trim()}
+              <button
+                type="button"
+                class="btn-sm"
+                onclick={() => (uniNotes = lastExtractedPdfText.slice(0, 4000))}
+              >
+                📋 Volcar texto del PDF importado
+              </button>
+            {/if}
+          </div>
+          <textarea
+            rows="6"
+            bind:value={uniNotes}
+            placeholder="Atributos libres, habilidades, equipo o texto de ficha PDF de cualquier sistema..."
+          ></textarea>
+        </div>
+      </div>
+
+      <footer class="creator-footer">
+        <button type="button" class="btn-nav" onclick={onClose}>Cancelar</button>
+        <div class="live-summary">
+          <strong>{charName || 'Personaje'}</strong> · {uniSubtitle} · PG {uniHp} · Def {uniAc}
+        </div>
+        <button type="button" class="btn-nav finish" onclick={handleFinishUniversal}>
+          🌐 Crear Ficha Universal
+        </button>
+      </footer>
+    {:else}
     <nav class="stepper">
       {#each STEPS as label, idx}
         <button
@@ -1388,8 +1590,9 @@
                 <label class="field">
                   <span>Capa</span>
                   <select bind:value={tokenLayer}>
-                    <option value="tokens">Jugadores (Visible)</option>
-                    <option value="gm">Capa DM (Oculta)</option>
+                    {#each LAYER_MENU_ORDER as l (l.id)}
+                      <option value={l.id}>{l.icon} {l.label}</option>
+                    {/each}
                   </select>
                 </label>
               {/if}
@@ -1421,6 +1624,7 @@
         </button>
       {/if}
     </footer>
+    {/if}
   </div>
 </div>
 
@@ -1463,10 +1667,6 @@
     margin: 0;
     font-size: 1.05rem;
     color: #f8fafc;
-  }
-  .sub {
-    font-size: 0.75rem;
-    color: #94a3b8;
   }
   .header-tools {
     display: flex;
@@ -2084,5 +2284,79 @@
     font-size: 0.75rem;
     color: #e2e8f0;
     cursor: pointer;
+  }
+  .mode-switch {
+    display: inline-flex;
+    gap: 0.35rem;
+    margin-top: 0.25rem;
+  }
+  .mode-switch button {
+    background: #0f172a;
+    border: 1px solid #334155;
+    color: #94a3b8;
+    border-radius: 6px;
+    padding: 0.22rem 0.55rem;
+    font-size: 0.75rem;
+    cursor: pointer;
+  }
+  .mode-switch button.active {
+    background: #1d4ed8;
+    border-color: #3b82f6;
+    color: #ffffff;
+    font-weight: 600;
+  }
+  .uni-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 0.65rem;
+    margin-bottom: 0.9rem;
+  }
+  .uni-grid .field {
+    display: flex;
+    flex-direction: column;
+    gap: 0.25rem;
+    font-size: 0.78rem;
+    color: #cbd5e1;
+  }
+  .uni-grid input,
+  .uni-act-add input,
+  .uni-sec textarea {
+    background: #020617;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    color: #f8fafc;
+    padding: 0.38rem 0.55rem;
+    font-size: 0.82rem;
+  }
+  .uni-sec {
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    margin-bottom: 0.85rem;
+    font-size: 0.82rem;
+  }
+  .uni-acts-list {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+  }
+  .uni-act-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    background: #0f172a;
+    border: 1px solid #1e293b;
+    border-radius: 6px;
+    padding: 0.35rem 0.55rem;
+  }
+  .uni-act-add {
+    display: grid;
+    grid-template-columns: 1.5fr 70px 1fr auto;
+    gap: 0.4rem;
+  }
+  .uni-notes-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
   }
 </style>

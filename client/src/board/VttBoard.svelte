@@ -1,23 +1,27 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
   import { Application, Circle, Container, Graphics, Sprite, Text, Texture } from 'pixi.js';
-  import type {
-    AmbientLight,
-    DrawPoint,
-    FogReveal,
-    GridConfig,
-    MapDrawing,
-    MapPin,
-    MapPing,
-    MapProp,
-    PinnedTemplate,
-    TemplateKind,
-    Token,
-    TokenLayer,
-    TokenMove,
-    Wall,
-    WallKind,
-    WeatherType,
+  import {
+    LAYER_RENDER_ORDER,
+    type AmbientLight,
+    type AmbientSettings,
+    type DrawPoint,
+    type FogReveal,
+    type GridConfig,
+    type LayerConfig,
+    type MapDrawing,
+    type MapPin,
+    type MapPing,
+    type MapProp,
+    type PinnedTemplate,
+    type SpawnZone,
+    type TemplateKind,
+    type Token,
+    type TokenLayer,
+    type TokenMove,
+    type Wall,
+    type WallKind,
+    type WeatherType,
   } from '../lib/protocol';
 
   export type BoardTool =
@@ -34,7 +38,8 @@
     | 'window'
     | 'draw_free'
     | 'draw_text'
-    | 'pin';
+    | 'pin'
+    | 'spawn_zone';
 
   interface Props {
     sceneId: string;
@@ -45,6 +50,8 @@
     pinTemplates: boolean;
     drawColor: string;
     drawLayer: TokenLayer;
+    activeLayer?: TokenLayer;
+    layersState?: Record<string, LayerConfig>;
     isGm: boolean;
     userName: string;
     selectedTokenId: string | null;
@@ -62,12 +69,18 @@
     pins?: MapPin[];
     weather: WeatherType;
     ambientLight?: AmbientLight;
+    ambience?: AmbientSettings;
+    lightningSeq?: number;
     view3D?: boolean;
     tiltDeg?: number;
     yawDeg?: number;
     standees3D?: boolean;
     graphicsQuality?: 'low' | 'medium' | 'high';
     cameraFocus?: { id: number; x: number; y: number; zoom?: number } | null;
+    showMovementTrail?: boolean;
+    cameraLocked?: boolean;
+    spawnZone?: SpawnZone | null;
+    onSetSpawnZone?: (x: number, y: number) => void;
     onSelectToken: (id: string | null) => void;
     onSelectTokens?: (ids: string[]) => void;
     onMoveToken: (id: string, x: number, y: number) => void;
@@ -113,6 +126,8 @@
     pinTemplates,
     drawColor,
     drawLayer,
+    activeLayer = 'tokens',
+    layersState = {},
     isGm,
     userName,
     selectedTokenId,
@@ -130,12 +145,18 @@
     pins = [],
     weather,
     ambientLight = 'day',
+    ambience,
+    lightningSeq = 0,
     view3D = false,
     tiltDeg = 48,
     yawDeg = 0,
     standees3D = true,
     graphicsQuality = 'high',
     cameraFocus = null,
+    showMovementTrail = false,
+    cameraLocked = false,
+    spawnZone = null,
+    onSetSpawnZone,
     onSelectToken,
     onSelectTokens,
     onMoveToken,
@@ -163,11 +184,13 @@
   let worldLayer: Container | null = null;
   let mapLayer: Container | null = null;
   let gridGraphics: Graphics | null = null;
-  let propsLayer: Container | null = null;
+  let layerContainers: Partial<Record<TokenLayer, Container>> = {};
+  let propBoxes: Container[] = [];
   let templatesLayer: Container | null = null;
   let drawingsLayer: Container | null = null;
+  let trailGraphics: Graphics | null = null;
+  let spawnZoneLayer: Container | null = null;
   let dmLayer: Container | null = null;
-  let tokenLayer: Container | null = null;
   let wallGraphics: Graphics | null = null;
   let doorControlsLayer: Container | null = null;
   let pinsLayer: Container | null = null;
@@ -198,8 +221,12 @@
     standeeGroup: Container;
     baseGraphics: Graphics;
     size: number;
+    color: string;
+    display2d: 'circle' | 'image';
     layer: TokenLayer;
+    display3d: 'standee' | 'flat' | 'model3d';
     radius: number;
+    lightGraphics: Graphics;
     auraGraphics: Graphics;
     facingGraphics: Graphics;
     hpBarFill: Graphics;
@@ -252,7 +279,8 @@
   let camZoom = 1;
 
   let isMeasuring = false;
-  let activeMeasureTool: Exclude<BoardTool, 'select' | 'ping' | 'draw_text'> = 'ruler';
+  let activeMeasureTool: Exclude<BoardTool, 'select' | 'ping' | 'draw_text' | 'pin' | 'spawn_zone'> =
+    'ruler';
   let rulerStart = { x: 0, y: 0 };
   let rulerEnd = { x: 0, y: 0 };
   let lastMeasureLabel = '';
@@ -315,33 +343,36 @@
     worldLayer.addChild(gridGraphics);
     redrawGrid(grid);
 
-    // 2.5 Escenografía y Props
-    propsLayer = new Container();
-    worldLayer.addChild(propsLayer);
-
-    // 3. Plantillas de conjuro fijadas en el mapa
+    // 3. Plantillas y dibujos base
     templatesLayer = new Container();
     templatesLayer.eventMode = 'none';
     templatesLayer.interactiveChildren = false;
     worldLayer.addChild(templatesLayer);
 
-    // 4. Dibujos y textos sobre el mapa
     drawingsLayer = new Container();
     drawingsLayer.eventMode = 'none';
     drawingsLayer.interactiveChildren = false;
     worldLayer.addChild(drawingsLayer);
 
-    // 5. Capa oculta DM
-    dmLayer = new Container();
-    dmLayer.alpha = 0.55;
-    dmLayer.visible = isGm;
-    dmLayer.sortableChildren = true;
-    worldLayer.addChild(dmLayer);
+    trailGraphics = new Graphics();
+    trailGraphics.eventMode = 'none';
+    worldLayer.addChild(trailGraphics);
 
-    // 6. Tokens visibles
-    tokenLayer = new Container();
-    tokenLayer.sortableChildren = true;
-    worldLayer.addChild(tokenLayer);
+    spawnZoneLayer = new Container();
+    spawnZoneLayer.eventMode = 'none';
+    spawnZoneLayer.interactiveChildren = false;
+    worldLayer.addChild(spawnZoneLayer);
+
+    // 4. 7 Capas ordenadas de escena y tokens (Suelo -> Mobiliario -> Rivales -> Personajes -> Entorno -> Tejados -> Oculta)
+    layerContainers = {};
+    for (const lid of LAYER_RENDER_ORDER) {
+      const c = new Container();
+      c.sortableChildren = true;
+      worldLayer.addChild(c);
+      layerContainers[lid] = c;
+    }
+    dmLayer = layerContainers.gm ?? null;
+    applyLayersVisibility(isGm, activeLayer, layersState);
 
     // 7. Pings VFX
     vfxLayer = new Container();
@@ -438,18 +469,23 @@
     });
 
     pixiApp.stage.eventMode = 'static';
+    pixiApp.stage.hitArea = pixiApp.screen;
 
     pixiApp.renderer.on('resize', () => {
       if (bgHitLayer) {
         bgHitLayer.hitArea = pixiApp.screen;
       }
+      if (pixiApp) {
+        pixiApp.stage.hitArea = pixiApp.screen;
+      }
       applyCameraTransform();
     });
 
-    bgHitLayer.on('pointerdown', (e) => {
+    pixiApp.stage.on('pointerdown', (e) => {
       if (!worldLayer) return;
 
       if (e.button === 2 || e.button === 1) {
+        if (cameraLocked && !isGm) return;
         isPanning = true;
         panStart = { x: e.global.x, y: e.global.y };
         panStartCam = { x: camX, y: camY };
@@ -459,6 +495,14 @@
       if (e.button !== 0) return;
 
       const localPos = worldLayer.toLocal(e.global);
+
+      if (tool === 'spawn_zone') {
+        const gs = Math.max(20, grid.size || 50);
+        const sx = Math.round((localPos.x - grid.offset_x - gs / 2) / gs) * gs + gs / 2 + grid.offset_x;
+        const sy = Math.round((localPos.y - grid.offset_y - gs / 2) / gs) * gs + gs / 2 + grid.offset_y;
+        onSetSpawnZone?.(sx, sy);
+        return;
+      }
 
       if (tool === 'ping' || e.altKey) {
         onPingMap(localPos.x, localPos.y);
@@ -502,9 +546,11 @@
 
       if (!draggingId) {
         onSelectToken(null);
-        isPanning = true;
-        panStart = { x: e.global.x, y: e.global.y };
-        panStartCam = { x: camX, y: camY };
+        if (!cameraLocked || isGm) {
+          isPanning = true;
+          panStart = { x: e.global.x, y: e.global.y };
+          panStartCam = { x: camX, y: camY };
+        }
       }
     });
 
@@ -608,7 +654,8 @@
           const matched = tokens
             .filter(
               (t) =>
-                (t.layer !== 'gm' || isGm) &&
+                isTokenVisibleInView(t, isGm, activeLayer, layersState) &&
+                !isLayerLocked(t.layer, layersState) &&
                 canControlToken(t) &&
                 t.x >= minX &&
                 t.x <= maxX &&
@@ -704,14 +751,29 @@
       if (entry) {
         const gs = Math.max(20, grid.size || 50);
         const halfSpan = (entry.size * gs) / 2;
-        const snappedX =
-          Math.round((entry.container.x - grid.offset_x - halfSpan) / gs) * gs +
-          halfSpan +
-          grid.offset_x;
-        const snappedY =
-          Math.round((entry.container.y - grid.offset_y - halfSpan) / gs) * gs +
-          halfSpan +
-          grid.offset_y;
+        const snapMode = grid.snap_mode ?? 'center';
+        let snappedX = entry.container.x;
+        let snappedY = entry.container.y;
+        if (snapMode === 'corners') {
+          const step = gs / 2;
+          snappedX =
+            Math.round((entry.container.x - grid.offset_x - halfSpan) / step) * step +
+            halfSpan +
+            grid.offset_x;
+          snappedY =
+            Math.round((entry.container.y - grid.offset_y - halfSpan) / step) * step +
+            halfSpan +
+            grid.offset_y;
+        } else if (snapMode !== 'free') {
+          snappedX =
+            Math.round((entry.container.x - grid.offset_x - halfSpan) / gs) * gs +
+            halfSpan +
+            grid.offset_x;
+          snappedY =
+            Math.round((entry.container.y - grid.offset_y - halfSpan) / gs) * gs +
+            halfSpan +
+            grid.offset_y;
+        }
 
         // Colisión contra muros, ventanas y puertas cerradas para jugadores (!isGm)
         if (!isGm && isMovementBlocked(dragOriginWorld.x, dragOriginWorld.y, snappedX, snappedY)) {
@@ -767,6 +829,8 @@
     redrawDrawings(drawings, isGm);
     redrawProps(props, isGm);
     redrawPins(pins, isGm);
+    redrawTrails(tokens, showMovementTrail, isGm);
+    redrawSpawnZone(spawnZone, isGm);
     syncTokens(tokens, selectedTokenId, selectedTokenIds, activeTurnId);
     redrawWallsAndDoors(walls, isGm);
     redrawFog(fogEnabled, fogExplorer, fogReveals, walls, tokens, props, isGm, userName);
@@ -834,9 +898,30 @@
     onViewportCenterChange?.(camX, camY, camZoom);
   }
 
-  function redrawAmbient(light: AmbientLight) {
+  let lastLightningSeq = 0;
+
+  function redrawAmbient(light: AmbientLight, amb?: AmbientSettings) {
     if (!ambientGraphics) return;
     ambientGraphics.clear();
+    if (amb) {
+      const tintHex = /^#[0-9a-fA-F]{6}$/.test(amb.light_color || '')
+        ? parseInt(amb.light_color.slice(1), 16)
+        : 0xffffff;
+      if (amb.light_intensity < 0.98) {
+        const darkAlpha = Math.min(0.68, Math.max(0.04, (1 - amb.light_intensity) * 0.72));
+        ambientGraphics.rect(0, 0, WORLD_SIZE, WORLD_SIZE).fill({ color: 0x020617, alpha: darkAlpha });
+      }
+      if (tintHex !== 0xffffff) {
+        ambientGraphics.rect(0, 0, WORLD_SIZE, WORLD_SIZE).fill({ color: tintHex, alpha: 0.14 });
+      }
+      if (amb.fog_density > 0.01) {
+        const fogAlpha = Math.min(0.45, amb.fog_density * 0.5);
+        ambientGraphics.rect(0, 0, WORLD_SIZE, WORLD_SIZE).fill({ color: 0x94a3b8, alpha: fogAlpha });
+      }
+      if (amb.light_intensity < 0.98 || tintHex !== 0xffffff || amb.fog_density > 0.01) {
+        return;
+      }
+    }
     if (light === 'day') return;
     const cfg: Record<Exclude<AmbientLight, 'day'>, { color: number; alpha: number }> = {
       dusk: { color: 0xf59e0b, alpha: 0.14 },
@@ -854,6 +939,62 @@
   function clearExploredMemory() {
     if (!exploredCanvas || !exploredCtx) return;
     exploredCtx.clearRect(0, 0, exploredCanvas.width, exploredCanvas.height);
+  }
+
+  function redrawTrails(list: Token[], enabled: boolean, gmMode: boolean) {
+    if (!trailGraphics) return;
+    trailGraphics.clear();
+    if (!enabled) return;
+    for (const tok of list) {
+      if (!isTokenVisibleInView(tok, gmMode, activeLayer, layersState)) continue;
+      const pts = tok.last_trail ?? [];
+      if (pts.length < 2) continue;
+      for (let i = 0; i < pts.length - 1; i++) {
+        const a = pts[i];
+        const b = pts[i + 1];
+        const dist = Math.hypot(b.x - a.x, b.y - a.y);
+        if (dist < 2) continue;
+        const steps = Math.max(2, Math.floor(dist / 12));
+        for (let s = 0; s < steps; s += 2) {
+          const t0 = s / steps;
+          const t1 = Math.min(1, (s + 1) / steps);
+          trailGraphics
+            .moveTo(a.x + (b.x - a.x) * t0, a.y + (b.y - a.y) * t0)
+            .lineTo(a.x + (b.x - a.x) * t1, a.y + (b.y - a.y) * t1)
+            .stroke({ width: 2.5, color: tok.color || 0x38bdf8, alpha: 0.72 });
+        }
+      }
+      trailGraphics.circle(pts[0].x, pts[0].y, 4.5).fill({ color: tok.color || 0x38bdf8, alpha: 0.75 });
+    }
+  }
+
+  function redrawSpawnZone(zone: SpawnZone | null, gmMode: boolean) {
+    if (!spawnZoneLayer) return;
+    while (spawnZoneLayer.children.length > 0) {
+      const ch = spawnZoneLayer.removeChildAt(0);
+      ch.destroy({ children: true });
+    }
+    if (!zone || !gmMode) return;
+    const g = new Graphics();
+    g.circle(zone.x, zone.y, 26)
+      .fill({ color: 0x10b981, alpha: 0.16 })
+      .stroke({ width: 2, color: 0x34d399, alpha: 0.9 });
+    g.moveTo(zone.x - 10, zone.y).lineTo(zone.x + 10, zone.y).stroke({ width: 1.5, color: 0x34d399 });
+    g.moveTo(zone.x, zone.y - 10).lineTo(zone.x, zone.y + 10).stroke({ width: 1.5, color: 0x34d399 });
+    const txt = new Text({
+      text: '📍 Reaparición',
+      style: {
+        fontFamily: 'system-ui, sans-serif',
+        fontSize: 10,
+        fill: 0xa7f3d0,
+        fontWeight: 'bold',
+        stroke: { color: 0x020617, width: 3 },
+      },
+    });
+    txt.anchor.set(0.5, 1);
+    txt.x = zone.x;
+    txt.y = zone.y - 29;
+    spawnZoneLayer.addChild(g, txt);
   }
 
   function redrawGrid(cfg: GridConfig) {
@@ -935,17 +1076,77 @@
     }
   }
 
+  function normalizeLayer(layer?: string): TokenLayer {
+    return LAYER_RENDER_ORDER.includes(layer as TokenLayer) ? (layer as TokenLayer) : 'tokens';
+  }
+
+  function isLayerLocked(layer: string | undefined, lState: Record<string, LayerConfig>): boolean {
+    return Boolean(lState[normalizeLayer(layer)]?.locked);
+  }
+
+  function getLayerDisplay(
+    layer: TokenLayer,
+    gmMode: boolean,
+    currentActive: TokenLayer,
+    lState: Record<string, LayerConfig>
+  ): { visible: boolean; alpha: number } {
+    if (layer === 'gm') {
+      return { visible: gmMode, alpha: 0.58 };
+    }
+    const cfg = lState[layer];
+    if (cfg?.hidden) {
+      if (!gmMode) return { visible: false, alpha: 1 };
+      return { visible: currentActive === layer, alpha: 0.45 };
+    }
+    return { visible: true, alpha: 1 };
+  }
+
+  function isTokenVisibleInView(
+    tok: Token,
+    gmMode: boolean,
+    currentActive: TokenLayer,
+    lState: Record<string, LayerConfig>
+  ): boolean {
+    return getLayerDisplay(normalizeLayer(tok.layer), gmMode, currentActive, lState).visible;
+  }
+
+  function applyLayersVisibility(
+    gmMode: boolean,
+    currentActive: TokenLayer,
+    lState: Record<string, LayerConfig>
+  ) {
+    for (const lid of LAYER_RENDER_ORDER) {
+      const container = layerContainers[lid];
+      if (!container) continue;
+      const disp = getLayerDisplay(lid, gmMode, currentActive, lState);
+      container.visible = disp.visible;
+      container.alpha = disp.alpha;
+    }
+  }
+
+  function resolveTokenTeam(tok: Token): string {
+    if (tok.team && tok.team.trim()) return tok.team.trim().toLowerCase();
+    return tok.layer === 'rivals' || tok.layer === 'gm' ? 'rivals' : 'players';
+  }
+
   function redrawProps(propList: MapProp[], gmMode: boolean) {
-    if (!propsLayer) return;
-    propsLayer.removeChildren().forEach((c) => c.destroy({ children: true }));
+    for (const oldBox of propBoxes) {
+      oldBox.parent?.removeChild(oldBox);
+      oldBox.destroy({ children: true });
+    }
+    propBoxes = [];
 
     for (const p of propList) {
-      if (p.layer === 'gm' && !gmMode) continue;
+      const pLayer = normalizeLayer(p.layer);
+      const parent = layerContainers[pLayer];
+      if (!parent) continue;
+      if (pLayer === 'gm' && !gmMode) continue;
       const box = new Container();
       box.x = p.x;
       box.y = p.y;
+      box.zIndex = Math.round(p.y) - 2000;
       box.rotation = ((p.rotation ?? 0) * Math.PI) / 180;
-      box.alpha = p.layer === 'gm' ? 0.6 : 1;
+      box.alpha = pLayer === 'gm' ? 0.6 : 1;
 
       const w = Math.max(24, p.width || 50);
       const h = Math.max(24, p.height || 50);
@@ -1001,11 +1202,12 @@
         box.addChild(ic);
       }
 
-      if (gmMode && !p.locked) {
+      if (!p.locked && !isLayerLocked(p.layer, layersState)) {
         box.eventMode = 'static';
         box.cursor = 'move';
         box.on('pointerdown', (e) => {
-          if (e.button !== 0 || tool !== 'select' || !worldLayer) return;
+          if (e.button !== 0 || tool !== 'select' || e.altKey || e.ctrlKey || !worldLayer) return;
+          if (isLayerLocked(p.layer, layersState)) return;
           e.stopPropagation();
           const localPos = worldLayer.toLocal(e.global);
           draggingProp = {
@@ -1020,7 +1222,8 @@
         box.interactiveChildren = false;
       }
 
-      propsLayer.addChild(box);
+      parent.addChild(box);
+      propBoxes.push(box);
     }
   }
 
@@ -1068,7 +1271,7 @@
       }
 
       group.on('pointerdown', (e) => {
-        if (e.button !== 0) return;
+        if (e.button !== 0 || tool !== 'select' || e.altKey || e.ctrlKey) return;
         e.stopPropagation();
         onClickPin?.(pin);
       });
@@ -1147,72 +1350,72 @@
   function updateWeather(dt: number, w: number, h: number) {
     if (!weatherGraphics) return;
     weatherGraphics.clear();
-    if (weather === 'none') return;
-
-    const maxParticles =
-      graphicsQuality === 'low' ? 25 : graphicsQuality === 'medium' ? 50 : particles.length;
-    for (let idx = 0; idx < maxParticles; idx++) {
-      const p = particles[idx];
-      if (weather === 'rain') {
-        p.y += dt * 700 * p.speed;
-        p.x -= dt * 160 * p.speed;
-        if (p.y > h) p.y = -10;
-        if (p.x < 0) p.x = w;
-        weatherGraphics
-          .moveTo(p.x, p.y)
-          .lineTo(p.x - 4, p.y + 14)
-          .stroke({ width: 1.4, color: 0x7dd3fc, alpha: 0.45 });
-      } else if (weather === 'embers') {
-        p.y -= dt * 55 * p.speed;
-        p.x += dt * 25 * p.drift;
-        if (p.y < -10) {
-          p.y = h + 10;
-          p.x = Math.random() * w;
+    if (weather !== 'none') {
+      const maxParticles =
+        graphicsQuality === 'low' ? 25 : graphicsQuality === 'medium' ? 50 : particles.length;
+      for (let idx = 0; idx < maxParticles; idx++) {
+        const p = particles[idx];
+        if (weather === 'rain') {
+          p.y += dt * 700 * p.speed;
+          p.x -= dt * 160 * p.speed;
+          if (p.y > h) p.y = -10;
+          if (p.x < 0) p.x = w;
+          weatherGraphics
+            .moveTo(p.x, p.y)
+            .lineTo(p.x - 4, p.y + 14)
+            .stroke({ width: 1.4, color: 0x7dd3fc, alpha: 0.45 });
+        } else if (weather === 'embers') {
+          p.y -= dt * 55 * p.speed;
+          p.x += dt * 25 * p.drift;
+          if (p.y < -10) {
+            p.y = h + 10;
+            p.x = Math.random() * w;
+          }
+          weatherGraphics
+            .circle(p.x, p.y, p.size)
+            .fill({ color: p.speed > 1 ? 0xf97316 : 0xfacc15, alpha: 0.65 });
+        } else if (weather === 'snow') {
+          p.y += dt * 45 * p.speed;
+          p.x += dt * 20 * p.drift;
+          if (p.y > h) {
+            p.y = -10;
+            p.x = Math.random() * w;
+          }
+          weatherGraphics.circle(p.x, p.y, p.size).fill({ color: 0xf8fafc, alpha: 0.6 });
+        } else if (weather === 'storm') {
+          p.y += dt * 950 * p.speed;
+          p.x -= dt * 320 * p.speed;
+          if (p.y > h) p.y = -10;
+          if (p.x < 0) p.x = w;
+          weatherGraphics
+            .moveTo(p.x, p.y)
+            .lineTo(p.x - 8, p.y + 20)
+            .stroke({ width: 1.8, color: 0x93c5fd, alpha: 0.58 });
+        } else if (weather === 'wind') {
+          p.x += dt * 480 * p.speed;
+          p.y += dt * 28 * p.drift;
+          if (p.x > w + 20) {
+            p.x = -30;
+            p.y = Math.random() * h;
+          }
+          weatherGraphics
+            .moveTo(p.x, p.y)
+            .lineTo(p.x + 26 * p.speed, p.y + 3 * p.drift)
+            .stroke({ width: 1.4, color: 0xe2e8f0, alpha: 0.32 });
         }
-        weatherGraphics
-          .circle(p.x, p.y, p.size)
-          .fill({ color: p.speed > 1 ? 0xf97316 : 0xfacc15, alpha: 0.65 });
-      } else if (weather === 'snow') {
-        p.y += dt * 45 * p.speed;
-        p.x += dt * 20 * p.drift;
-        if (p.y > h) {
-          p.y = -10;
-          p.x = Math.random() * w;
-        }
-        weatherGraphics.circle(p.x, p.y, p.size).fill({ color: 0xf8fafc, alpha: 0.6 });
-      } else if (weather === 'storm') {
-        p.y += dt * 950 * p.speed;
-        p.x -= dt * 320 * p.speed;
-        if (p.y > h) p.y = -10;
-        if (p.x < 0) p.x = w;
-        weatherGraphics
-          .moveTo(p.x, p.y)
-          .lineTo(p.x - 8, p.y + 20)
-          .stroke({ width: 1.8, color: 0x93c5fd, alpha: 0.58 });
-      } else if (weather === 'wind') {
-        p.x += dt * 480 * p.speed;
-        p.y += dt * 28 * p.drift;
-        if (p.x > w + 20) {
-          p.x = -30;
-          p.y = Math.random() * h;
-        }
-        weatherGraphics
-          .moveTo(p.x, p.y)
-          .lineTo(p.x + 26 * p.speed, p.y + 3 * p.drift)
-          .stroke({ width: 1.4, color: 0xe2e8f0, alpha: 0.32 });
       }
     }
 
-    if (weather === 'storm') {
+    if (weather === 'storm' || ambience?.auto_lightning) {
       lightningCooldown -= dt;
       if (lightningCooldown <= 0) {
         lightningAlpha = 0.45;
         lightningCooldown = 3 + Math.random() * 5;
       }
-      if (lightningAlpha > 0.01) {
-        weatherGraphics.rect(0, 0, w, h).fill({ color: 0xf8fafc, alpha: lightningAlpha });
-        lightningAlpha = Math.max(0, lightningAlpha - dt * 1.8);
-      }
+    }
+    if (lightningAlpha > 0.01) {
+      weatherGraphics.rect(0, 0, w, h).fill({ color: 0xf8fafc, alpha: lightningAlpha });
+      lightningAlpha = Math.max(0, lightningAlpha - dt * 1.8);
     }
   }
 
@@ -1428,6 +1631,7 @@
   }
 
   function canControlToken(tok: Token): boolean {
+    if (isLayerLocked(tok.layer, layersState)) return false;
     if (isGm) return true;
     const owner = (tok.owner ?? '').trim();
     if (!owner) return true;
@@ -1455,23 +1659,30 @@
     const ch = fogCanvas.height;
 
     const normalizedPlayer = playerName.trim().toLowerCase();
-    const visibleLayerTokens = tokenList.filter((t) => t.layer !== 'gm');
+    const visibleLayerTokens = tokenList.filter((t) => {
+      const l = normalizeLayer(t.layer);
+      return l !== 'gm' && !layersState[l]?.hidden;
+    });
     const ownedTokens =
       !gmMode && normalizedPlayer
         ? visibleLayerTokens.filter(
             (t) => (t.owner ?? '').trim().toLowerCase() === normalizedPlayer
           )
         : [];
-    const visionSources =
-      !gmMode && ownedTokens.length > 0
-        ? ownedTokens
-        : !gmMode
-          ? visibleLayerTokens.filter((t) => (t.owner ?? '').trim() !== '__GM__')
-          : visibleLayerTokens;
+    const playerTeams = new Set(
+      ownedTokens.length > 0 ? ownedTokens.map(resolveTokenTeam) : ['players']
+    );
+    const visionSources = !gmMode
+      ? visibleLayerTokens.filter(
+          (t) => playerTeams.has(resolveTokenTeam(t)) && (t.owner ?? '').trim() !== '__GM__'
+        )
+      : visibleLayerTokens;
 
     const polys: { tok: { x: number; y: number }; range: number; poly: { x: number; y: number }[] }[] = [];
+    const seenVisionIds = new Set<string>();
     for (const tok of visionSources) {
-      const range = tok.vision_range > 0 ? tok.vision_range : 250;
+      seenVisionIds.add(tok.id);
+      const range = Math.max(tok.vision_range > 0 ? tok.vision_range : 250, tok.light_radius ?? 0);
       const poly = computeVisibilityPolygon(
         tok.x,
         tok.y,
@@ -1484,8 +1695,20 @@
         polys.push({ tok, range, poly });
       }
     }
+    for (const tok of visibleLayerTokens) {
+      const lr = tok.light_radius ?? 0;
+      if (lr > 0 && !seenVisionIds.has(tok.id)) {
+        const poly = computeVisibilityPolygon(tok.x, tok.y, lr, wallList, 0, 360);
+        if (poly.length >= 3) {
+          polys.push({ tok, range: lr, poly });
+        }
+      }
+    }
     for (const p of propList) {
-      if (p.layer === 'gm' && !gmMode) continue;
+      const pl = normalizeLayer(p.layer);
+      if (pl === 'gm' || layersState[pl]?.hidden) {
+        if (!gmMode) continue;
+      }
       if (p.light_radius > 0) {
         const poly = computeVisibilityPolygon(p.x, p.y, p.light_radius, wallList, 0, 360);
         if (poly.length >= 3) {
@@ -1603,6 +1826,24 @@
     activePings.push({ group, ring, color: ping.color, elapsed: 0 });
   }
 
+  function measureCells(dxPx: number, dyPx: number, gs: number): number {
+    const rule = grid.diagonal_rule ?? 'free';
+    const ax = Math.abs(dxPx) / gs;
+    const ay = Math.abs(dyPx) / gs;
+    if (rule === 'euclidean') {
+      return Math.round(Math.hypot(ax, ay) * 2) / 2;
+    }
+    if (rule === 'manhattan') {
+      return Math.round((ax + ay) * 2) / 2;
+    }
+    if (rule === 'dnd5e') {
+      const hi = Math.max(ax, ay);
+      const lo = Math.min(ax, ay);
+      return Math.round((hi + Math.floor(lo / 2)) * 2) / 2;
+    }
+    return Math.round(Math.max(ax, ay) * 2) / 2;
+  }
+
   function drawMeasurement(endX: number, endY: number) {
     if (!rulerGraphics || !rulerLabel) return;
 
@@ -1613,9 +1854,7 @@
     const distPx = Math.hypot(dx, dy);
 
     const gs = Math.max(20, grid.size || 50);
-    const dxCells = Math.abs(dx) / gs;
-    const dyCells = Math.abs(dy) / gs;
-    const cellsChebyshev = Math.round(Math.max(dxCells, dyCells) * 2) / 2;
+    const cellsChebyshev = measureCells(dx, dy, gs);
     const cellsEuclidean = Math.round((distPx / gs) * 2) / 2;
 
     if (activeMeasureTool === 'draw_free') {
@@ -1770,6 +2009,7 @@
 
   function handleWheel(e: WheelEvent) {
     e.preventDefault();
+    if (cameraLocked && !isGm) return;
     if (!worldLayer || !app) return;
 
     const zoomFactor = e.deltaY < 0 ? 1.1 : 0.9;
@@ -1790,6 +2030,21 @@
     camY -= after.y - before.y;
     applyCameraTransform();
     emitViewportCenter();
+  }
+
+  function applyMapSize() {
+    if (!currentMapSprite) return;
+    const gs = Math.max(20, grid.size || 50);
+    const cols = grid.map_cols ?? 0;
+    const rows = grid.map_rows ?? 0;
+    if (cols > 0 && rows > 0) {
+      currentMapSprite.width = cols * gs;
+      currentMapSprite.height = rows * gs;
+    } else {
+      currentMapSprite.scale.set(1);
+    }
+    currentMapSprite.x = 0;
+    currentMapSprite.y = 0;
   }
 
   function syncMap(url: string | null) {
@@ -1816,6 +2071,7 @@
       sprite.y = 0;
       mapLayer.addChild(sprite);
       currentMapSprite = sprite;
+      applyMapSize();
     };
     img.onerror = () => {
       if (loadedMapUrl === url) {
@@ -1833,7 +2089,7 @@
     currentSelectedIds: string[],
     currentTurnId: string | null
   ) {
-    if (!tokenLayer || !dmLayer) return;
+    if (!layerContainers.tokens) return;
 
     const activeIds = new Set(list.map((t) => t.id));
 
@@ -1846,10 +2102,19 @@
     }
 
     for (const token of list) {
-      const targetLayer: TokenLayer = token.layer === 'gm' ? 'gm' : 'tokens';
-      const parentContainer = targetLayer === 'gm' ? dmLayer : tokenLayer;
+      const targetLayer: TokenLayer = normalizeLayer(token.layer);
+      const parentContainer = layerContainers[targetLayer] ?? layerContainers.tokens;
+      if (!parentContainer) continue;
 
       let entry = tokenSprites.get(token.id);
+      const disp2d = token.display_2d ?? 'circle';
+      const tokSize = token.size || 1;
+      if (entry && (entry.size !== tokSize || entry.color !== token.color || entry.display2d !== disp2d)) {
+        entry.container.parent?.removeChild(entry.container);
+        entry.container.destroy({ children: true });
+        tokenSprites.delete(token.id);
+        entry = undefined;
+      }
       if (!entry) {
         entry = createTokenSprite(token);
         tokenSprites.set(token.id, entry);
@@ -1865,10 +2130,15 @@
         entry.container.y = token.y;
       }
 
+      entry.display3d = token.display_3d ?? 'standee';
       if (entry.labelText.text !== token.label) {
         entry.labelText.text = token.label;
       }
+      entry.labelText.visible = token.hide_name ? isGm : true;
+      entry.labelText.alpha = token.hide_name && isGm ? 0.55 : 1;
+      entry.container.cursor = isLayerLocked(token.layer, layersState) ? 'default' : 'grab';
 
+      updateTokenLight(entry, token);
       updateAura(entry, token);
       updateFacing(entry, token);
       updateHpBar(entry, token);
@@ -1894,7 +2164,7 @@
     entry.baseGraphics.clear();
     const yawRad = view3D ? (yawDeg * Math.PI) / 180 : 0;
 
-    if (view3D && standees3D) {
+    if (view3D && standees3D && entry.display3d !== 'flat') {
       const tiltY = getTiltScaleY();
       // Sombra proyectada y peana 3D sobre el tablero
       entry.baseGraphics
@@ -1923,6 +2193,22 @@
   function updateAllToken3DTransforms() {
     for (const entry of tokenSprites.values()) {
       updateToken3DTransform(entry);
+    }
+  }
+
+  function updateTokenLight(entry: TokenEntry, token: Token) {
+    entry.lightGraphics.clear();
+    const lr = token.light_radius ?? 0;
+    if (lr > 0) {
+      const col = token.light_color || '#f59e0b';
+      entry.lightGraphics
+        .circle(0, 0, lr)
+        .fill({ color: col, alpha: 0.14 });
+      if (isGm) {
+        entry.lightGraphics
+          .circle(0, 0, lr)
+          .stroke({ width: 1.5, color: col, alpha: 0.35 });
+      }
     }
   }
 
@@ -2038,6 +2324,9 @@
     group.cursor = 'grab';
     group.hitArea = new Circle(0, 0, radius + 6);
 
+    const lightGraphics = new Graphics();
+    group.addChild(lightGraphics);
+
     const auraGraphics = new Graphics();
     group.addChild(auraGraphics);
 
@@ -2063,14 +2352,18 @@
     group.addChild(standeeGroup);
 
     const bgCircle = new Graphics();
-    bgCircle.circle(0, 0, radius).fill(token.color);
+    if (!(token.display_2d === 'image' && token.avatar)) {
+      bgCircle.circle(0, 0, radius).fill(token.color);
+    }
     standeeGroup.addChild(bgCircle);
 
     const avatarContainer = new Container();
     standeeGroup.addChild(avatarContainer);
 
     const borderCircle = new Graphics();
-    borderCircle.circle(0, 0, radius).stroke({ width: 2.5, color: 0xf8fafc });
+    if (!(token.display_2d === 'image' && token.avatar)) {
+      borderCircle.circle(0, 0, radius).stroke({ width: 2.5, color: 0xf8fafc });
+    }
     standeeGroup.addChild(borderCircle);
 
     const barWidth = radius * 2;
@@ -2103,7 +2396,7 @@
 
     group.on('pointerdown', (e) => {
       if (e.button === 2 || e.button === 1) return;
-      if (e.button !== 0 || tool !== 'select' || e.altKey) return;
+      if (e.button !== 0 || tool !== 'select' || e.altKey || e.ctrlKey) return;
       e.stopPropagation();
       if (!worldLayer) return;
 
@@ -2151,8 +2444,12 @@
       standeeGroup,
       baseGraphics,
       size,
-      layer: token.layer === 'gm' ? 'gm' : 'tokens',
+      color: token.color,
+      display2d: token.display_2d ?? 'circle',
+      layer: normalizeLayer(token.layer),
+      display3d: token.display_3d ?? 'standee',
       radius,
+      lightGraphics,
       auraGraphics,
       facingGraphics,
       hpBarFill,
@@ -2162,6 +2459,9 @@
       loadedAvatar: null,
     };
 
+    entry.labelText.visible = token.hide_name ? isGm : true;
+    entry.labelText.alpha = token.hide_name && isGm ? 0.55 : 1;
+    updateTokenLight(entry, token);
     updateAura(entry, token);
     updateFacing(entry, token);
     updateHpBar(entry, token);
@@ -2185,6 +2485,13 @@
   });
 
   $effect(() => {
+    void grid.size;
+    void grid.map_cols;
+    void grid.map_rows;
+    applyMapSize();
+  });
+
+  $effect(() => {
     syncMap(mapUrl);
   });
 
@@ -2201,7 +2508,14 @@
   });
 
   $effect(() => {
-    redrawAmbient(ambientLight);
+    redrawAmbient(ambientLight, ambience);
+  });
+
+  $effect(() => {
+    if (lightningSeq > 0 && lightningSeq !== lastLightningSeq) {
+      lastLightningSeq = lightningSeq;
+      lightningAlpha = 0.65;
+    }
   });
 
   $effect(() => {
@@ -2227,9 +2541,13 @@
   });
 
   $effect(() => {
-    if (dmLayer) {
-      dmLayer.visible = isGm;
-    }
+    void isGm;
+    void activeLayer;
+    void layersState;
+    applyLayersVisibility(isGm, activeLayer, layersState);
+    redrawProps(props, isGm);
+    syncTokens(tokens, selectedTokenId, selectedTokenIds, activeTurnId);
+    redrawFog(fogEnabled, fogExplorer, fogReveals, walls, tokens, props, isGm, userName);
   });
 
   $effect(() => {
@@ -2237,15 +2555,15 @@
   });
 
   $effect(() => {
-    redrawProps(props, isGm);
-  });
-
-  $effect(() => {
     redrawPins(pins, isGm);
   });
 
   $effect(() => {
-    redrawFog(fogEnabled, fogExplorer, fogReveals, walls, tokens, props, isGm, userName);
+    redrawTrails(tokens, showMovementTrail, isGm);
+  });
+
+  $effect(() => {
+    redrawSpawnZone(spawnZone, isGm);
   });
 
   $effect(() => {

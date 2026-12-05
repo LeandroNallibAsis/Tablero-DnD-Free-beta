@@ -6,9 +6,9 @@ use crate::{
     bestiary::builtin_srd_monsters,
     compendium::{builtin_compendium_entries, builtin_srd_manual},
     protocol::{
-        AssetItem, CampaignInfo, CharacterSheet, CompendiumEntry, FogReveal, GridConfig, Handout,
-        ManualInfo, MapDrawing, MapPin, MapProp, MonsterTemplate, PinnedTemplate, SceneInfo,
-        Token, Wall,
+        AmbientSettings, AssetFolder, AssetItem, CampaignInfo, CharacterSheet, CompendiumEntry,
+        FogReveal, GridConfig, Handout, LayerConfig, ManualInfo, MapDrawing, MapPin, MapProp,
+        MonsterTemplate, PinnedTemplate, SceneInfo, SpawnZone, Token, Wall,
     },
 };
 
@@ -26,6 +26,9 @@ pub struct LoadedScene {
     pub ambient_light: String,
     pub props: Vec<MapProp>,
     pub pins: Vec<MapPin>,
+    pub layers_state: HashMap<String, LayerConfig>,
+    pub spawn_zone: Option<SpawnZone>,
+    pub ambience: AmbientSettings,
     pub tokens: HashMap<String, Token>,
 }
 
@@ -68,14 +71,26 @@ impl Db {
                 weather TEXT NOT NULL DEFAULT 'none',
                 ambient_light TEXT NOT NULL DEFAULT 'day',
                 props_json TEXT NOT NULL DEFAULT '[]',
-                pins_json TEXT NOT NULL DEFAULT '[]'
+                pins_json TEXT NOT NULL DEFAULT '[]',
+                layers_json TEXT NOT NULL DEFAULT '{}',
+                spawn_zone_json TEXT,
+                ambience_json TEXT NOT NULL DEFAULT '{}'
             );
             CREATE TABLE IF NOT EXISTS assets (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
                 category TEXT NOT NULL,
                 url TEXT NOT NULL,
+                folder TEXT NOT NULL DEFAULT 'General',
+                visibility TEXT NOT NULL DEFAULT 'private',
+                tags_json TEXT NOT NULL DEFAULT '[]',
                 created_at INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE IF NOT EXISTS asset_folders (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                category TEXT NOT NULL DEFAULT 'all',
+                visibility TEXT NOT NULL DEFAULT 'private'
             );
             CREATE TABLE IF NOT EXISTS tokens (
                 id TEXT PRIMARY KEY,
@@ -153,6 +168,42 @@ impl Db {
         );
         let _ = conn.execute(
             "ALTER TABLE scenes ADD COLUMN pins_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE scenes ADD COLUMN layers_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE scenes ADD COLUMN spawn_zone_json TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE scenes ADD COLUMN ambience_json TEXT NOT NULL DEFAULT '{}'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE assets ADD COLUMN folder TEXT NOT NULL DEFAULT 'General'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE assets ADD COLUMN visibility TEXT NOT NULL DEFAULT 'private'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE assets ADD COLUMN tags_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE campaigns ADD COLUMN private_notes TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE campaigns ADD COLUMN allow_guest INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE campaigns ADD COLUMN disabled_manuals_json TEXT NOT NULL DEFAULT '[]'",
             [],
         );
 
@@ -252,6 +303,14 @@ impl Db {
                 rotation: 0.0,
                 vision_angle: 360.0,
                 timed_effects: Vec::new(),
+                team: "players".to_string(),
+                hide_name: false,
+                light_radius: 0.0,
+                light_color: "#f59e0b".to_string(),
+                display_2d: "circle".to_string(),
+                display_3d: "standee".to_string(),
+                model_id: None,
+                last_trail: Vec::new(),
                 sheet: CharacterSheet::default(),
             },
             Token {
@@ -261,7 +320,7 @@ impl Db {
                 y: 275.0,
                 color: "#ef4444".to_string(),
                 size: 1,
-                layer: "tokens".to_string(),
+                layer: "rivals".to_string(),
                 hp: 7,
                 max_hp: 7,
                 ac: 13,
@@ -277,6 +336,14 @@ impl Db {
                 rotation: 0.0,
                 vision_angle: 360.0,
                 timed_effects: Vec::new(),
+                team: "rivals".to_string(),
+                hide_name: false,
+                light_radius: 0.0,
+                light_color: "#f59e0b".to_string(),
+                display_2d: "circle".to_string(),
+                display_3d: "standee".to_string(),
+                model_id: None,
+                last_trail: Vec::new(),
                 sheet: CharacterSheet::default(),
             },
         ];
@@ -312,6 +379,9 @@ impl Db {
                 ambient_light: "day".to_string(),
                 props: Vec::new(),
                 pins: Vec::new(),
+                layers_state: HashMap::new(),
+                spawn_zone: None,
+                ambience: AmbientSettings::default(),
                 tokens: tokens_map,
             },
             round: 1,
@@ -349,8 +419,126 @@ impl Db {
             ambient_light: "day".to_string(),
             props: Vec::new(),
             pins: Vec::new(),
+            layers_state: HashMap::new(),
+            spawn_zone: None,
+            ambience: AmbientSettings::default(),
             tokens: HashMap::new(),
         }
+    }
+
+    pub fn clone_scene(
+        &self,
+        room_id: &str,
+        source_scene_id: &str,
+        new_name: &str,
+    ) -> Option<LoadedScene> {
+        let mut conn = self.conn.lock().unwrap();
+        let src = Self::load_scene_inner(&conn, source_scene_id)?;
+        let new_id = Uuid::new_v4().to_string();
+        let clean_name = if new_name.trim().is_empty() {
+            "Escena (Copia)"
+        } else {
+            new_name.trim()
+        };
+
+        let mut new_props = src.props.clone();
+        for p in &mut new_props {
+            p.id = Uuid::new_v4().to_string();
+        }
+        let mut new_pins = src.pins.clone();
+        for p in &mut new_pins {
+            p.id = Uuid::new_v4().to_string();
+        }
+        let mut new_walls = src.walls.clone();
+        for w in &mut new_walls {
+            w.id = Uuid::new_v4().to_string();
+        }
+        let mut new_templates = src.templates.clone();
+        for t in &mut new_templates {
+            t.id = Uuid::new_v4().to_string();
+        }
+        let mut new_drawings = src.drawings.clone();
+        for d in &mut new_drawings {
+            d.id = Uuid::new_v4().to_string();
+        }
+
+        let grid_json = serde_json::to_string(&src.grid).unwrap_or_else(|_| "{}".into());
+        let fog_json = serde_json::to_string(&src.fog_reveals).unwrap_or_else(|_| "[]".into());
+        let walls_json = serde_json::to_string(&new_walls).unwrap_or_else(|_| "[]".into());
+        let templates_json = serde_json::to_string(&new_templates).unwrap_or_else(|_| "[]".into());
+        let drawings_json = serde_json::to_string(&new_drawings).unwrap_or_else(|_| "[]".into());
+        let props_json = serde_json::to_string(&new_props).unwrap_or_else(|_| "[]".into());
+        let pins_json = serde_json::to_string(&new_pins).unwrap_or_else(|_| "[]".into());
+        let layers_json = serde_json::to_string(&src.layers_state).unwrap_or_else(|_| "{}".into());
+        let spawn_zone_json: Option<String> = src
+            .spawn_zone
+            .as_ref()
+            .and_then(|sz| serde_json::to_string(sz).ok());
+        let ambience_json = serde_json::to_string(&src.ambience).unwrap_or_else(|_| "{}".into());
+
+        let tx = conn.transaction().ok()?;
+        let _ = tx.execute(
+            "INSERT INTO scenes (id, room_id, name, map_url, fog_enabled, fog_explorer, fog_reveals_json, walls_json, templates_json, drawings_json, grid_json, weather, ambient_light, props_json, pins_json, layers_json, spawn_zone_json, ambience_json)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+            params![
+                &new_id,
+                room_id,
+                clean_name,
+                &src.map_url,
+                if src.fog_enabled { 1 } else { 0 },
+                if src.fog_explorer { 1 } else { 0 },
+                fog_json,
+                walls_json,
+                templates_json,
+                drawings_json,
+                grid_json,
+                &src.weather,
+                &src.ambient_light,
+                props_json,
+                pins_json,
+                layers_json,
+                spawn_zone_json,
+                ambience_json,
+            ],
+        );
+
+        let mut new_tokens = HashMap::new();
+        for tok in src.tokens.values() {
+            let mut cloned_tok = tok.clone();
+            cloned_tok.id = Uuid::new_v4().to_string();
+            if let Ok(json) = serde_json::to_string(&cloned_tok) {
+                let _ = tx.execute(
+                    "INSERT INTO tokens (id, scene_id, data_json) VALUES (?1, ?2, ?3)",
+                    params![&cloned_tok.id, &new_id, json],
+                );
+                new_tokens.insert(cloned_tok.id.clone(), cloned_tok);
+            }
+        }
+        let _ = tx.execute(
+            "UPDATE rooms SET active_scene_id = ?1 WHERE id = ?2",
+            params![&new_id, room_id],
+        );
+        let _ = tx.commit();
+
+        Some(LoadedScene {
+            id: new_id,
+            map_url: src.map_url,
+            grid: src.grid,
+            fog_enabled: src.fog_enabled,
+            fog_explorer: src.fog_explorer,
+            fog_reveals: src.fog_reveals,
+            walls: new_walls,
+            templates: new_templates,
+            drawings: new_drawings,
+            weather: src.weather,
+            ambient_light: src.ambient_light,
+            props: new_props,
+            pins: new_pins,
+            layers_state: src.layers_state,
+            spawn_zone: src.spawn_zone,
+            ambience: src.ambience,
+            tokens: new_tokens,
+        })
     }
 
     pub fn load_scene(&self, scene_id: &str) -> Option<LoadedScene> {
@@ -498,21 +686,53 @@ impl Db {
         );
     }
 
+    pub fn save_layers_state(&self, scene_id: &str, layers: &HashMap<String, LayerConfig>) {
+        let conn = self.conn.lock().unwrap();
+        let json = serde_json::to_string(layers).unwrap_or_else(|_| "{}".to_string());
+        let _ = conn.execute(
+            "UPDATE scenes SET layers_json = ?1 WHERE id = ?2",
+            params![json, scene_id],
+        );
+    }
+
+    pub fn save_spawn_zone(&self, scene_id: &str, spawn_zone: Option<&SpawnZone>) {
+        let conn = self.conn.lock().unwrap();
+        let json: Option<String> = spawn_zone.and_then(|sz| serde_json::to_string(sz).ok());
+        let _ = conn.execute(
+            "UPDATE scenes SET spawn_zone_json = ?1 WHERE id = ?2",
+            params![json, scene_id],
+        );
+    }
+
+    pub fn save_ambience(&self, scene_id: &str, ambience: &AmbientSettings) {
+        let conn = self.conn.lock().unwrap();
+        let json = serde_json::to_string(ambience).unwrap_or_else(|_| "{}".to_string());
+        let _ = conn.execute(
+            "UPDATE scenes SET ambience_json = ?1 WHERE id = ?2",
+            params![json, scene_id],
+        );
+    }
+
     pub fn list_assets(&self) -> Vec<AssetItem> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = match conn.prepare(
-            "SELECT id, name, category, url, created_at FROM assets ORDER BY created_at DESC, name ASC",
+            "SELECT id, name, category, url, folder, visibility, tags_json, created_at FROM assets ORDER BY created_at DESC, name ASC",
         ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
         let rows = stmt.query_map([], |r| {
+            let tags_raw: String = r.get(6)?;
+            let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
             Ok(AssetItem {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 category: r.get(2)?,
                 url: r.get(3)?,
-                created_at: r.get(4)?,
+                folder: r.get(4)?,
+                visibility: r.get(5)?,
+                tags,
+                created_at: r.get(7)?,
             })
         });
         match rows {
@@ -523,15 +743,110 @@ impl Db {
 
     pub fn save_asset(&self, asset: &AssetItem) {
         let conn = self.conn.lock().unwrap();
+        let tags_json = serde_json::to_string(&asset.tags).unwrap_or_else(|_| "[]".to_string());
+        let folder = if asset.folder.trim().is_empty() {
+            "General"
+        } else {
+            asset.folder.trim()
+        };
+        let visibility = if asset.visibility == "public" {
+            "public"
+        } else {
+            "private"
+        };
         let _ = conn.execute(
-            "INSERT OR REPLACE INTO assets (id, name, category, url, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![&asset.id, &asset.name, &asset.category, &asset.url, asset.created_at],
+            "INSERT OR REPLACE INTO assets (id, name, category, url, folder, visibility, tags_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                &asset.id,
+                &asset.name,
+                &asset.category,
+                &asset.url,
+                folder,
+                visibility,
+                tags_json,
+                asset.created_at
+            ],
         );
     }
 
     pub fn delete_asset(&self, id: &str) {
         let conn = self.conn.lock().unwrap();
         let _ = conn.execute("DELETE FROM assets WHERE id = ?1", params![id]);
+    }
+
+    pub fn list_asset_folders(&self) -> Vec<AssetFolder> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = match conn.prepare(
+            "SELECT id, name, category, visibility FROM asset_folders ORDER BY name ASC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt.query_map([], |r| {
+            Ok(AssetFolder {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                category: r.get(2)?,
+                visibility: r.get(3)?,
+            })
+        });
+        match rows {
+            Ok(iter) => iter.filter_map(Result::ok).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn save_asset_folder(&self, folder: &AssetFolder) {
+        let conn = self.conn.lock().unwrap();
+        let prev_name: Option<String> = conn
+            .query_row(
+                "SELECT name FROM asset_folders WHERE id = ?1",
+                params![&folder.id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        let vis = if folder.visibility == "public" {
+            "public"
+        } else {
+            "private"
+        };
+        let cat = if folder.category.trim().is_empty() {
+            "all"
+        } else {
+            folder.category.trim()
+        };
+        let _ = conn.execute(
+            "INSERT OR REPLACE INTO asset_folders (id, name, category, visibility) VALUES (?1, ?2, ?3, ?4)",
+            params![&folder.id, folder.name.trim(), cat, vis],
+        );
+        if let Some(old_name) = prev_name {
+            if old_name != folder.name.trim() {
+                let _ = conn.execute(
+                    "UPDATE assets SET folder = ?1 WHERE folder = ?2",
+                    params![folder.name.trim(), old_name],
+                );
+            }
+        }
+    }
+
+    pub fn delete_asset_folder(&self, id: &str) {
+        let conn = self.conn.lock().unwrap();
+        let name: Option<String> = conn
+            .query_row(
+                "SELECT name FROM asset_folders WHERE id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        if let Some(fname) = name {
+            let _ = conn.execute(
+                "UPDATE assets SET folder = 'General' WHERE folder = ?1",
+                params![fname],
+            );
+        }
+        let _ = conn.execute("DELETE FROM asset_folders WHERE id = ?1", params![id]);
     }
 
     pub fn save_grid(&self, scene_id: &str, grid: &GridConfig) {
@@ -601,7 +916,7 @@ impl Db {
     pub fn list_campaigns(&self) -> Vec<CampaignInfo> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = match conn.prepare(
-            "SELECT c.id, c.name, c.description, c.gm_secret, (SELECT COUNT(*) FROM scenes s WHERE s.room_id = c.id)
+            "SELECT c.id, c.name, c.description, c.gm_secret, (SELECT COUNT(*) FROM scenes s WHERE s.room_id = c.id), c.private_notes, c.allow_guest, c.disabled_manuals_json
              FROM campaigns c ORDER BY c.created_at DESC, c.id ASC",
         ) {
             Ok(s) => s,
@@ -610,12 +925,19 @@ impl Db {
         let rows = stmt.query_map([], |r| {
             let secret: String = r.get(3)?;
             let count: i64 = r.get(4)?;
+            let private_notes: String = r.get(5).unwrap_or_default();
+            let allow_guest_int: i64 = r.get(6).unwrap_or(0);
+            let disabled_json: String = r.get(7).unwrap_or_else(|_| "[]".to_string());
+            let disabled_manuals: Vec<String> = serde_json::from_str(&disabled_json).unwrap_or_default();
             Ok(CampaignInfo {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 description: r.get(2)?,
                 has_gm_pin: !secret.trim().is_empty(),
                 scene_count: count.max(0) as usize,
+                private_notes,
+                allow_guest: allow_guest_int != 0,
+                disabled_manuals,
             })
         });
         match rows {
@@ -628,18 +950,25 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         Self::ensure_campaign_inner(&conn, room_id);
         conn.query_row(
-            "SELECT c.id, c.name, c.description, c.gm_secret, (SELECT COUNT(*) FROM scenes s WHERE s.room_id = c.id)
+            "SELECT c.id, c.name, c.description, c.gm_secret, (SELECT COUNT(*) FROM scenes s WHERE s.room_id = c.id), c.private_notes, c.allow_guest, c.disabled_manuals_json
              FROM campaigns c WHERE c.id = ?1",
             params![room_id],
             |r| {
                 let secret: String = r.get(3)?;
                 let count: i64 = r.get(4)?;
+                let private_notes: String = r.get(5).unwrap_or_default();
+                let allow_guest_int: i64 = r.get(6).unwrap_or(0);
+                let disabled_json: String = r.get(7).unwrap_or_else(|_| "[]".to_string());
+                let disabled_manuals: Vec<String> = serde_json::from_str(&disabled_json).unwrap_or_default();
                 Ok(CampaignInfo {
                     id: r.get(0)?,
                     name: r.get(1)?,
                     description: r.get(2)?,
                     has_gm_pin: !secret.trim().is_empty(),
                     scene_count: count.max(0) as usize,
+                    private_notes,
+                    allow_guest: allow_guest_int != 0,
+                    disabled_manuals,
                 })
             },
         )
@@ -649,6 +978,9 @@ impl Db {
             description: String::new(),
             has_gm_pin: false,
             scene_count: 1,
+            private_notes: String::new(),
+            allow_guest: false,
+            disabled_manuals: Vec::new(),
         })
     }
 
@@ -668,10 +1000,22 @@ impl Db {
             description: description.to_string(),
             has_gm_pin: !gm_secret.trim().is_empty(),
             scene_count: 0,
+            private_notes: String::new(),
+            allow_guest: false,
+            disabled_manuals: Vec::new(),
         }
     }
 
-    pub fn update_campaign(&self, room_id: &str, name: &str, description: &str, gm_secret: Option<&str>) -> CampaignInfo {
+    pub fn update_campaign(
+        &self,
+        room_id: &str,
+        name: &str,
+        description: &str,
+        gm_secret: Option<&str>,
+        private_notes: Option<&str>,
+        allow_guest: Option<bool>,
+        disabled_manuals: Option<&[String]>,
+    ) -> CampaignInfo {
         {
             let conn = self.conn.lock().unwrap();
             Self::ensure_campaign_inner(&conn, room_id);
@@ -684,6 +1028,25 @@ impl Db {
                 let _ = conn.execute(
                     "UPDATE campaigns SET name = ?1, description = ?2 WHERE id = ?3",
                     params![name, description, room_id],
+                );
+            }
+            if let Some(pnotes) = private_notes {
+                let _ = conn.execute(
+                    "UPDATE campaigns SET private_notes = ?1 WHERE id = ?2",
+                    params![pnotes, room_id],
+                );
+            }
+            if let Some(guest) = allow_guest {
+                let _ = conn.execute(
+                    "UPDATE campaigns SET allow_guest = ?1 WHERE id = ?2",
+                    params![if guest { 1 } else { 0 }, room_id],
+                );
+            }
+            if let Some(disabled) = disabled_manuals {
+                let json = serde_json::to_string(disabled).unwrap_or_else(|_| "[]".to_string());
+                let _ = conn.execute(
+                    "UPDATE campaigns SET disabled_manuals_json = ?1 WHERE id = ?2",
+                    params![json, room_id],
                 );
             }
         }
@@ -991,65 +1354,66 @@ impl Db {
     }
 
     fn load_scene_inner(conn: &Connection, scene_id: &str) -> Option<LoadedScene> {
-        let row: Option<(
-            Option<String>,
-            i32,
-            i32,
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-            String,
-        )> = conn
+        struct RawSceneRow {
+            map_url: Option<String>,
+            fog_int: i32,
+            fog_exp_int: i32,
+            fog_json: String,
+            walls_json: String,
+            templates_json: String,
+            drawings_json: String,
+            grid_json: String,
+            weather: String,
+            ambient_light: String,
+            props_json: String,
+            pins_json: String,
+            layers_json: String,
+            spawn_zone_json: Option<String>,
+            ambience_json: String,
+        }
+
+        let row: RawSceneRow = conn
             .query_row(
-                "SELECT map_url, fog_enabled, fog_explorer, fog_reveals_json, walls_json, templates_json, drawings_json, grid_json, weather, ambient_light, props_json, pins_json FROM scenes WHERE id = ?1",
+                "SELECT map_url, fog_enabled, fog_explorer, fog_reveals_json, walls_json, templates_json, drawings_json, grid_json, weather, ambient_light, props_json, pins_json, layers_json, spawn_zone_json, ambience_json FROM scenes WHERE id = ?1",
                 params![scene_id],
                 |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                        r.get(7)?,
-                        r.get(8)?,
-                        r.get(9)?,
-                        r.get(10)?,
-                        r.get(11)?,
-                    ))
+                    Ok(RawSceneRow {
+                        map_url: r.get(0)?,
+                        fog_int: r.get(1)?,
+                        fog_exp_int: r.get(2)?,
+                        fog_json: r.get(3)?,
+                        walls_json: r.get(4)?,
+                        templates_json: r.get(5)?,
+                        drawings_json: r.get(6)?,
+                        grid_json: r.get(7)?,
+                        weather: r.get(8)?,
+                        ambient_light: r.get(9)?,
+                        props_json: r.get(10)?,
+                        pins_json: r.get(11)?,
+                        layers_json: r.get(12)?,
+                        spawn_zone_json: r.get(13)?,
+                        ambience_json: r.get(14)?,
+                    })
                 },
             )
             .optional()
-            .unwrap_or(None);
+            .unwrap_or(None)?;
 
-        let (
-            map_url,
-            fog_int,
-            fog_exp_int,
-            fog_json,
-            walls_json,
-            templates_json,
-            drawings_json,
-            grid_json,
-            weather,
-            ambient_light,
-            props_json,
-            pins_json,
-        ) = row?;
-        let fog_reveals: Vec<FogReveal> = serde_json::from_str(&fog_json).unwrap_or_default();
-        let walls: Vec<Wall> = serde_json::from_str(&walls_json).unwrap_or_default();
+        let fog_reveals: Vec<FogReveal> = serde_json::from_str(&row.fog_json).unwrap_or_default();
+        let walls: Vec<Wall> = serde_json::from_str(&row.walls_json).unwrap_or_default();
         let templates: Vec<PinnedTemplate> =
-            serde_json::from_str(&templates_json).unwrap_or_default();
-        let drawings: Vec<MapDrawing> = serde_json::from_str(&drawings_json).unwrap_or_default();
-        let grid: GridConfig = serde_json::from_str(&grid_json).unwrap_or_default();
-        let props: Vec<MapProp> = serde_json::from_str(&props_json).unwrap_or_default();
-        let pins: Vec<MapPin> = serde_json::from_str(&pins_json).unwrap_or_default();
+            serde_json::from_str(&row.templates_json).unwrap_or_default();
+        let drawings: Vec<MapDrawing> = serde_json::from_str(&row.drawings_json).unwrap_or_default();
+        let grid: GridConfig = serde_json::from_str(&row.grid_json).unwrap_or_default();
+        let props: Vec<MapProp> = serde_json::from_str(&row.props_json).unwrap_or_default();
+        let pins: Vec<MapPin> = serde_json::from_str(&row.pins_json).unwrap_or_default();
+        let layers_state: HashMap<String, LayerConfig> =
+            serde_json::from_str(&row.layers_json).unwrap_or_default();
+        let spawn_zone: Option<SpawnZone> = row
+            .spawn_zone_json
+            .as_deref()
+            .and_then(|j| serde_json::from_str(j).ok());
+        let ambience: AmbientSettings = serde_json::from_str(&row.ambience_json).unwrap_or_default();
 
         let mut tokens = HashMap::new();
         if let Ok(mut stmt) = conn.prepare("SELECT data_json FROM tokens WHERE scene_id = ?1") {
@@ -1064,18 +1428,21 @@ impl Db {
 
         Some(LoadedScene {
             id: scene_id.to_string(),
-            map_url,
+            map_url: row.map_url,
             grid,
-            fog_enabled: fog_int != 0,
-            fog_explorer: fog_exp_int != 0,
+            fog_enabled: row.fog_int != 0,
+            fog_explorer: row.fog_exp_int != 0,
             fog_reveals,
             walls,
             templates,
             drawings,
-            weather,
-            ambient_light,
+            weather: row.weather,
+            ambient_light: row.ambient_light,
             props,
             pins,
+            layers_state,
+            spawn_zone,
+            ambience,
             tokens,
         })
     }
