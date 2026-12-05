@@ -5839,9 +5839,12 @@
   }
   .sidebar {
       width: 100%;
+      min-width: 0;
+      flex: 0 0 auto;
       max-height: 42vh;
       border-left: none;
       border-top: 1px solid #1e293b;
+      transition: none;
     }
     .cam3d-hud {
       width: 180px;
