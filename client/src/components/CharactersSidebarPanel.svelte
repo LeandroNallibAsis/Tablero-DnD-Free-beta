@@ -141,118 +141,114 @@
           class="char-card"
           class:active-turn={isActiveTurn}
           class:selected={isSelected}
-          role="button"
-          tabindex="0"
-          onclick={() => onSelectToken(token.id)}
-          onkeydown={(e) => {
-            if (e.key === 'Enter' || e.key === ' ') {
-              e.preventDefault();
-              onSelectToken(token.id);
-            }
-          }}
         >
-          <div class="char-top">
-            <div class="char-avatar-wrap" class:turn-ring={isActiveTurn}>
-              {#if token.avatar}
-                <img src={token.avatar} alt={token.label} class="char-avatar" />
-              {:else}
-                <span class="char-avatar-fallback" style:background={token.color}>
-                  {getInitials(token.label)}
-                </span>
-              {/if}
-            </div>
-
-            <div class="char-identity">
-              <div class="char-name-row">
-                <strong class="char-name" title={token.label}>{token.label}</strong>
-                {#if token.layer === 'gm'}
-                  <span class="char-badge gm">DM</span>
-                {:else if token.layer === 'rivals'}
-                  <span class="char-badge rival">Rival</span>
-                {/if}
-              </div>
-              {#if subtitle}
-                <div class="char-subtitle" title={subtitle}>{subtitle}</div>
-              {/if}
-            </div>
-
-            <div class="char-top-actions">
-              {#if isActiveTurn}
-                <span class="turn-indicator" title="Turno activo">▶ Turno</span>
-              {/if}
-              {#if onOpenSheet}
-                <button
-                  type="button"
-                  class="char-sheet-btn"
-                  title="Abrir hoja de personaje"
-                  onclick={(e) => {
-                    e.stopPropagation();
-                    onOpenSheet(token.id);
-                  }}
-                >
-                  📜
-                </button>
-              {/if}
-            </div>
-          </div>
-
-          <div class="char-vitals">
-            <div class="char-hp-row">
-              <span class="hp-label">
-                PG <strong>{token.hp}</strong><span class="hp-max">/{token.max_hp}</span>
-                {#if (token.temp_hp ?? 0) > 0}
-                  <span class="temp-hp-pill">+{token.temp_hp}</span>
-                {/if}
-              </span>
-              <div class="char-stat-pills">
-                <span class="stat-pill" title="Clase de Armadura">
-                  🛡️ {token.ac}
-                </span>
-                <span class="stat-pill" title="Iniciativa">
-                  ⚡ {token.initiative !== null ? token.initiative : '—'}
-                </span>
-                {#if typeof token.sheet?.speed === 'number' && token.sheet.speed > 0}
-                  <span class="stat-pill" title="Velocidad">
-                    🦶 {token.sheet.speed} ft
+          <button
+            type="button"
+            class="char-select-area"
+            aria-pressed={isSelected}
+            aria-label={`Seleccionar ${token.label}`}
+            onclick={() => onSelectToken(token.id)}
+          >
+            <div class="char-top" class:has-sheet-btn={Boolean(onOpenSheet)}>
+              <div class="char-avatar-wrap" class:turn-ring={isActiveTurn}>
+                {#if token.avatar}
+                  <img src={token.avatar} alt={token.label} class="char-avatar" />
+                {:else}
+                  <span class="char-avatar-fallback" style:background={token.color}>
+                    {getInitials(token.label)}
                   </span>
                 {/if}
               </div>
-            </div>
 
-            <div class="char-hp-bar">
-              <div
-                class="char-hp-fill"
-                style:width={`${hpPct}%`}
-                class:warn={hpPct <= 50 && hpPct > 25}
-                class:low={hpPct <= 25}
-              ></div>
-            </div>
-          </div>
-
-          {#if hasAbilityScores(token)}
-            <div class="char-abilities">
-              {#each ABILITIES as ab}
-                {@const score = token.sheet[ab.key]}
-                <div class="ability-col">
-                  <span class="ab-label">{ab.label}</span>
-                  <span class="ab-mod">{formatMod(score)}</span>
-                  <span class="ab-score">{score}</span>
+              <div class="char-identity">
+                <div class="char-name-row">
+                  <strong class="char-name" title={token.label}>{token.label}</strong>
+                  {#if token.layer === 'gm'}
+                    <span class="char-badge gm">DM</span>
+                  {:else if token.layer === 'rivals'}
+                    <span class="char-badge rival">Rival</span>
+                  {/if}
                 </div>
-              {/each}
-            </div>
-          {/if}
+                {#if subtitle}
+                  <div class="char-subtitle" title={subtitle}>{subtitle}</div>
+                {/if}
+              </div>
 
-          {#if hasConditions}
-            <div class="char-conditions">
-              {#each token.conditions ?? [] as cond}
-                <span class="cond-pill">{cond}</span>
-              {/each}
-              {#each token.timed_effects ?? [] as eff (eff.id)}
-                <span class="cond-pill timed" title={`${eff.name} (${eff.rounds_left} asaltos)`}>
-                  ⏳ {eff.name} ({eff.rounds_left})
-                </span>
-              {/each}
+              {#if isActiveTurn}
+                <span class="turn-indicator" title="Turno activo">▶ Turno</span>
+              {/if}
             </div>
+
+            <div class="char-vitals">
+              <div class="char-hp-row">
+                <span class="hp-label">
+                  PG <strong>{token.hp}</strong><span class="hp-max">/{token.max_hp}</span>
+                  {#if (token.temp_hp ?? 0) > 0}
+                    <span class="temp-hp-pill">+{token.temp_hp}</span>
+                  {/if}
+                </span>
+                <div class="char-stat-pills">
+                  <span class="stat-pill" title="Clase de Armadura">
+                    🛡️ {token.ac}
+                  </span>
+                  <span class="stat-pill" title="Iniciativa">
+                    ⚡ {token.initiative !== null ? token.initiative : '—'}
+                  </span>
+                  {#if typeof token.sheet?.speed === 'number' && token.sheet.speed > 0}
+                    <span class="stat-pill" title="Velocidad">
+                      🦶 {token.sheet.speed} ft
+                    </span>
+                  {/if}
+                </div>
+              </div>
+
+              <div class="char-hp-bar">
+                <div
+                  class="char-hp-fill"
+                  style:width={`${hpPct}%`}
+                  class:warn={hpPct <= 50 && hpPct > 25}
+                  class:low={hpPct <= 25}
+                ></div>
+              </div>
+            </div>
+
+            {#if hasAbilityScores(token)}
+              <div class="char-abilities">
+                {#each ABILITIES as ab}
+                  {@const score = token.sheet[ab.key]}
+                  <div class="ability-col">
+                    <span class="ab-label">{ab.label}</span>
+                    <span class="ab-mod">{formatMod(score)}</span>
+                    <span class="ab-score">{score}</span>
+                  </div>
+                {/each}
+              </div>
+            {/if}
+
+            {#if hasConditions}
+              <div class="char-conditions">
+                {#each token.conditions ?? [] as cond}
+                  <span class="cond-pill">{cond}</span>
+                {/each}
+                {#each token.timed_effects ?? [] as eff (eff.id)}
+                  <span class="cond-pill timed" title={`${eff.name} (${eff.rounds_left} asaltos)`}>
+                    ⏳ {eff.name} ({eff.rounds_left})
+                  </span>
+                {/each}
+              </div>
+            {/if}
+          </button>
+
+          {#if onOpenSheet}
+            <button
+              type="button"
+              class="char-sheet-btn"
+              title="Abrir hoja de personaje"
+              aria-label={`Abrir hoja de ${token.label}`}
+              onclick={() => onOpenSheet(token.id)}
+            >
+              📜
+            </button>
           {/if}
         </div>
       {/each}
@@ -325,33 +321,57 @@
   }
 
   .char-card {
+    position: relative;
     background: #172033;
     border: 1px solid #293548;
     border-radius: 9px;
-    padding: 0.55rem 0.65rem;
-    display: flex;
-    flex-direction: column;
-    gap: 0.45rem;
-    cursor: pointer;
-    transition: border-color 0.15s ease, background 0.15s ease;
+    transition: border-color 0.15s ease, background 0.15s ease, box-shadow 0.15s ease;
   }
   .char-card:hover {
     border-color: #475569;
     background: #1b273d;
-  }
-  .char-card.selected {
-    border-color: #facc15;
   }
   .char-card.active-turn {
     border-color: #22d3ee;
     box-shadow: inset 3px 0 0 #22d3ee, 0 0 0 1px rgba(34, 211, 238, 0.35);
     background: #12263c;
   }
+  .char-card.selected {
+    border-color: #facc15;
+    box-shadow: 0 0 0 1px rgba(250, 204, 21, 0.35);
+  }
+  .char-card.selected.active-turn {
+    border-color: #facc15;
+    box-shadow: inset 3px 0 0 #22d3ee, 0 0 0 1px rgba(250, 204, 21, 0.45);
+    background: #12263c;
+  }
+
+  .char-select-area {
+    width: 100%;
+    background: transparent;
+    border: none;
+    color: inherit;
+    font: inherit;
+    text-align: left;
+    padding: 0.55rem 0.65rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.45rem;
+    cursor: pointer;
+    border-radius: 8px;
+  }
+  .char-select-area:focus-visible {
+    outline: 2px solid #3b82f6;
+    outline-offset: -2px;
+  }
 
   .char-top {
     display: flex;
     align-items: center;
     gap: 0.55rem;
+  }
+  .char-top.has-sheet-btn {
+    padding-right: 1.85rem;
   }
 
   .char-avatar-wrap {
@@ -437,13 +457,6 @@
     margin-top: 0.05rem;
   }
 
-  .char-top-actions {
-    display: flex;
-    align-items: center;
-    gap: 0.3rem;
-    flex-shrink: 0;
-  }
-
   .turn-indicator {
     font-size: 0.66rem;
     font-weight: 700;
@@ -452,14 +465,18 @@
     padding: 0.1rem 0.38rem;
     border-radius: 999px;
     white-space: nowrap;
+    flex-shrink: 0;
   }
 
   .char-sheet-btn {
+    position: absolute;
+    top: 0.55rem;
+    right: 0.6rem;
     background: #0f172a;
     border: 1px solid #334155;
     border-radius: 5px;
     color: #cbd5e1;
-    padding: 0.18rem 0.32rem;
+    padding: 0.22rem 0.34rem;
     font-size: 0.74rem;
     cursor: pointer;
     line-height: 1;
@@ -467,6 +484,10 @@
   .char-sheet-btn:hover {
     background: #334155;
     color: #ffffff;
+  }
+  .char-sheet-btn:focus-visible {
+    outline: 2px solid #3b82f6;
+    outline-offset: 1px;
   }
 
   .char-vitals {
@@ -631,13 +652,19 @@
     background: #f1f5f9;
     border-color: #94a3b8;
   }
-  :global(.layout.light-theme) .char-card.selected {
-    border-color: #eab308;
-  }
   :global(.layout.light-theme) .char-card.active-turn {
     background: #ecfeff;
     border-color: #06b6d4;
     box-shadow: inset 3px 0 0 #06b6d4, 0 0 0 1px rgba(6, 182, 212, 0.3);
+  }
+  :global(.layout.light-theme) .char-card.selected {
+    border-color: #eab308;
+    box-shadow: 0 0 0 1px rgba(234, 179, 8, 0.35);
+  }
+  :global(.layout.light-theme) .char-card.selected.active-turn {
+    background: #ecfeff;
+    border-color: #eab308;
+    box-shadow: inset 3px 0 0 #06b6d4, 0 0 0 1px rgba(234, 179, 8, 0.45);
   }
   :global(.layout.light-theme) .char-name {
     color: #0f172a;

@@ -402,6 +402,11 @@
     )
   );
 
+  const CHARACTER_LAYERS = new Set<TokenLayer>(['tokens', 'rivals', 'gm']);
+  const characterTokens = $derived(
+    visibleTokens.filter((t) => CHARACTER_LAYERS.has(t.layer))
+  );
+
   const sortedCombatTokens = $derived(
     [...visibleTokens].sort((a, b) => {
       if (a.initiative === null && b.initiative === null) {
@@ -3468,7 +3473,7 @@
           class:active={sidebarTab === 'characters'}
           onclick={() => (sidebarTab = 'characters')}
         >
-          Personajes ({visibleTokens.length})
+          Personajes ({characterTokens.length})
         </button>
       </div>
 
@@ -3785,7 +3790,7 @@
         </div>
       {:else}
         <CharactersSidebarPanel
-          tokens={visibleTokens}
+          tokens={characterTokens}
           {selectedTokenId}
           {activeTurnId}
           onSelectToken={(id) => (selectedTokenId = id)}
