@@ -9,6 +9,7 @@
   import CampaignsModal from './components/CampaignsModal.svelte';
   import CharacterCreatorModal from './components/CharacterCreatorModal.svelte';
   import CharacterSheetModal from './components/CharacterSheetModal.svelte';
+  import CharactersSidebarPanel from './components/CharactersSidebarPanel.svelte';
   import CompendiumModal from './components/CompendiumModal.svelte';
   import HelpModal from './components/HelpModal.svelte';
   import JournalModal from './components/JournalModal.svelte';
@@ -83,7 +84,7 @@
     | 'campaign'
     | 'settings'
     | null;
-  type SidebarTab = 'chat' | 'combat';
+  type SidebarTab = 'chat' | 'combat' | 'characters';
 
   let activeView = $state<'hub' | 'board'>('hub');
   let activeLayer = $state<TokenLayer>('tokens');
@@ -3462,6 +3463,13 @@
         >
           Combate ({visibleTokens.length})
         </button>
+        <button
+          class="tab-btn"
+          class:active={sidebarTab === 'characters'}
+          onclick={() => (sidebarTab = 'characters')}
+        >
+          Personajes ({visibleTokens.length})
+        </button>
       </div>
 
       {#if sidebarTab === 'chat'}
@@ -3564,7 +3572,7 @@
             🗑️
           </button>
         </form>
-      {:else}
+      {:else if sidebarTab === 'combat'}
         <div class="combat-panel">
           <div class="combat-header">
             <span class="round-badge">Asalto {round}</span>
@@ -3775,6 +3783,14 @@
             </div>
           {/if}
         </div>
+      {:else}
+        <CharactersSidebarPanel
+          tokens={visibleTokens}
+          {selectedTokenId}
+          {activeTurnId}
+          onSelectToken={(id) => (selectedTokenId = id)}
+          onOpenSheet={(id) => (openSheetTokenId = id)}
+        />
       {/if}
     </aside>
   </main>
@@ -4601,6 +4617,8 @@
     border-left: 1px solid #1e293b;
     display: flex;
     flex-direction: column;
+    min-height: 0;
+    overflow: hidden;
     transition: width 0.15s ease;
   }
   .sidebar.collapsed {
@@ -4610,6 +4628,7 @@
   .sidebar-tabs {
     display: flex;
     border-bottom: 1px solid #1e293b;
+    flex-shrink: 0;
   }
 
   .tab-btn {
@@ -4617,11 +4636,14 @@
     background: transparent;
     border: none;
     color: #94a3b8;
-    padding: 0.65rem 0.5rem;
-    font-size: 0.82rem;
+    padding: 0.6rem 0.3rem;
+    font-size: 0.76rem;
     font-weight: 600;
     cursor: pointer;
     border-bottom: 2px solid transparent;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .tab-btn.active {
     color: #f8fafc;
@@ -5179,6 +5201,17 @@
     background: #ffffff;
     border-color: #cbd5e1;
     color: #0f172a;
+  }
+  .layout.light-theme .sidebar-tabs {
+    border-bottom-color: #cbd5e1;
+  }
+  .layout.light-theme .tab-btn {
+    color: #64748b;
+  }
+  .layout.light-theme .tab-btn.active {
+    color: #0f172a;
+    background: #f1f5f9;
+    border-bottom-color: #2563eb;
   }
   .layout.light-theme .menu-trigger,
   .layout.light-theme .dropdown-panel,
