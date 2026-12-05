@@ -1821,6 +1821,32 @@
     messages = [...messages, { sender: 'Sistema', text: errorMsg, system: true }];
   }
 
+  function clampOpenDropdown() {
+    if (!topbarEl || !openMenu) return;
+    const panel = topbarEl.querySelector('.dropdown-panel') as HTMLElement | null;
+    if (!panel) return;
+    panel.style.transform = '';
+    const rect = panel.getBoundingClientRect();
+    const pad = 8;
+    if (rect.right > window.innerWidth - pad) {
+      const shift = window.innerWidth - pad - rect.right;
+      panel.style.transform = `translateX(${shift}px)`;
+    } else if (rect.left < pad) {
+      const shift = pad - rect.left;
+      panel.style.transform = `translateX(${shift}px)`;
+    }
+  }
+
+  $effect(() => {
+    if (!openMenu) return;
+    const raf = requestAnimationFrame(() => clampOpenDropdown());
+    window.addEventListener('resize', clampOpenDropdown);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.removeEventListener('resize', clampOpenDropdown);
+    };
+  });
+
   function handleWindowPointerDown(e: PointerEvent) {
     if (openMenu && topbarEl && !topbarEl.contains(e.target as Node)) {
       openMenu = null;
@@ -1829,7 +1855,13 @@
 
   function handleKeyDown(e: KeyboardEvent) {
     if (e.key === 'Escape') {
-      openMenu = null;
+      if (openMenu && topbarEl) {
+        const openTrigger = topbarEl.querySelector('.menu-trigger.open') as HTMLElement | null;
+        openMenu = null;
+        requestAnimationFrame(() => openTrigger?.focus());
+      } else {
+        openMenu = null;
+      }
       return;
     }
     const tag = document.activeElement?.tagName;
@@ -1927,34 +1959,42 @@
           activeView = 'hub';
         }}
         title="Volver al Centro de Campaña"
+        aria-label="Volver al Centro de Campaña"
       >
-        ← Campaña
+        <span>←</span><span class="back-label"> Campaña</span>
       </button>
       <div class="brand">
         <span
           class="dot"
           class:online={status === 'connected'}
           class:connecting={status === 'connecting'}
+          title={status === 'connected' ? 'Conectado' : status === 'connecting' ? 'Conectando...' : 'Desconectado'}
         ></span>
-        <strong>{campaign.name || 'Tablero VTT'}</strong>
+        <strong title={campaign.name || 'Tablero VTT'}>{campaign.name || 'Tablero VTT'}</strong>
         {#if isGm}
-          <span class="gm-badge">DM</span>
+          <span class="gm-badge" title="Director de Juego">DM</span>
         {/if}
         {#if latencyMs !== null}
-          <span class="ping">{latencyMs} ms</span>
+          <span class="ping" title="Latencia">{latencyMs} ms</span>
         {/if}
       </div>
+    </div>
 
-      <nav class="menu-bar">
+    <div class="nav-center">
+      <nav class="menu-bar" aria-label="Herramientas del tablero">
         <!-- Menú: Herramientas -->
         <div class="dropdown">
           <button
+            type="button"
             class="menu-trigger"
             class:open={openMenu === 'tools'}
             class:active-tool={tool !== 'select'}
+            aria-haspopup="true"
+            aria-expanded={openMenu === 'tools'}
+            title="Herramientas: selección, medición, áreas, dibujo y pines"
             onclick={() => toggleMenu('tools')}
           >
-            🛠 {toolLabels[tool]} <span class="caret">▾</span>
+            🛠 <span class="menu-label">{toolLabels[tool]}</span> <span class="caret">▾</span>
           </button>
           {#if openMenu === 'tools'}
             <div class="dropdown-panel form-panel">
@@ -2100,13 +2140,16 @@
         <!-- Menú: Capas (7 capas estilo Nivel20) -->
         <div class="dropdown">
           <button
+            type="button"
             class="menu-trigger"
             class:open={openMenu === 'layers'}
             class:active-tool={activeLayerConfig.hidden || activeLayerConfig.locked || activeLayer === 'gm'}
+            aria-haspopup="true"
+            aria-expanded={openMenu === 'layers'}
             onclick={() => toggleMenu('layers')}
             title="Capa activa, ocultar o bloquear capas"
           >
-            {activeLayerMeta.icon} {activeLayerMeta.label} <span class="caret">▾</span>
+            {activeLayerMeta.icon} <span class="menu-label">{activeLayerMeta.label}</span> <span class="caret">▾</span>
           </button>
           {#if openMenu === 'layers'}
             <div class="dropdown-panel layers-panel">
@@ -2169,11 +2212,15 @@
         <!-- Menú: Mapa -->
         <div class="dropdown">
           <button
+            type="button"
             class="menu-trigger"
             class:open={openMenu === 'map'}
+            aria-haspopup="true"
+            aria-expanded={openMenu === 'map'}
+            title="Mapa: carga, rejilla y escenografía"
             onclick={() => toggleMenu('map')}
           >
-            🗺️ Mapa <span class="caret">▾</span>
+            🗺️ <span class="menu-label">Mapa</span> <span class="caret">▾</span>
           </button>
           {#if openMenu === 'map'}
             <div class="dropdown-panel form-panel">
@@ -2376,12 +2423,16 @@
         <!-- Menú: Visión (Niebla, Muros, Luz y Clima) -->
         <div class="dropdown">
           <button
+            type="button"
             class="menu-trigger"
             class:open={openMenu === 'vision'}
             class:active-tool={fogEnabled}
+            aria-haspopup="true"
+            aria-expanded={openMenu === 'vision'}
+            title="Visión: niebla de guerra, muros, iluminación y clima"
             onclick={() => toggleMenu('vision')}
           >
-            👁️ Visión <span class="caret">▾</span>
+            👁️ <span class="menu-label">Visión</span> <span class="caret">▾</span>
           </button>
           {#if openMenu === 'vision'}
             <div class="dropdown-panel form-panel">
@@ -2486,11 +2537,15 @@
         <!-- Menú: Escenas -->
         <div class="dropdown">
           <button
+            type="button"
             class="menu-trigger"
             class:open={openMenu === 'scenes'}
+            aria-haspopup="true"
+            aria-expanded={openMenu === 'scenes'}
+            title="Escenas de la sala"
             onclick={() => toggleMenu('scenes')}
           >
-            🎬 Escenas <span class="caret">▾</span>
+            🎬 <span class="menu-label">Escenas</span> <span class="caret">▾</span>
           </button>
           {#if openMenu === 'scenes'}
             <div class="dropdown-panel form-panel">
@@ -2579,11 +2634,15 @@
         <!-- Menú: Fichas (Crear PJ, Bestiario, Miniaturas 3D, Token rápido) -->
         <div class="dropdown">
           <button
+            type="button"
             class="menu-trigger"
             class:open={openMenu === 'tokens'}
+            aria-haspopup="true"
+            aria-expanded={openMenu === 'tokens'}
+            title="Tokens: creación, bestiario, miniaturas y administración"
             onclick={() => toggleMenu('tokens')}
           >
-            🧝 Fichas <span class="caret">▾</span>
+            🧝 <span class="menu-label">Tokens</span> <span class="caret">▾</span>
           </button>
           {#if openMenu === 'tokens'}
             <div class="dropdown-panel form-panel">
@@ -2756,11 +2815,15 @@
         {#if effectiveIsGm}
           <div class="dropdown">
             <button
+              type="button"
               class="menu-trigger"
               class:open={openMenu === 'session'}
+              aria-haspopup="true"
+              aria-expanded={openMenu === 'session'}
+              title="Sesión: encuentro, iniciativa, daño, curación, descanso y XP"
               onclick={() => toggleMenu('session')}
             >
-              ⚔️ Sesión <span class="caret">▾</span>
+              ⚔️ <span class="menu-label">Sesión</span> <span class="caret">▾</span>
             </button>
             {#if openMenu === 'session'}
               <div class="dropdown-panel list-panel">
@@ -2823,11 +2886,15 @@
         <!-- Menú: Dados y Macros -->
         <div class="dropdown">
           <button
+            type="button"
             class="menu-trigger"
             class:open={openMenu === 'dice'}
+            aria-haspopup="true"
+            aria-expanded={openMenu === 'dice'}
+            title="Dados: tiradas rápidas y macros"
             onclick={() => toggleMenu('dice')}
           >
-            🎲 Dados <span class="caret">▾</span>
+            🎲 <span class="menu-label">Dados</span> <span class="caret">▾</span>
           </button>
           {#if openMenu === 'dice'}
             <div class="dropdown-panel form-panel">
@@ -2914,11 +2981,15 @@
         <!-- Menú: Campaña -->
         <div class="dropdown">
           <button
+            type="button"
             class="menu-trigger"
             class:open={openMenu === 'campaign'}
+            aria-haspopup="true"
+            aria-expanded={openMenu === 'campaign'}
+            title="Campaña: diario, manuales, compendio, botín y gestor"
             onclick={() => toggleMenu('campaign')}
           >
-            📜 Campaña <span class="caret">▾</span>
+            📜 <span class="menu-label">Campaña</span> <span class="caret">▾</span>
           </button>
           {#if openMenu === 'campaign'}
             <div class="dropdown-panel list-panel">
@@ -2973,6 +3044,7 @@
         👤 {Math.max(1, roomUsers.length)}
       </span>
       <button
+        type="button"
         class="menu-trigger"
         class:active-tool={audioState.playing}
         onclick={() => {
@@ -2980,31 +3052,39 @@
           showJukebox = true;
         }}
         title="Jukebox de música ambiental y efectos de sonido (SFX)"
+        aria-label="Audio"
       >
         <span>🎵</span><span class="nav-label"> {audioState.playing ? 'Audio ●' : 'Audio'}</span>
       </button>
       <button
+        type="button"
         class="menu-trigger"
         class:active-tool={view3D}
         onclick={() => (view3D = !view3D)}
         title="Alternar vista 2D cenital / Motor 3D Real (Three.js)"
+        aria-pressed={view3D}
       >
         <span>🧊</span><span class="nav-label"> {view3D ? '3D Activo' : '3D'}</span>
       </button>
       {#if isGm}
         <button
+          type="button"
           class="menu-trigger"
           class:active-tool={viewAsPlayer}
           onclick={() => (viewAsPlayer = !viewAsPlayer)}
           title="Alternar vista de jugador para probar niebla y capas ocultas"
+          aria-pressed={viewAsPlayer}
         >
-          <span>👁️</span><span class="nav-label"> {viewAsPlayer ? 'Viendo como Jugador' : 'Vista Jugador'}</span>
+          <span>👁️</span><span class="nav-label"> {viewAsPlayer ? 'Jugador' : 'Vista Jugador'}</span>
         </button>
       {/if}
       <div class="dropdown">
         <button
+          type="button"
           class="menu-trigger"
           class:open={openMenu === 'settings'}
+          aria-haspopup="true"
+          aria-expanded={openMenu === 'settings'}
           onclick={() => toggleMenu('settings')}
           title="Ajustes de sala, conexión, vista y ayuda"
         >
@@ -3137,17 +3217,23 @@
         {/if}
       </div>
       <button
+        type="button"
         class="menu-trigger"
         class:active-tool={sidebarCollapsed}
         onclick={() => (sidebarCollapsed = !sidebarCollapsed)}
         title={sidebarCollapsed ? 'Mostrar panel lateral' : 'Ocultar panel lateral'}
+        aria-label={sidebarCollapsed ? 'Mostrar panel lateral' : 'Ocultar panel lateral'}
       >
         {sidebarCollapsed ? '◧' : '◨'}
       </button>
       {#if status === 'connected'}
-        <button class="btn-chip online" onclick={handleDisconnect}>Conectado</button>
+        <button type="button" class="btn-chip online" onclick={handleDisconnect} title="Conectado (clic para desconectar)">
+          Conectado
+        </button>
       {:else}
-        <button class="btn primary" onclick={handleConnect}>Conectar</button>
+        <button type="button" class="btn-chip offline" onclick={handleConnect} title="Conectar a la sala">
+          Conectar
+        </button>
       {/if}
     </div>
   </header>
@@ -4098,8 +4184,9 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0.4rem 0.65rem;
-    background: #0f172a;
+    padding: 0.32rem 0.6rem;
+    min-height: 44px;
+    background: #0b1220;
     border-bottom: 1px solid #1e293b;
     gap: 0.5rem;
     position: relative;
@@ -4109,29 +4196,46 @@
   .nav-left {
     display: flex;
     align-items: center;
-    gap: 0.55rem;
+    gap: 0.45rem;
     min-width: 0;
+    flex: 0 1 auto;
+  }
+
+  .nav-center {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 0;
+    flex: 1 1 auto;
   }
 
   .nav-right {
     display: flex;
     align-items: center;
-    gap: 0.35rem;
+    gap: 0.3rem;
     flex-shrink: 0;
   }
 
   .brand {
     display: flex;
     align-items: center;
-    gap: 0.4rem;
+    gap: 0.35rem;
     white-space: nowrap;
+    min-width: 0;
+    font-size: 0.85rem;
+  }
+  .brand strong {
+    max-width: 150px;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   .dot {
-    width: 9px;
-    height: 9px;
+    width: 8px;
+    height: 8px;
     border-radius: 50%;
     background: #ef4444;
+    flex-shrink: 0;
   }
   .dot.connecting {
     background: #f59e0b;
@@ -4141,24 +4245,30 @@
   }
 
   .gm-badge {
-    font-size: 0.68rem;
+    font-size: 0.66rem;
     font-weight: 700;
-    padding: 0.1rem 0.35rem;
+    padding: 0.08rem 0.32rem;
     border-radius: 4px;
     background: #7e22ce;
     color: #f3e8ff;
+    flex-shrink: 0;
   }
 
   .ping {
-    font-size: 0.72rem;
+    font-size: 0.7rem;
     color: #38bdf8;
     font-family: monospace;
+    flex-shrink: 0;
   }
 
   .menu-bar {
     display: flex;
     align-items: center;
-    gap: 0.25rem;
+    gap: 0.18rem;
+    background: rgba(30, 41, 59, 0.45);
+    border: 1px solid rgba(51, 65, 85, 0.65);
+    border-radius: 8px;
+    padding: 2px;
   }
 
   .dropdown {
@@ -4166,32 +4276,48 @@
   }
 
   .menu-trigger {
-    background: #1e293b;
-    color: #e2e8f0;
-    border: 1px solid #334155;
-    padding: 0.28rem 0.52rem;
+    height: 28px;
+    box-sizing: border-box;
+    background: transparent;
+    color: #cbd5e1;
+    border: 1px solid transparent;
+    padding: 0 0.48rem;
     border-radius: 6px;
-    font-size: 0.78rem;
+    font-size: 0.76rem;
+    font-weight: 500;
     cursor: pointer;
-    display: flex;
+    display: inline-flex;
     align-items: center;
-    gap: 0.3rem;
+    gap: 0.28rem;
     white-space: nowrap;
+    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  }
+  .nav-right .menu-trigger,
+  .nav-left .menu-trigger {
+    background: #1e293b;
+    border-color: #334155;
+    color: #e2e8f0;
   }
   .menu-trigger:hover,
   .menu-trigger.open {
     background: #334155;
     border-color: #475569;
+    color: #f8fafc;
   }
   .menu-trigger.active-tool {
     background: #1d4ed8;
     border-color: #3b82f6;
     color: #ffffff;
   }
+  .menu-trigger:focus-visible,
+  .btn-chip:focus-visible {
+    outline: 2px solid #3b82f6;
+    outline-offset: 1px;
+  }
 
   .caret {
-    font-size: 0.7rem;
-    opacity: 0.8;
+    font-size: 0.65rem;
+    opacity: 0.75;
   }
 
   .dropdown-panel {
@@ -4205,6 +4331,7 @@
     z-index: 50;
     max-height: calc(100vh - 70px);
     overflow-y: auto;
+    overscroll-behavior: contain;
   }
 
   .list-panel {
@@ -4558,9 +4685,22 @@
     color: #fca5a5;
   }
   .btn-chip.online {
+    height: 28px;
+    box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
     background: #14532d;
     border-color: #22c55e;
     color: #86efac;
+  }
+  .btn-chip.offline {
+    height: 28px;
+    box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    background: #2563eb;
+    border-color: #3b82f6;
+    color: #ffffff;
   }
   .btn:disabled {
     opacity: 0.45;
@@ -5218,12 +5358,31 @@
     background: #f1f5f9;
     border-bottom-color: #2563eb;
   }
+  .layout.light-theme .menu-bar {
+    background: #f1f5f9;
+    border-color: #cbd5e1;
+  }
   .layout.light-theme .menu-trigger,
   .layout.light-theme .dropdown-panel,
   .layout.light-theme .combat-card {
     background: #f8fafc;
     border-color: #cbd5e1;
     color: #0f172a;
+  }
+  .layout.light-theme .menu-bar .menu-trigger {
+    background: transparent;
+    border-color: transparent;
+    color: #334155;
+  }
+  .layout.light-theme .menu-bar .menu-trigger:hover,
+  .layout.light-theme .menu-bar .menu-trigger.open {
+    background: #e2e8f0;
+    color: #0f172a;
+  }
+  .layout.light-theme .menu-trigger.active-tool {
+    background: #2563eb;
+    border-color: #1d4ed8;
+    color: #ffffff;
   }
   .layout.light-theme input,
   .layout.light-theme select {
@@ -5420,40 +5579,39 @@
     border-color: #cbd5e1;
   }
 
-  @media (max-width: 1360px) {
+  @media (max-width: 1440px) {
     .topbar {
-      padding: 0.32rem 0.45rem;
-      gap: 0.3rem;
+      padding: 0.3rem 0.45rem;
+      gap: 0.35rem;
     }
     .nav-left {
-      gap: 0.28rem;
+      gap: 0.3rem;
     }
     .nav-right {
-      gap: 0.2rem;
+      gap: 0.22rem;
     }
     .brand {
       gap: 0.25rem;
-      font-size: 0.82rem;
+      font-size: 0.8rem;
     }
     .brand strong {
-      max-width: 72px;
-      overflow: hidden;
-      text-overflow: ellipsis;
+      max-width: 100px;
     }
     .menu-bar {
-      gap: 0.14rem;
+      gap: 0.1rem;
     }
     .menu-trigger {
-      padding: 0.22rem 0.34rem;
+      padding: 0 0.36rem;
       font-size: 0.72rem;
-      gap: 0.18rem;
+      gap: 0.2rem;
     }
     .users-pill {
-      padding: 0.2rem 0.38rem;
+      height: 28px;
+      padding: 0 0.4rem;
       font-size: 0.72rem;
     }
     .btn-chip {
-      padding: 0.22rem 0.45rem;
+      padding: 0 0.48rem;
       font-size: 0.72rem;
     }
     .nav-right .nav-label {
@@ -5461,6 +5619,36 @@
     }
     .ping {
       display: none;
+    }
+  }
+
+  @media (max-width: 1180px) {
+    .topbar {
+      flex-wrap: wrap;
+      row-gap: 0.3rem;
+      padding: 0.32rem 0.5rem;
+    }
+    .nav-left {
+      order: 1;
+      flex: 1 1 auto;
+    }
+    .nav-right {
+      order: 2;
+      flex: 0 0 auto;
+    }
+    .nav-center {
+      order: 3;
+      flex: 1 0 100%;
+      justify-content: center;
+    }
+    .menu-bar {
+      flex-wrap: wrap;
+      justify-content: center;
+      width: 100%;
+      gap: 0.2rem;
+    }
+    .dropdown-panel {
+      max-height: calc(100vh - 96px);
     }
   }
 
@@ -5625,17 +5813,18 @@
 
   @media (max-width: 900px) {
     .topbar {
-      flex-wrap: wrap;
-      gap: 0.4rem;
-      padding: 0.35rem 0.5rem;
+      padding: 0.3rem 0.45rem;
+      row-gap: 0.28rem;
     }
-    .nav-left,
-    .nav-right {
-      flex-wrap: nowrap;
-      overflow-x: auto;
-      max-width: 100%;
-      gap: 0.3rem;
-      scrollbar-width: thin;
+    .btn-back-hub .back-label {
+      display: none;
+    }
+    .brand strong {
+      max-width: 90px;
+    }
+    .menu-bar {
+      justify-content: flex-start;
+      gap: 0.18rem;
     }
     .workspace {
       flex-direction: column;
