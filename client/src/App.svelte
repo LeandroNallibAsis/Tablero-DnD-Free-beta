@@ -4190,7 +4190,7 @@
     border-bottom: 1px solid #1e293b;
     gap: 0.5rem;
     position: relative;
-    z-index: 20;
+    z-index: 40;
   }
 
   .nav-left {

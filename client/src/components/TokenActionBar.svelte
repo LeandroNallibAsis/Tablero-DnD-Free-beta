@@ -709,10 +709,10 @@
     </div>
 
     <div class="hud-hp">
-      <button type="button" class="hud-btn" onclick={() => onAdjustHp(-5)}>-5</button>
-      <button type="button" class="hud-btn" onclick={() => onAdjustHp(-1)}>-1</button>
+      <button type="button" class="hud-btn hp-dmg" onclick={() => onAdjustHp(-5)} disabled={!connected} title="Restar 5 PG">-5</button>
+      <button type="button" class="hud-btn hp-dmg" onclick={() => onAdjustHp(-1)} disabled={!connected} title="Restar 1 PG">-1</button>
       <div class="hp-box">
-        <span class="hp-readout">
+        <span class="hp-readout" class:zero={token.hp <= 0}>
           {token.hp} / {token.max_hp}
           {#if (token.temp_hp ?? 0) > 0}
             <small class="temp-badge">+{token.temp_hp}</small>
@@ -727,23 +727,25 @@
           ></div>
         </div>
       </div>
-      <button type="button" class="hud-btn" onclick={() => onAdjustHp(1)}>+1</button>
-      <button type="button" class="hud-btn" onclick={() => onAdjustHp(5)}>+5</button>
+      <button type="button" class="hud-btn hp-heal" onclick={() => onAdjustHp(1)} disabled={!connected} title="Sumar 1 PG">+1</button>
+      <button type="button" class="hud-btn hp-heal" onclick={() => onAdjustHp(5)} disabled={!connected} title="Sumar 5 PG">+5</button>
       <button
         type="button"
-        class="hud-btn"
+        class="hud-btn hp-temp"
         onclick={() => onAddTempHp(5)}
+        disabled={!connected}
         title="Sumar +5 HP Temporales"
       >
         +5 Tmp
       </button>
     </div>
 
-    <div class="hud-tabs">
+    <div class="hud-tabs" role="group" aria-label="Paneles de acción del token">
       <button
         type="button"
         class="hud-tab-btn"
         class:active={activePanel === 'attacks'}
+        aria-pressed={activePanel === 'attacks'}
         onclick={() => togglePanel('attacks')}
       >
         ⚔️ Ataques ({actions.length})
@@ -752,6 +754,7 @@
         type="button"
         class="hud-tab-btn"
         class:active={activePanel === 'spells'}
+        aria-pressed={activePanel === 'spells'}
         onclick={() => togglePanel('spells')}
       >
         ✨ Conjuros ({spells.length})
@@ -760,6 +763,7 @@
         type="button"
         class="hud-tab-btn"
         class:active={activePanel === 'abilities'}
+        aria-pressed={activePanel === 'abilities'}
         onclick={() => togglePanel('abilities')}
       >
         🛡️ Salvaciones
@@ -768,6 +772,7 @@
         type="button"
         class="hud-tab-btn"
         class:active={activePanel === 'skills'}
+        aria-pressed={activePanel === 'skills'}
         onclick={() => togglePanel('skills')}
       >
         🎯 Habilidades
@@ -776,6 +781,7 @@
         type="button"
         class="hud-tab-btn"
         class:active={activePanel === 'manage'}
+        aria-pressed={activePanel === 'manage'}
         onclick={() => togglePanel('manage')}
       >
         ⚙️ Token
@@ -807,7 +813,7 @@
 <style>
   .token-action-wrapper {
     position: absolute;
-    bottom: 0.75rem;
+    bottom: 0.65rem;
     left: 50%;
     transform: translateX(-50%);
     display: flex;
@@ -815,6 +821,7 @@
     align-items: center;
     gap: 0.45rem;
     z-index: 25;
+    width: max-content;
     max-width: calc(100% - 1.5rem);
   }
 
@@ -1229,63 +1236,78 @@
   }
 
   .token-hud {
-    background: rgba(15, 23, 42, 0.94);
-    border: 1px solid #334155;
-    border-radius: 12px;
-    padding: 0.45rem 0.7rem;
+    background: rgba(11, 18, 32, 0.94);
+    border: 1px solid #293548;
+    border-radius: 11px;
+    padding: 0.38rem 0.55rem;
     display: flex;
     align-items: center;
-    gap: 0.65rem;
-    box-shadow: 0 12px 30px rgba(0, 0, 0, 0.6);
+    gap: 0.45rem;
+    box-shadow: 0 12px 28px rgba(0, 0, 0, 0.6);
     backdrop-filter: blur(8px);
     flex-wrap: wrap;
     justify-content: center;
+    max-width: 100%;
   }
 
   .hud-identity {
     display: flex;
     align-items: center;
-    gap: 0.45rem;
+    gap: 0.4rem;
+    min-width: 0;
   }
   .hud-avatar,
   .hud-color {
-    width: 32px;
-    height: 32px;
+    width: 30px;
+    height: 30px;
     border-radius: 50%;
     object-fit: cover;
     border: 1.5px solid #475569;
+    flex-shrink: 0;
   }
   .hud-meta {
     display: flex;
     flex-direction: column;
     font-size: 0.78rem;
     line-height: 1.15;
+    min-width: 0;
+  }
+  .hud-meta strong {
+    max-width: 120px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .hud-meta span {
     font-size: 0.68rem;
     color: #94a3b8;
+    white-space: nowrap;
   }
 
   .hud-hp {
     display: flex;
     align-items: center;
-    gap: 0.25rem;
+    gap: 0.22rem;
     padding-left: 0.45rem;
-    border-left: 1px solid #334155;
+    border-left: 1px solid #243044;
   }
   .hp-box {
     display: flex;
     flex-direction: column;
     align-items: center;
-    min-width: 78px;
+    min-width: 72px;
+    padding: 0 0.15rem;
   }
   .hp-readout {
-    font-size: 0.77rem;
+    font-size: 0.76rem;
     font-weight: 700;
     color: #4ade80;
     display: flex;
     align-items: center;
     gap: 0.2rem;
+  }
+  .hp-readout.zero {
+    color: #f87171;
   }
   .temp-badge {
     background: #0284c7;
@@ -1317,24 +1339,31 @@
   .hud-tabs {
     display: flex;
     align-items: center;
-    gap: 0.25rem;
+    gap: 0.22rem;
     padding-left: 0.45rem;
-    border-left: 1px solid #334155;
+    border-left: 1px solid #243044;
     flex-wrap: wrap;
+    justify-content: center;
   }
   .hud-tab-btn {
-    background: #1e293b;
-    border: 1px solid #334155;
+    height: 28px;
+    box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    background: #172033;
+    border: 1px solid #293548;
     color: #cbd5e1;
-    border-radius: 7px;
-    padding: 0.28rem 0.5rem;
-    font-size: 0.74rem;
+    border-radius: 6px;
+    padding: 0 0.48rem;
+    font-size: 0.73rem;
     font-weight: 600;
     cursor: pointer;
     white-space: nowrap;
+    transition: background 0.12s ease, border-color 0.12s ease, color 0.12s ease;
   }
   .hud-tab-btn:hover {
-    background: #334155;
+    background: #273449;
+    border-color: #475569;
     color: #fff;
   }
   .hud-tab-btn.active {
@@ -1342,27 +1371,54 @@
     border-color: #60a5fa;
     color: #fff;
   }
+  .hud-tab-btn:focus-visible,
+  .hud-btn:focus-visible {
+    outline: 2px solid #3b82f6;
+    outline-offset: 1px;
+  }
 
   .hud-end {
     display: flex;
     align-items: center;
-    gap: 0.25rem;
+    gap: 0.22rem;
     padding-left: 0.45rem;
-    border-left: 1px solid #334155;
+    border-left: 1px solid #243044;
   }
 
   .hud-btn {
-    background: #1e293b;
-    border: 1px solid #475569;
+    height: 28px;
+    box-sizing: border-box;
+    display: inline-flex;
+    align-items: center;
+    background: #172033;
+    border: 1px solid #334155;
     color: #e2e8f0;
     border-radius: 6px;
-    padding: 0.26rem 0.45rem;
+    padding: 0 0.44rem;
     font-size: 0.73rem;
+    font-weight: 500;
     cursor: pointer;
     white-space: nowrap;
+    transition: background 0.12s ease, border-color 0.12s ease;
   }
   .hud-btn:hover:not(:disabled) {
-    background: #334155;
+    background: #273449;
+    border-color: #475569;
+  }
+  .hud-btn.hp-dmg:hover:not(:disabled) {
+    background: #7f1d1d;
+    border-color: #ef4444;
+    color: #fecaca;
+  }
+  .hud-btn.hp-heal:hover:not(:disabled) {
+    background: #14532d;
+    border-color: #22c55e;
+    color: #bbf7d0;
+  }
+  .hud-btn.hp-temp:hover:not(:disabled) {
+    background: #0c4a6e;
+    border-color: #38bdf8;
+    color: #bae6fd;
   }
   .hud-btn:disabled {
     opacity: 0.45;
@@ -1475,7 +1531,15 @@
   @media (max-width: 900px) {
     .token-action-wrapper {
       width: calc(100% - 0.8rem);
+      max-width: calc(100% - 0.8rem);
       bottom: 0.4rem;
+    }
+    .token-hud {
+      padding: 0.35rem 0.45rem;
+      gap: 0.35rem;
+    }
+    .hud-drawer {
+      max-height: 36vh;
     }
     .abilities-grid {
       grid-template-columns: repeat(3, minmax(0, 1fr));
