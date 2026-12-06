@@ -134,6 +134,7 @@
         {@const hpPct = getHpPct(token.hp, token.max_hp)}
         {@const isActiveTurn = token.id === activeTurnId}
         {@const isSelected = token.id === selectedTokenId}
+        {@const isDefeated = token.hp <= 0}
         {@const hasConditions =
           (token.conditions?.length ?? 0) > 0 || (token.timed_effects?.length ?? 0) > 0}
 
@@ -141,6 +142,7 @@
           class="char-card"
           class:active-turn={isActiveTurn}
           class:selected={isSelected}
+          class:defeated={isDefeated}
         >
           <button
             type="button"
@@ -167,6 +169,9 @@
                     <span class="char-badge gm">DM</span>
                   {:else if token.layer === 'rivals'}
                     <span class="char-badge rival">Rival</span>
+                  {/if}
+                  {#if isDefeated}
+                    <span class="char-badge defeated-badge" title="Sin puntos de golpe">💀 0 PG</span>
                   {/if}
                 </div>
                 {#if subtitle}
@@ -345,6 +350,20 @@
     box-shadow: inset 3px 0 0 #22d3ee, 0 0 0 1px rgba(250, 204, 21, 0.45);
     background: #12263c;
   }
+  .char-card.defeated {
+    border-color: rgba(239, 68, 68, 0.38);
+    background: #141926;
+  }
+  .char-card.defeated .char-avatar-wrap {
+    filter: grayscale(0.8);
+    opacity: 0.62;
+  }
+  .char-card.defeated .char-name {
+    color: #94a3b8;
+  }
+  .char-card.defeated .hp-label strong {
+    color: #f87171;
+  }
 
   .char-select-area {
     width: 100%;
@@ -447,6 +466,11 @@
     background: #7f1d1d;
     color: #fecaca;
   }
+  .char-badge.defeated-badge {
+    background: rgba(127, 29, 29, 0.85);
+    color: #fca5a5;
+    border: 1px solid rgba(239, 68, 68, 0.45);
+  }
 
   .char-subtitle {
     font-size: 0.72rem;
@@ -493,9 +517,11 @@
   .char-vitals {
     display: flex;
     flex-direction: column;
-    gap: 0.28rem;
-    padding-top: 0.25rem;
-    border-top: 1px solid rgba(51, 65, 85, 0.55);
+    gap: 0.3rem;
+    padding: 0.35rem 0.42rem;
+    border-radius: 6px;
+    background: rgba(11, 17, 32, 0.42);
+    border: 1px solid rgba(51, 65, 85, 0.45);
   }
 
   .char-hp-row {
@@ -689,7 +715,20 @@
   :global(.layout.light-theme) .char-hp-bar {
     background: #e2e8f0;
   }
-  :global(.layout.light-theme) .char-vitals,
+  :global(.layout.light-theme) .char-vitals {
+    background: rgba(226, 232, 240, 0.45);
+    border-color: #e2e8f0;
+  }
+  :global(.layout.light-theme) .char-card.defeated {
+    background: #f1f5f9;
+    border-color: rgba(239, 68, 68, 0.45);
+  }
+  :global(.layout.light-theme) .char-card.defeated .char-name {
+    color: #64748b;
+  }
+  :global(.layout.light-theme) .char-card.defeated .hp-label strong {
+    color: #dc2626;
+  }
   :global(.layout.light-theme) .char-abilities,
   :global(.layout.light-theme) .char-conditions {
     border-top-color: #e2e8f0;
