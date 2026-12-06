@@ -18,7 +18,9 @@
     onOpenSheet,
   }: Props = $props();
 
+  type RoleFilter = 'all' | 'party' | 'rivals';
   let searchQuery = $state('');
+  let roleFilter = $state<RoleFilter>('all');
 
   const ABILITIES = [
     { key: 'str', label: 'FUE' },
@@ -29,21 +31,34 @@
     { key: 'cha', label: 'CAR' },
   ] as const;
 
+  function isRivalToken(t: Token): boolean {
+    return t.layer === 'rivals' || t.layer === 'gm' || t.team === 'rivals';
+  }
+
+  function getRoleTag(t: Token): { label: string; cls: 'gm' | 'rival' | 'ally' | 'neutral' | 'pc' } {
+    if (t.layer === 'gm') return { label: 'DM', cls: 'gm' };
+    if (t.layer === 'rivals' || t.team === 'rivals') return { label: 'Rival', cls: 'rival' };
+    if (t.team === 'allies') return { label: 'Aliado', cls: 'ally' };
+    if (t.team === 'neutral') return { label: 'Neutral', cls: 'neutral' };
+    return { label: 'PJ', cls: 'pc' };
+  }
+
   const filteredTokens = $derived.by(() => {
     const q = searchQuery.trim().toLowerCase();
-    const list = q
-      ? tokens.filter((t) => {
-          const subtitle = formatSubtitle(t).toLowerCase();
-          return t.label.toLowerCase().includes(q) || subtitle.includes(q);
-        })
-      : tokens;
+    const list = tokens.filter((t) => {
+      if (roleFilter === 'party' && isRivalToken(t)) return false;
+      if (roleFilter === 'rivals' && !isRivalToken(t)) return false;
+      if (!q) return true;
+      const subtitle = formatSubtitle(t).toLowerCase();
+      return t.label.toLowerCase().includes(q) || subtitle.includes(q);
+    });
 
     // Prioritize active turn first, then players/tokens layer, then rivals/others alphabetically
     return [...list].sort((a, b) => {
       if (a.id === activeTurnId && b.id !== activeTurnId) return -1;
       if (b.id === activeTurnId && a.id !== activeTurnId) return 1;
-      const aIsPc = a.layer === 'tokens' ? 0 : 1;
-      const bIsPc = b.layer === 'tokens' ? 0 : 1;
+      const aIsPc = !isRivalToken(a) ? 0 : 1;
+      const bIsPc = !isRivalToken(b) ? 0 : 1;
       if (aIsPc !== bIsPc) return aIsPc - bIsPc;
       return a.label.localeCompare(b.label);
     });
@@ -107,16 +122,47 @@
 
 <div class="characters-panel">
   <div class="characters-toolbar">
-    <input
-      type="search"
-      class="characters-search"
-      placeholder="Buscar personaje o criatura..."
-      bind:value={searchQuery}
-      aria-label="Buscar personaje o criatura"
-    />
-    <span class="characters-count" title="Personajes y criaturas visibles en escena">
-      {filteredTokens.length}
-    </span>
+    <div class="search-row">
+      <input
+        type="search"
+        class="characters-search"
+        placeholder="Buscar personaje o criatura..."
+        bind:value={searchQuery}
+        aria-label="Buscar personaje o criatura"
+      />
+      <span class="characters-count" title="Personajes y criaturas visibles en escena">
+        {filteredTokens.length}
+      </span>
+    </div>
+    <div class="role-filter-row" role="group" aria-label="Filtrar por bando">
+      <button
+        type="button"
+        class="role-filter-btn"
+        class:active={roleFilter === 'all'}
+        aria-pressed={roleFilter === 'all'}
+        onclick={() => (roleFilter = 'all')}
+      >
+        Todos ({tokens.length})
+      </button>
+      <button
+        type="button"
+        class="role-filter-btn"
+        class:active={roleFilter === 'party'}
+        aria-pressed={roleFilter === 'party'}
+        onclick={() => (roleFilter = 'party')}
+      >
+        Grupo
+      </button>
+      <button
+        type="button"
+        class="role-filter-btn"
+        class:active={roleFilter === 'rivals'}
+        aria-pressed={roleFilter === 'rivals'}
+        onclick={() => (roleFilter = 'rivals')}
+      >
+        Rivales
+      </button>
+    </div>
   </div>
 
   <div class="characters-list">
@@ -125,7 +171,7 @@
         {#if tokens.length === 0}
           No hay personajes ni criaturas en esta escena.
         {:else}
-          Sin coincidencias para "{searchQuery}".
+          Sin coincidencias para el filtro actual.
         {/if}
       </div>
     {:else}
@@ -135,6 +181,7 @@
         {@const isActiveTurn = token.id === activeTurnId}
         {@const isSelected = token.id === selectedTokenId}
         {@const isDefeated = token.hp <= 0}
+        {@const roleTag = getRoleTag(token)}
         {@const hasConditions =
           (token.conditions?.length ?? 0) > 0 || (token.timed_effects?.length ?? 0) > 0}
 
@@ -143,6 +190,8 @@
           class:active-turn={isActiveTurn}
           class:selected={isSelected}
           class:defeated={isDefeated}
+          class:role-rival={roleTag.cls === 'rival'}
+          class:role-ally={roleTag.cls === 'ally'}
         >
           <button
             type="button"
@@ -165,11 +214,7 @@
               <div class="char-identity">
                 <div class="char-name-row">
                   <strong class="char-name" title={token.label}>{token.label}</strong>
-                  {#if token.layer === 'gm'}
-                    <span class="char-badge gm">DM</span>
-                  {:else if token.layer === 'rivals'}
-                    <span class="char-badge rival">Rival</span>
-                  {/if}
+                  <span class={`char-badge ${roleTag.cls}`}>{roleTag.label}</span>
                   {#if isDefeated}
                     <span class="char-badge defeated-badge" title="Sin puntos de golpe">💀 0 PG</span>
                   {/if}
@@ -271,11 +316,44 @@
 
   .characters-toolbar {
     display: flex;
-    align-items: center;
-    gap: 0.45rem;
-    padding: 0.55rem 0.65rem;
+    flex-direction: column;
+    gap: 0.35rem;
+    padding: 0.5rem 0.6rem;
     border-bottom: 1px solid #1e293b;
     background: #0b1120;
+  }
+
+  .search-row {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+  }
+
+  .role-filter-row {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 0.25rem;
+  }
+
+  .role-filter-btn {
+    background: #0f172a;
+    border: 1px solid #243044;
+    color: #94a3b8;
+    border-radius: 5px;
+    padding: 0.18rem 0.35rem;
+    font-size: 0.7rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+  }
+  .role-filter-btn:hover {
+    color: #e2e8f0;
+    border-color: #334155;
+  }
+  .role-filter-btn.active {
+    background: #1d4ed8;
+    border-color: #3b82f6;
+    color: #ffffff;
   }
 
   .characters-search {
@@ -335,6 +413,12 @@
   .char-card:hover {
     border-color: #475569;
     background: #1b273d;
+  }
+  .char-card.role-rival {
+    border-left: 3px solid rgba(239, 68, 68, 0.45);
+  }
+  .char-card.role-ally {
+    border-left: 3px solid rgba(34, 197, 94, 0.45);
   }
   .char-card.active-turn {
     border-color: #22d3ee;
@@ -465,6 +549,18 @@
   .char-badge.rival {
     background: #7f1d1d;
     color: #fecaca;
+  }
+  .char-badge.ally {
+    background: #14532d;
+    color: #bbf7d0;
+  }
+  .char-badge.neutral {
+    background: #334155;
+    color: #cbd5e1;
+  }
+  .char-badge.pc {
+    background: #1e3a8a;
+    color: #bfdbfe;
   }
   .char-badge.defeated-badge {
     background: rgba(127, 29, 29, 0.85);
@@ -664,6 +760,16 @@
     background: #ffffff;
     border-color: #cbd5e1;
     color: #0f172a;
+  }
+  :global(.layout.light-theme) .role-filter-btn {
+    background: #ffffff;
+    border-color: #cbd5e1;
+    color: #475569;
+  }
+  :global(.layout.light-theme) .role-filter-btn.active {
+    background: #2563eb;
+    border-color: #1d4ed8;
+    color: #ffffff;
   }
   :global(.layout.light-theme) .characters-count {
     background: #e2e8f0;
