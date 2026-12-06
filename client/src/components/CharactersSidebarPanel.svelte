@@ -31,35 +31,43 @@
     { key: 'cha', label: 'CAR' },
   ] as const;
 
-  function isRivalToken(t: Token): boolean {
-    return t.layer === 'rivals' || t.layer === 'gm' || t.team === 'rivals';
+  type RoleClass = 'gm' | 'rival' | 'ally' | 'neutral' | 'pc';
+  interface RoleClassification {
+    label: string;
+    cls: RoleClass;
+    isRival: boolean;
   }
 
-  function getRoleTag(t: Token): { label: string; cls: 'gm' | 'rival' | 'ally' | 'neutral' | 'pc' } {
-    if (t.layer === 'gm') return { label: 'DM', cls: 'gm' };
-    if (t.layer === 'rivals' || t.team === 'rivals') return { label: 'Rival', cls: 'rival' };
-    if (t.team === 'allies') return { label: 'Aliado', cls: 'ally' };
-    if (t.team === 'neutral') return { label: 'Neutral', cls: 'neutral' };
-    return { label: 'PJ', cls: 'pc' };
+  function classifyTokenRole(t: Token): RoleClassification {
+    if (t.layer === 'gm') return { label: 'DM', cls: 'gm', isRival: false };
+    if (t.layer === 'rivals') return { label: 'Rival', cls: 'rival', isRival: true };
+    if (t.team === 'rivals') return { label: 'Rival', cls: 'rival', isRival: true };
+    if (t.team === 'allies') return { label: 'Aliado', cls: 'ally', isRival: false };
+    if (t.team === 'neutral') return { label: 'Neutral', cls: 'neutral', isRival: false };
+    return { label: 'PJ', cls: 'pc', isRival: false };
   }
+
+  const partyCount = $derived(tokens.filter((t) => !classifyTokenRole(t).isRival).length);
+  const rivalsCount = $derived(tokens.filter((t) => classifyTokenRole(t).isRival).length);
 
   const filteredTokens = $derived.by(() => {
     const q = searchQuery.trim().toLowerCase();
     const list = tokens.filter((t) => {
-      if (roleFilter === 'party' && isRivalToken(t)) return false;
-      if (roleFilter === 'rivals' && !isRivalToken(t)) return false;
+      const role = classifyTokenRole(t);
+      if (roleFilter === 'party' && role.isRival) return false;
+      if (roleFilter === 'rivals' && !role.isRival) return false;
       if (!q) return true;
       const subtitle = formatSubtitle(t).toLowerCase();
       return t.label.toLowerCase().includes(q) || subtitle.includes(q);
     });
 
-    // Prioritize active turn first, then players/tokens layer, then rivals/others alphabetically
+    // Prioritize active turn first, then non-rivals (PJ/Aliado/Neutral/DM), then rivals alphabetically
     return [...list].sort((a, b) => {
       if (a.id === activeTurnId && b.id !== activeTurnId) return -1;
       if (b.id === activeTurnId && a.id !== activeTurnId) return 1;
-      const aIsPc = !isRivalToken(a) ? 0 : 1;
-      const bIsPc = !isRivalToken(b) ? 0 : 1;
-      if (aIsPc !== bIsPc) return aIsPc - bIsPc;
+      const aRank = classifyTokenRole(a).isRival ? 1 : 0;
+      const bRank = classifyTokenRole(b).isRival ? 1 : 0;
+      if (aRank !== bRank) return aRank - bRank;
       return a.label.localeCompare(b.label);
     });
   });
@@ -151,7 +159,7 @@
         aria-pressed={roleFilter === 'party'}
         onclick={() => (roleFilter = 'party')}
       >
-        Grupo
+        Grupo ({partyCount})
       </button>
       <button
         type="button"
@@ -160,7 +168,7 @@
         aria-pressed={roleFilter === 'rivals'}
         onclick={() => (roleFilter = 'rivals')}
       >
-        Rivales
+        Rivales ({rivalsCount})
       </button>
     </div>
   </div>
@@ -181,7 +189,7 @@
         {@const isActiveTurn = token.id === activeTurnId}
         {@const isSelected = token.id === selectedTokenId}
         {@const isDefeated = token.hp <= 0}
-        {@const roleTag = getRoleTag(token)}
+        {@const roleTag = classifyTokenRole(token)}
         {@const hasConditions =
           (token.conditions?.length ?? 0) > 0 || (token.timed_effects?.length ?? 0) > 0}
 
