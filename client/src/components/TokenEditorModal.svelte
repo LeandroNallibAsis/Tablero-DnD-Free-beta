@@ -16,7 +16,7 @@
     roomUsers: RoomUser[];
     onClose: () => void;
     onSave: (fields: Record<string, unknown>) => void;
-    onOpenMiniaturesGallery?: () => void;
+    onOpenMiniaturesGallery?: (tokenId: string) => void;
   }
 
   let {
@@ -470,8 +470,9 @@
                     type="button"
                     class="btn-accent"
                     onclick={() => {
+                      const targetId = token.id;
+                      onOpenMiniaturesGallery(targetId);
                       onClose();
-                      onOpenMiniaturesGallery();
                     }}
                   >
                     🧙 Elegir miniatura 3D de la Galería

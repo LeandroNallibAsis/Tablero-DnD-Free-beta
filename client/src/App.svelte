@@ -3941,8 +3941,9 @@
     onClose={() => (editingTokenId = null)}
     onSave={(fields) =>
       socket.send({ type: 'update_token', id: editingToken.id, ...fields } as never)}
-    onOpenMiniaturesGallery={() => {
-      miniatureTargetTokenId = editingToken.id;
+    onOpenMiniaturesGallery={(targetId) => {
+      miniatureTargetTokenId = targetId;
+      editingTokenId = null;
       showMiniaturesGallery = true;
     }}
   />
