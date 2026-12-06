@@ -3,6 +3,7 @@
   import {
     LAYER_MENU_ORDER,
     type AssetFolder,
+    type AssetItem,
     type RoomUser,
     type Token,
     type TokenLayer,
@@ -59,6 +60,9 @@
   let libSavedMsg = $state('');
   let libError = $state(false);
   let libSaving = $state(false);
+  let savedAssetId = $state<string | null>(null);
+  let savedAssetUrl = $state<string | null>(null);
+  let savedAssetSignature = $state<string | null>(null);
   let fileInputEl = $state<HTMLInputElement | null>(null);
 
   const TEAM_LABELS: Record<string, string> = {
@@ -94,12 +98,50 @@
     owner = token.owner ?? '';
 
     try {
-      const res = await fetch(`${getApiBase()}/api/asset-folders`);
-      if (res.ok) folders = (await res.json()) as AssetFolder[];
+      const [foldersRes, assetsRes] = await Promise.all([
+        fetch(`${getApiBase()}/api/asset-folders`),
+        avatar ? fetch(`${getApiBase()}/api/assets`) : Promise.resolve(null),
+      ]);
+      if (foldersRes.ok) folders = (await foldersRes.json()) as AssetFolder[];
+      if (assetsRes && assetsRes.ok && avatar) {
+        const assets = (await assetsRes.json()) as AssetItem[];
+        const existing = assets.find((a) => a.category === 'token' && a.url === avatar);
+        if (existing) {
+          savedAssetId = existing.id;
+          savedAssetUrl = existing.url;
+          savedAssetSignature = buildAssetSignature(
+            existing.name,
+            existing.url,
+            existing.folder ?? 'General',
+            existing.visibility ?? 'private',
+            existing.tags ?? []
+          );
+        }
+      }
     } catch {
-      // ignorar si no hay carpetas personalizadas
+      // ignorar si no hay carpetas o recursos personalizados
     }
   });
+
+  function buildAssetSignature(
+    name: string,
+    url: string,
+    folder: string,
+    visibility: string,
+    tags: string[]
+  ): string {
+    return JSON.stringify({ name, url, folder, visibility, tags });
+  }
+
+  function updateAvatar(nextAvatar: string | null) {
+    avatar = nextAvatar;
+    if (nextAvatar !== savedAssetUrl) {
+      savedAssetId = null;
+      savedAssetSignature = null;
+      libSavedMsg = '';
+      libError = false;
+    }
+  }
 
   function getInitials(name: string): string {
     const clean = name.trim();
@@ -132,7 +174,7 @@
         const ctx = canvas.getContext('2d');
         if (ctx) {
           ctx.drawImage(img, 0, 0, width, height);
-          avatar = canvas.toDataURL('image/webp', 0.85);
+          updateAvatar(canvas.toDataURL('image/webp', 0.85));
         }
       };
       img.src = reader.result;
@@ -174,30 +216,48 @@
       }
       return;
     }
-    libSaving = true;
-    libError = false;
-    libSavedMsg = '';
+
+    const effectiveName = label.trim() || token.label;
+    const effectiveFolder = libFolder || 'General';
     const tags = libTags
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
+    const sig = buildAssetSignature(effectiveName, avatar, effectiveFolder, libVisibility, tags);
+    const isSameUrl = savedAssetId !== null && savedAssetUrl === avatar;
+
+    if (isSameUrl && savedAssetSignature === sig) {
+      libError = false;
+      libSavedMsg = '✓ Este retrato ya está guardado en la Biblioteca.';
+      return;
+    }
+
+    libSaving = true;
+    libError = false;
+    libSavedMsg = '';
     try {
       const res = await fetch(`${getApiBase()}/api/assets`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          id: '',
-          name: label.trim() || token.label,
+          id: isSameUrl && savedAssetId ? savedAssetId : '',
+          name: effectiveName,
           category: 'token',
           url: avatar,
-          folder: libFolder || 'General',
+          folder: effectiveFolder,
           visibility: libVisibility,
           tags,
           created_at: 0,
         }),
       });
       if (!res.ok) throw new Error('Error al guardar');
-      libSavedMsg = '✓ Retrato guardado en la Biblioteca.';
+      const saved = (await res.json()) as AssetItem;
+      savedAssetId = saved.id;
+      savedAssetUrl = saved.url;
+      savedAssetSignature = sig;
+      libSavedMsg = isSameUrl
+        ? '✓ Retrato actualizado en la Biblioteca.'
+        : '✓ Retrato guardado en la Biblioteca.';
     } catch {
       libError = true;
       libSavedMsg = 'No se pudo guardar el retrato en la Biblioteca.';
@@ -422,7 +482,7 @@
                   type="text"
                   placeholder="URL de imagen o dataURL..."
                   value={avatar ?? ''}
-                  oninput={(e) => (avatar = (e.currentTarget as HTMLInputElement).value || null)}
+                  oninput={(e) => updateAvatar((e.currentTarget as HTMLInputElement).value || null)}
                 />
                 <input
                   bind:this={fileInputEl}
@@ -433,7 +493,7 @@
                 />
                 <button type="button" onclick={() => fileInputEl?.click()}>📂 Subir</button>
                 {#if avatar}
-                  <button type="button" class="btn-danger-ghost" onclick={() => (avatar = null)}>
+                  <button type="button" class="btn-danger-ghost" onclick={() => updateAvatar(null)}>
                     Quitar
                   </button>
                 {/if}
@@ -622,7 +682,11 @@
                 disabled={!avatar || libSaving}
                 onclick={saveToLibrary}
               >
-                {libSaving ? 'Guardando...' : '💾 Guardar retrato en Biblioteca'}
+                {libSaving
+                  ? 'Guardando...'
+                  : savedAssetId && savedAssetUrl === avatar
+                    ? '💾 Actualizar en Biblioteca'
+                    : '💾 Guardar retrato en Biblioteca'}
               </button>
               {#if !avatar}
                 <small class="field-hint">Asigna primero un avatar en Apariencia 2D/3D.</small>
