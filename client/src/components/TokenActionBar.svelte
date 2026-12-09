@@ -77,9 +77,13 @@
     { key: 'CHA', label: 'Carisma', short: 'CAR' },
   ];
 
+  const tokenId = $derived(token.id);
+  let actionFolderFilter = $state('__all__');
+
   $effect(() => {
-    void token.id;
+    void tokenId;
     skillFilter = '';
+    actionFolderFilter = '__all__';
   });
 
   const sheet = $derived(token.sheet);
@@ -107,7 +111,6 @@
     }
     return [...set];
   });
-  let actionFolderFilter = $state('__all__');
   const filteredActions = $derived(
     actionFolderFilter === '__all__'
       ? actions
@@ -603,6 +606,7 @@
                   title="Equipo (comparte visión de niebla)"
                 >
                   <option value="players">Equipo: Personajes</option>
+                  <option value="allies">Equipo: Aliados</option>
                   <option value="rivals">Equipo: Rivales</option>
                   <option value="neutral">Equipo: Neutral</option>
                 </select>
@@ -617,6 +621,7 @@
                 >
                   <option value="standee">3D: Miniatura vertical</option>
                   <option value="flat">3D: Ficha plana en suelo</option>
+                  <option value="model3d">3D: Miniatura 3D de Galería</option>
                 </select>
                 <select
                   class="hud-select"
@@ -863,11 +868,15 @@
     z-index: 25;
     width: max-content;
     max-width: calc(100% - 1.5rem);
+    max-height: calc(100% - 1.3rem);
   }
 
   .hud-drawer {
     width: min(860px, calc(100vw - 2rem));
+    max-width: 100%;
     max-height: 46vh;
+    flex: 0 1 auto;
+    min-height: 0;
     background: rgba(15, 23, 42, 0.96);
     border: 1px solid #334155;
     border-radius: 12px;
@@ -879,6 +888,7 @@
   }
 
   .drawer-head {
+    flex-shrink: 0;
     display: flex;
     justify-content: space-between;
     align-items: center;
@@ -902,6 +912,8 @@
   }
 
   .drawer-body {
+    flex: 1 1 auto;
+    min-height: 0;
     padding: 0.65rem 0.75rem;
     overflow-y: auto;
     display: flex;
@@ -1276,6 +1288,7 @@
   }
 
   .token-hud {
+    flex-shrink: 0;
     background: rgba(11, 18, 32, 0.95);
     border: 1px solid #293548;
     border-radius: 12px;
@@ -1666,7 +1679,8 @@
     color: #0f172a;
   }
   :global(.layout.light-theme) .action-name,
-  :global(.layout.light-theme) .ab-score {
+  :global(.layout.light-theme) .ab-score,
+  :global(.layout.light-theme) .hud-inline-check {
     color: #0f172a;
   }
   :global(.layout.light-theme) .skill-search,
@@ -1692,6 +1706,7 @@
     .token-action-wrapper {
       width: calc(100% - 0.8rem);
       max-width: calc(100% - 0.8rem);
+      max-height: calc(100% - 0.8rem);
       bottom: 0.4rem;
     }
     .token-hud {

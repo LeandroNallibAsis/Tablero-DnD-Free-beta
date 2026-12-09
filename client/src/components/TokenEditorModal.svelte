@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import {
     LAYER_MENU_ORDER,
     type AssetFolder,
@@ -63,6 +63,12 @@
   let savedAssetId = $state<string | null>(null);
   let savedAssetUrl = $state<string | null>(null);
   let savedAssetSignature = $state<string | null>(null);
+  let savedAssetCreatedAt = $state(0);
+  let libMetadataDirty = false;
+  let knownTokenAssets: AssetItem[] = [];
+  let assetsLoaded = false;
+  let avatarLookupTimer: ReturnType<typeof setTimeout> | null = null;
+  let avatarLookupSeq = 0;
   let fileInputEl = $state<HTMLInputElement | null>(null);
 
   const TEAM_LABELS: Record<string, string> = {
@@ -98,30 +104,83 @@
     owner = token.owner ?? '';
 
     try {
-      const [foldersRes, assetsRes] = await Promise.all([
+      const [foldersRes, assets] = await Promise.all([
         fetch(`${getApiBase()}/api/asset-folders`),
-        avatar ? fetch(`${getApiBase()}/api/assets`) : Promise.resolve(null),
+        fetchTokenAssets(),
       ]);
       if (foldersRes.ok) folders = (await foldersRes.json()) as AssetFolder[];
-      if (assetsRes && assetsRes.ok && avatar) {
-        const assets = (await assetsRes.json()) as AssetItem[];
-        const existing = assets.find((a) => a.category === 'token' && a.url === avatar);
-        if (existing) {
-          savedAssetId = existing.id;
-          savedAssetUrl = existing.url;
-          savedAssetSignature = buildAssetSignature(
-            existing.name,
-            existing.url,
-            existing.folder ?? 'General',
-            existing.visibility ?? 'private',
-            existing.tags ?? []
-          );
-        }
+      const existing = findTokenAssetByUrl(assets, avatar);
+      if (existing) {
+        applyExistingAsset(existing, libMetadataDirty);
       }
     } catch {
       // ignorar si no hay carpetas o recursos personalizados
     }
   });
+
+  onDestroy(() => {
+    if (avatarLookupTimer) {
+      clearTimeout(avatarLookupTimer);
+      avatarLookupTimer = null;
+    }
+  });
+
+  function findTokenAssetByUrl(assets: AssetItem[], url: string | null): AssetItem | undefined {
+    const clean = url?.trim();
+    if (!clean) return undefined;
+    return assets.find((a) => a.category === 'token' && (a.url === url || a.url.trim() === clean));
+  }
+
+  async function fetchTokenAssets(): Promise<AssetItem[]> {
+    const res = await fetch(`${getApiBase()}/api/assets`);
+    if (!res.ok) return knownTokenAssets;
+    const assets = (await res.json()) as AssetItem[];
+    knownTokenAssets = assets.filter((a) => a.category === 'token');
+    assetsLoaded = true;
+    return knownTokenAssets;
+  }
+
+  function upsertKnownAsset(saved: AssetItem) {
+    if (saved.category !== 'token') return;
+    const idx = knownTokenAssets.findIndex((a) => a.id === saved.id);
+    if (idx >= 0) {
+      knownTokenAssets[idx] = saved;
+    } else {
+      knownTokenAssets = [...knownTokenAssets, saved];
+    }
+  }
+
+  function applyExistingAsset(existing: AssetItem, preserveUserEdits = false) {
+    const folderVal = existing.folder?.trim() || 'General';
+    const visibilityVal: 'private' | 'public' =
+      existing.visibility === 'public' ? 'public' : 'private';
+    const tagsList = (existing.tags ?? []).map((t) => t.trim()).filter(Boolean);
+
+    savedAssetId = existing.id;
+    savedAssetUrl = existing.url;
+    savedAssetCreatedAt = existing.created_at ?? 0;
+    savedAssetSignature = buildAssetSignature(
+      existing.name,
+      existing.url,
+      folderVal,
+      visibilityVal,
+      tagsList
+    );
+
+    if (!preserveUserEdits) {
+      libFolder = folderVal;
+      libVisibility = visibilityVal;
+      libTags = tagsList.join(', ');
+      libMetadataDirty = false;
+    }
+  }
+
+  function clearSavedAsset() {
+    savedAssetId = null;
+    savedAssetUrl = null;
+    savedAssetSignature = null;
+    savedAssetCreatedAt = 0;
+  }
 
   function buildAssetSignature(
     name: string,
@@ -135,11 +194,55 @@
 
   function updateAvatar(nextAvatar: string | null) {
     avatar = nextAvatar;
-    if (nextAvatar !== savedAssetUrl) {
-      savedAssetId = null;
-      savedAssetSignature = null;
-      libSavedMsg = '';
-      libError = false;
+    libSavedMsg = '';
+    libError = false;
+
+    if (avatarLookupTimer) {
+      clearTimeout(avatarLookupTimer);
+      avatarLookupTimer = null;
+    }
+    const seq = ++avatarLookupSeq;
+
+    if (!nextAvatar || !nextAvatar.trim()) {
+      clearSavedAsset();
+      return;
+    }
+
+    if (savedAssetId !== null && savedAssetUrl === nextAvatar) {
+      return;
+    }
+
+    const cachedMatch = findTokenAssetByUrl(knownTokenAssets, nextAvatar);
+    if (cachedMatch) {
+      applyExistingAsset(cachedMatch, false);
+    } else {
+      clearSavedAsset();
+    }
+
+    const runLookup = async () => {
+      try {
+        const list = await fetchTokenAssets();
+        if (seq !== avatarLookupSeq || avatar !== nextAvatar) return;
+        const match = findTokenAssetByUrl(list, nextAvatar);
+        if (match) {
+          if (savedAssetId !== match.id || savedAssetUrl !== match.url) {
+            applyExistingAsset(match, libMetadataDirty);
+          }
+        } else if (savedAssetId !== null || savedAssetUrl !== null) {
+          clearSavedAsset();
+        }
+      } catch {
+        // ignorar si falla la consulta de recursos
+      }
+    };
+
+    if (!assetsLoaded) {
+      void runLookup();
+    } else {
+      avatarLookupTimer = setTimeout(() => {
+        avatarLookupTimer = null;
+        void runLookup();
+      }, 180);
     }
   }
 
@@ -217,25 +320,38 @@
       return;
     }
 
-    const effectiveName = label.trim() || token.label;
-    const effectiveFolder = libFolder || 'General';
-    const tags = libTags
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    const sig = buildAssetSignature(effectiveName, avatar, effectiveFolder, libVisibility, tags);
-    const isSameUrl = savedAssetId !== null && savedAssetUrl === avatar;
-
-    if (isSameUrl && savedAssetSignature === sig) {
-      libError = false;
-      libSavedMsg = '✓ Este retrato ya está guardado en la Biblioteca.';
-      return;
+    if (avatarLookupTimer) {
+      clearTimeout(avatarLookupTimer);
+      avatarLookupTimer = null;
     }
 
     libSaving = true;
     libError = false;
     libSavedMsg = '';
     try {
+      if (savedAssetId === null || savedAssetUrl !== avatar) {
+        const list = await fetchTokenAssets();
+        const existing = findTokenAssetByUrl(list, avatar);
+        if (existing) {
+          applyExistingAsset(existing, libMetadataDirty);
+        }
+      }
+
+      const effectiveName = label.trim() || token.label;
+      const effectiveFolder = libFolder || 'General';
+      const tags = libTags
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const sig = buildAssetSignature(effectiveName, avatar, effectiveFolder, libVisibility, tags);
+      const isSameUrl = savedAssetId !== null && savedAssetUrl === avatar;
+
+      if (isSameUrl && savedAssetSignature === sig) {
+        libError = false;
+        libSavedMsg = '✓ Este retrato ya está guardado en la Biblioteca.';
+        return;
+      }
+
       const res = await fetch(`${getApiBase()}/api/assets`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -247,14 +363,13 @@
           folder: effectiveFolder,
           visibility: libVisibility,
           tags,
-          created_at: 0,
+          created_at: isSameUrl ? savedAssetCreatedAt : 0,
         }),
       });
       if (!res.ok) throw new Error('Error al guardar');
       const saved = (await res.json()) as AssetItem;
-      savedAssetId = saved.id;
-      savedAssetUrl = saved.url;
-      savedAssetSignature = sig;
+      upsertKnownAsset(saved);
+      applyExistingAsset(saved, false);
       libSavedMsg = isSameUrl
         ? '✓ Retrato actualizado en la Biblioteca.'
         : '✓ Retrato guardado en la Biblioteca.';
@@ -657,23 +772,31 @@
           <div class="grid2">
             <label class="field">
               <span>Carpeta</span>
-              <select bind:value={libFolder}>
+              <select bind:value={libFolder} onchange={() => (libMetadataDirty = true)}>
                 <option value="General">General</option>
                 {#each folders as f (f.id)}
                   <option value={f.name}>{f.name}</option>
                 {/each}
+                {#if libFolder && libFolder !== 'General' && !folders.some((f) => f.name === libFolder)}
+                  <option value={libFolder}>{libFolder}</option>
+                {/if}
               </select>
             </label>
             <label class="field">
               <span>Visibilidad</span>
-              <select bind:value={libVisibility}>
+              <select bind:value={libVisibility} onchange={() => (libMetadataDirty = true)}>
                 <option value="private">🔒 Privada</option>
                 <option value="public">🌐 Pública</option>
               </select>
             </label>
             <label class="field span2">
               <span>Etiquetas (separadas por coma)</span>
-              <input type="text" placeholder="héroe, pnj, guerrero" bind:value={libTags} />
+              <input
+                type="text"
+                placeholder="héroe, pnj, guerrero"
+                bind:value={libTags}
+                oninput={() => (libMetadataDirty = true)}
+              />
             </label>
             <div class="span2 row">
               <button
