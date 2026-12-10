@@ -22,6 +22,7 @@ import type {
   Wall,
   WeatherType,
 } from './protocol';
+import type { ConnectionStatus } from './ws';
 
 export interface SessionChatEntry {
   sender: string;
@@ -82,15 +83,33 @@ export function createInitialSystemMessages(): SessionChatEntry[] {
   ];
 }
 
+/**
+ * Returns true while a connection is connecting or open and has not yet
+ * processed the initial `welcome` snapshot for the active campaign.
+ * Returns false on `disconnected` (close/error/reject) or once `campaignReady` is true.
+ */
+export function isCampaignLoading(status: ConnectionStatus, campaignReady: boolean): boolean {
+  return !campaignReady && (status === 'connecting' || status === 'connected');
+}
+
+/**
+ * State reset when leaving or switching a campaign:
+ * - Group A (Campaign / Room state): tokens, map, grid, scenes, handouts, pins, walls, fog,
+ *   combat, chat, audioState, roomUsers, privileges (`isGm`, `gmSecret`, `viewAsPlayer`, `campaignReady`).
+ * - Group C (Ephemeral UI state): active tool, selections, drafts/forms (`newToken*`, `newMacro*`,
+ *   `awardXp*`, `pin*`), open drawers/menus and dialogs (`showHelp`, `showBestiary`, etc.).
+ * - Group B (Global user preferences — preserved outside this object): `userName`, `lightTheme`,
+ *   `graphicsQuality`, `audioVolume`, `audioMuted`, `macros`, `sidebarCollapsed`, `compendium`,
+ *   `view3D`, `tiltDeg`, `yawDeg`, `standees3D`.
+ */
 export interface CleanCampaignSessionState {
-  // Privileges & connection metadata
+  // Group A: Privileges, connection & campaign/room data
   isGm: boolean;
   gmSecret: string;
   viewAsPlayer: boolean;
   secretRoll: boolean;
   campaignReady: boolean;
   latencyMs: number | null;
-  // Board & scene data
   tokens: Token[];
   mapUrl: string | null;
   mapInput: string;
@@ -122,18 +141,16 @@ export interface CleanCampaignSessionState {
   ambientLight: AmbientLight;
   ambience: AmbientSettings;
   showMovementTrail: boolean;
-  // Combat & turn timer
   round: number;
   activeTurnId: string | null;
   turnTimerLimit: number;
   turnTimerLeft: number;
   turnTimerPaused: boolean;
   lastTimerTurnKey: string;
-  // Chat & audio
   chatInput: string;
   messages: SessionChatEntry[];
   audioState: AudioState;
-  // Tools, selections, ephemeral inputs & dialogs
+  // Group C: Ephemeral UI tools, selections, forms & modals
   tool: 'select';
   pinTemplates: boolean;
   drawLayer: TokenLayer;
@@ -151,9 +168,19 @@ export interface CleanCampaignSessionState {
   pinVisiblePlayers: boolean;
   activePinPopup: MapPin | null;
   mapSizeDialog: { url: string; w: number; h: number; isNew: boolean } | null;
+  awardXpAmount: number;
   awardXpReason: string;
+  newMacroName: string;
+  newMacroCmd: string;
+  newTokenLabel: string;
+  newTokenColor: string;
+  newTokenSize: number;
+  newTokenLayer: TokenLayer;
+  newTokenHp: number;
+  newTokenAc: number;
   newTokenAvatar: string | null;
   openMenu: null;
+  showHelp: boolean;
   showBestiary: boolean;
   showCharCreator: boolean;
   showJournal: boolean;
@@ -234,9 +261,19 @@ export function createCleanCampaignSessionState(roomId: string): CleanCampaignSe
     pinVisiblePlayers: true,
     activePinPopup: null,
     mapSizeDialog: null,
+    awardXpAmount: 100,
     awardXpReason: '',
+    newMacroName: '',
+    newMacroCmd: '',
+    newTokenLabel: 'Orco',
+    newTokenColor: '#22c55e',
+    newTokenSize: 1,
+    newTokenLayer: 'tokens',
+    newTokenHp: 15,
+    newTokenAc: 13,
     newTokenAvatar: null,
     openMenu: null,
+    showHelp: false,
     showBestiary: false,
     showCharCreator: false,
     showJournal: false,

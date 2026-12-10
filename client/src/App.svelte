@@ -28,6 +28,7 @@
     createCleanCampaignSessionState,
     createDefaultCampaignInfo,
     createInitialSystemMessages,
+    isCampaignLoading,
   } from './lib/campaignSession';
   import type { MiniatureSpec } from './lib/models3d/miniaturesCatalog';
   import { sanitizeMediaUrl } from './lib/security';
@@ -376,6 +377,7 @@
   );
 
   const effectiveIsGm = $derived(isGm && !viewAsPlayer);
+  const showCampaignLoading = $derived(isCampaignLoading(status, campaignReady));
 
   const activeLayerMeta = $derived(
     LAYER_MENU_ORDER.find((l) => l.id === activeLayer) ?? LAYER_MENU_ORDER[2]
@@ -412,6 +414,7 @@
       status = nextStatus;
       if (nextStatus === 'disconnected') {
         latencyMs = null;
+        campaignReady = false;
       }
     },
     onLatency: (ms) => {
@@ -757,9 +760,19 @@
     pinVisiblePlayers = clean.pinVisiblePlayers;
     activePinPopup = clean.activePinPopup;
     mapSizeDialog = clean.mapSizeDialog;
+    awardXpAmount = clean.awardXpAmount;
     awardXpReason = clean.awardXpReason;
+    newMacroName = clean.newMacroName;
+    newMacroCmd = clean.newMacroCmd;
+    newTokenLabel = clean.newTokenLabel;
+    newTokenColor = clean.newTokenColor;
+    newTokenSize = clean.newTokenSize;
+    newTokenLayer = clean.newTokenLayer;
+    newTokenHp = clean.newTokenHp;
+    newTokenAc = clean.newTokenAc;
     newTokenAvatar = clean.newTokenAvatar;
     openMenu = clean.openMenu;
+    showHelp = clean.showHelp;
     showBestiary = clean.showBestiary;
     showCharCreator = clean.showCharCreator;
     showJournal = clean.showJournal;
@@ -3347,7 +3360,7 @@
 
   <main class="workspace">
     <section class="board-pane">
-      {#if !campaignReady && status === 'connecting'}
+      {#if showCampaignLoading}
         <div class="board-loading" role="status" aria-live="polite">
           <span>Conectando y cargando la campaña...</span>
         </div>

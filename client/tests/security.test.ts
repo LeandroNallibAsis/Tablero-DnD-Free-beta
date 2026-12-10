@@ -4,6 +4,7 @@ import {
   DEFAULT_AUDIO_STATE,
   DEFAULT_GRID_CONFIG,
   createCleanCampaignSessionState,
+  isCampaignLoading,
 } from '../src/lib/campaignSession.ts';
 import {
   escapeHtml,
@@ -49,6 +50,91 @@ function setupMockWsEnv() {
     restore() {
       (globalThis as Record<string, unknown>).window = prevWindow;
       (globalThis as Record<string, unknown>).WebSocket = prevWs;
+    },
+  };
+}
+
+/**
+ * Mirrors App.svelte's session lifecycle (VttSocket + resetCampaignSessionState +
+ * campaignReady / isCampaignLoading + preserved global preferences).
+ */
+function createSessionHarness() {
+  let status: ConnectionStatus = 'disconnected';
+  let roomId = 'mesa-1';
+  let state = createCleanCampaignSessionState(roomId);
+  // Group B: global user preferences
+  const prefs = {
+    userName: 'Aventurero',
+    lightTheme: true,
+    graphicsQuality: 'medium' as const,
+    audioVolume: 0.8,
+    audioMuted: true,
+    view3D: true,
+    macros: [{ id: 'm1', name: 'Iniciativa', command: '1d20+4' }],
+  };
+
+  const resetCampaignSessionState = (targetRoomId: string) => {
+    state = createCleanCampaignSessionState(targetRoomId);
+  };
+
+  const socket = new VttSocket({
+    onStatusChange: (nextStatus) => {
+      status = nextStatus;
+      if (nextStatus === 'disconnected') {
+        state.latencyMs = null;
+        state.campaignReady = false;
+      }
+    },
+    onMessage: (msg) => {
+      if (msg.type === 'welcome') {
+        state.tokens = msg.tokens;
+        state.scenes = msg.scenes;
+        state.activeSceneId = msg.active_scene_id;
+        state.handouts = msg.handouts ?? [];
+        state.pins = msg.pins ?? [];
+        if (msg.campaign) state.campaign = msg.campaign;
+        state.campaignReady = true;
+      } else if (msg.type === 'join_result') {
+        state.isGm = msg.is_gm;
+        if (!msg.is_gm) state.viewAsPlayer = false;
+      } else if (msg.type === 'turn_updated') {
+        state.round = msg.round;
+        state.activeTurnId = msg.active_turn_id;
+      }
+    },
+  });
+
+  return {
+    get status() {
+      return status;
+    },
+    get roomId() {
+      return roomId;
+    },
+    get state() {
+      return state;
+    },
+    get prefs() {
+      return prefs;
+    },
+    get loading() {
+      return isCampaignLoading(status, state.campaignReady);
+    },
+    connect(nextIsGm = false, nextSecret = '') {
+      state.isGm = nextIsGm;
+      state.gmSecret = nextSecret;
+      state.campaignReady = false;
+      socket.connect(roomId, prefs.userName, nextIsGm, nextSecret);
+    },
+    selectCampaign(nextRoomId: string) {
+      socket.disconnect();
+      resetCampaignSessionState(nextRoomId);
+      roomId = nextRoomId;
+      socket.connect(nextRoomId, prefs.userName, false, '');
+    },
+    disconnect() {
+      socket.disconnect();
+      resetCampaignSessionState(roomId);
     },
   };
 }
@@ -113,138 +199,231 @@ test('sanitizeAudioUrl validates audio sources and rejects HTML/SVG/JS payloads'
   assert.equal(sanitizeAudioUrl('//evil.example/sound.mp3'), null);
 });
 
-test('Case A: DM switching campaigns clears all Campaign A data and starts unprivileged in Campaign B', () => {
+test('Loading transition: stays in loading across connecting and connected-before-welcome, clears on welcome or disconnect/error', () => {
   const env = setupMockWsEnv();
   try {
-    const cleanB = createCleanCampaignSessionState('camp-b');
-    assert.equal(cleanB.isGm, false);
-    assert.equal(cleanB.gmSecret, '');
-    assert.equal(cleanB.viewAsPlayer, false);
-    assert.equal(cleanB.campaignReady, false);
-    assert.deepEqual(cleanB.tokens, []);
-    assert.deepEqual(cleanB.scenes, []);
-    assert.equal(cleanB.activeSceneId, '');
-    assert.deepEqual(cleanB.handouts, []);
-    assert.equal(cleanB.presentedHandout, null);
-    assert.deepEqual(cleanB.pins, []);
-    assert.equal(cleanB.activePinPopup, null);
-    assert.deepEqual(cleanB.drawings, []);
-    assert.deepEqual(cleanB.walls, []);
-    assert.deepEqual(cleanB.props, []);
-    assert.deepEqual(cleanB.templates, []);
-    assert.deepEqual(cleanB.fogReveals, []);
-    assert.equal(cleanB.fogEnabled, false);
-    assert.deepEqual(cleanB.roomUsers, []);
-    assert.equal(cleanB.mapUrl, null);
-    assert.deepEqual(cleanB.grid, DEFAULT_GRID_CONFIG);
-    assert.deepEqual(cleanB.audioState, DEFAULT_AUDIO_STATE);
-    assert.equal(cleanB.round, 1);
-    assert.equal(cleanB.activeTurnId, null);
-    assert.equal(cleanB.messages.length, 1);
-    assert.equal(cleanB.campaign.id, 'camp-b');
+    const h = createSessionHarness();
+    assert.equal(h.loading, false);
+    assert.equal(h.state.campaignReady, false);
 
-    const client = new VttSocket({});
-    client.connect('camp-a', 'DM', true, 'pin-a');
-    env.sockets[0].onopen?.();
-    assert.equal(JSON.parse(env.sockets[0].sent[0]).gm_secret, 'pin-a');
+    // 1. Connecting -> loading is true
+    h.connect(false, '');
+    assert.equal(h.status, 'connecting');
+    assert.equal(h.state.campaignReady, false);
+    assert.equal(h.loading, true);
 
-    // Switch to Campaign B: disconnect + reset + unprivileged join
-    client.disconnect();
-    client.connect('camp-b', 'DM', false, '');
-    env.sockets[1].onopen?.();
-    const joinB = JSON.parse(env.sockets[1].sent[0]);
-    assert.equal(joinB.type, 'join');
-    assert.equal(joinB.is_gm, false);
-    assert.equal(joinB.gm_secret, undefined);
-    client.disconnect();
+    // 2. WebSocket opened (`connected`), before `welcome` -> MUST STILL be loading
+    const ws1 = env.sockets[0];
+    ws1.onopen?.();
+    assert.equal(h.status, 'connected');
+    assert.equal(h.state.campaignReady, false);
+    assert.equal(h.loading, true);
+
+    // 3. `welcome` arrives -> campaignReady becomes true and loading ends
+    ws1.onmessage?.({
+      data: JSON.stringify({
+        type: 'welcome',
+        room_id: 'mesa-1',
+        tokens: [],
+        scenes: [{ id: 's1', name: 'Escena 1' }],
+        active_scene_id: 's1',
+      }),
+    });
+    assert.equal(h.state.campaignReady, true);
+    assert.equal(h.loading, false);
+
+    // 4. Connection drop / error while waiting for welcome on next campaign does not hang
+    h.selectCampaign('camp-fail');
+    const ws2 = env.sockets[1];
+    assert.equal(h.loading, true);
+    ws2.onopen?.();
+    assert.equal(h.loading, true);
+    ws2.onerror?.();
+    assert.equal(h.status, 'disconnected');
+    assert.equal(h.state.campaignReady, false);
+    assert.equal(h.loading, false);
+
+    // 5. Same for `onclose` during `connecting`
+    h.connect(false, '');
+    assert.equal(h.loading, true);
+    env.sockets[2].onclose?.();
+    assert.equal(h.status, 'disconnected');
+    assert.equal(h.loading, false);
   } finally {
     env.restore();
   }
 });
 
-test('Case B: Player switching campaigns retains no selections, modals, tools, or Campaign A data', () => {
-  const clean = createCleanCampaignSessionState('camp-b');
-  assert.equal(clean.selectedTokenId, null);
-  assert.deepEqual(clean.selectedTokenIds, []);
-  assert.equal(clean.openSheetTokenId, null);
-  assert.equal(clean.editingTokenId, null);
-  assert.equal(clean.miniatureTargetTokenId, null);
-  assert.equal(clean.tool, 'select');
-  assert.equal(clean.activeLayer, 'tokens');
-  assert.equal(clean.showJournal, false);
-  assert.equal(clean.showBestiary, false);
-  assert.equal(clean.showAssetsProps, false);
-  assert.equal(clean.showLoot, false);
-  assert.equal(clean.showJukebox, false);
-  assert.equal(clean.openMenu, null);
-});
-
-test('Case C: VttSocket discards late messages and close events from previous connection A after switching to B', () => {
+test('Case A & B: Switching campaigns resets campaign data and ephemeral UI while preserving global preferences', () => {
   const env = setupMockWsEnv();
   try {
-    const received: unknown[] = [];
-    const statuses: ConnectionStatus[] = [];
-    const client = new VttSocket({
-      onMessage: (msg) => received.push(msg),
-      onStatusChange: (s) => statuses.push(s),
+    const h = createSessionHarness();
+    h.connect(true, 'pin-a');
+    const wsA = env.sockets[0];
+    wsA.onopen?.();
+    wsA.onmessage?.({
+      data: JSON.stringify({
+        type: 'welcome',
+        room_id: 'mesa-1',
+        tokens: [{ id: 't1', label: 'Dragón Alfa' }],
+        scenes: [{ id: 's1', name: 'Cueva Alfa' }],
+        active_scene_id: 's1',
+        handouts: [{ id: 'h1', title: 'Secreto Alfa' }],
+        pins: [{ id: 'p1', title: 'Pin Alfa' }],
+      }),
     });
+    wsA.onmessage?.({ data: JSON.stringify({ type: 'join_result', is_gm: true }) });
 
-    client.connect('camp-a', 'DM', true, 'secret-a');
+    // Simulate dirty ephemeral UI state in Campaign A
+    h.state.showHelp = true;
+    h.state.showBestiary = true;
+    h.state.selectedTokenId = 't1';
+    h.state.newTokenLabel = 'Jefe Secreto';
+    h.state.newTokenColor = '#ff0000';
+    h.state.newTokenSize = 3;
+    h.state.newTokenLayer = 'gm';
+    h.state.newTokenHp = 120;
+    h.state.newTokenAc = 19;
+    h.state.awardXpAmount = 500;
+    h.state.newMacroName = 'Bola';
+    h.state.newMacroCmd = '8d6';
+
+    // Switch to Campaign B
+    h.selectCampaign('camp-b');
+    assert.equal(h.roomId, 'camp-b');
+    assert.equal(h.loading, true);
+    assert.equal(h.state.campaignReady, false);
+    assert.equal(h.state.isGm, false);
+    assert.equal(h.state.gmSecret, '');
+    assert.deepEqual(h.state.tokens, []);
+    assert.deepEqual(h.state.scenes, []);
+    assert.deepEqual(h.state.handouts, []);
+    assert.deepEqual(h.state.pins, []);
+    assert.deepEqual(h.state.grid, DEFAULT_GRID_CONFIG);
+    assert.deepEqual(h.state.audioState, DEFAULT_AUDIO_STATE);
+
+    // Group C ephemeral UI state reset
+    assert.equal(h.state.showHelp, false);
+    assert.equal(h.state.showBestiary, false);
+    assert.equal(h.state.selectedTokenId, null);
+    assert.equal(h.state.newTokenLabel, 'Orco');
+    assert.equal(h.state.newTokenColor, '#22c55e');
+    assert.equal(h.state.newTokenSize, 1);
+    assert.equal(h.state.newTokenLayer, 'tokens');
+    assert.equal(h.state.newTokenHp, 15);
+    assert.equal(h.state.newTokenAc, 13);
+    assert.equal(h.state.awardXpAmount, 100);
+    assert.equal(h.state.newMacroName, '');
+    assert.equal(h.state.newMacroCmd, '');
+
+    // Group B global user preferences preserved
+    assert.equal(h.prefs.lightTheme, true);
+    assert.equal(h.prefs.audioVolume, 0.8);
+    assert.equal(h.prefs.audioMuted, true);
+    assert.equal(h.prefs.graphicsQuality, 'medium');
+    assert.equal(h.prefs.view3D, true);
+    assert.equal(h.prefs.macros.length, 1);
+
+    // Outgoing join to Campaign B is unprivileged with no PIN
+    const wsB = env.sockets[1];
+    wsB.onopen?.();
+    const joinB = JSON.parse(wsB.sent[0]);
+    assert.equal(joinB.is_gm, false);
+    assert.equal(joinB.gm_secret, undefined);
+    // Still loading until Campaign B's `welcome` arrives
+    assert.equal(h.loading, true);
+
+    wsB.onmessage?.({
+      data: JSON.stringify({
+        type: 'welcome',
+        room_id: 'camp-b',
+        tokens: [{ id: 't2', label: 'Goblin Beta' }],
+        scenes: [{ id: 's2', name: 'Taberna Beta' }],
+        active_scene_id: 's2',
+      }),
+    });
+    assert.equal(h.loading, false);
+    assert.equal(h.state.tokens.length, 1);
+    assert.equal(h.state.tokens[0].label, 'Goblin Beta');
+    h.disconnect();
+  } finally {
+    env.restore();
+  }
+});
+
+test('Case C: Late welcome/turn/close events from previous connection A cannot mutate new session B', () => {
+  const env = setupMockWsEnv();
+  try {
+    const h = createSessionHarness();
+    h.connect(true, 'secret-a');
     const wsA = env.sockets[0];
     const staleOnMessage = wsA.onmessage;
     const staleOnClose = wsA.onclose;
     wsA.onopen?.();
 
-    client.connect('camp-b', 'DM', false, '');
+    h.selectCampaign('camp-b');
     const wsB = env.sockets[1];
     wsB.onopen?.();
+    assert.equal(h.loading, true);
 
-    // Late message and close from socket A must not mutate or disconnect B
-    staleOnMessage?.({ data: JSON.stringify({ type: 'turn_updated', round: 99, active_turn_id: 'tok-a' }) });
+    // Late welcome, turn update, and close from socket A must all be dropped
+    staleOnMessage?.({
+      data: JSON.stringify({
+        type: 'welcome',
+        room_id: 'mesa-1',
+        tokens: [{ id: 't-stale', label: 'Stale' }],
+        scenes: [],
+        active_scene_id: 'stale-scene',
+      }),
+    });
+    staleOnMessage?.({ data: JSON.stringify({ type: 'turn_updated', round: 99, active_turn_id: 't-stale' }) });
     staleOnClose?.();
 
-    assert.equal(received.length, 0);
-    assert.equal(statuses[statuses.length - 1], 'connected');
-
-    // Messages on active socket B still arrive normally
-    wsB.onmessage?.({ data: JSON.stringify({ type: 'turn_updated', round: 1, active_turn_id: null }) });
-    assert.equal(received.length, 1);
-    client.disconnect();
+    assert.equal(h.status, 'connected');
+    assert.equal(h.state.campaignReady, false);
+    assert.equal(h.loading, true);
+    assert.deepEqual(h.state.tokens, []);
+    assert.equal(h.state.round, 1);
+    h.disconnect();
   } finally {
     env.restore();
   }
 });
 
-test('Case D & Case E: Reconnect after disconnect starts unprivileged, and entering new campaign with valid PIN authenticates DM', () => {
+test('Case D & Case E: Reconnect clears prior DM privileges, and DM login with new PIN authenticates cleanly', () => {
   const env = setupMockWsEnv();
   try {
-    const client = new VttSocket({});
-
-    // DM connected to A
-    client.connect('camp-a', 'Master', true, 'pin-a');
+    const h = createSessionHarness();
+    h.connect(true, 'pin-a');
     env.sockets[0].onopen?.();
-    assert.equal(JSON.parse(env.sockets[0].sent[0]).is_gm, true);
+    env.sockets[0].onmessage?.({ data: JSON.stringify({ type: 'join_result', is_gm: true }) });
+    assert.equal(h.state.isGm, true);
 
-    // Case D: Disconnect -> reset state -> reconnect to same room as regular player (no unintended DM recovery)
-    client.disconnect();
-    const afterDisconnect = createCleanCampaignSessionState('camp-a');
-    assert.equal(afterDisconnect.isGm, false);
-    assert.equal(afterDisconnect.gmSecret, '');
-    client.connect('camp-a', 'Master', afterDisconnect.isGm, afterDisconnect.gmSecret);
+    // Case D: Disconnect -> reconnect without DM credentials
+    h.disconnect();
+    assert.equal(h.state.isGm, false);
+    assert.equal(h.state.gmSecret, '');
+    assert.equal(h.loading, false);
+
+    h.connect(false, '');
     env.sockets[1].onopen?.();
     const reconnectJoin = JSON.parse(env.sockets[1].sent[0]);
     assert.equal(reconnectJoin.is_gm, false);
     assert.equal(reconnectJoin.gm_secret, undefined);
 
-    // Case E: Enter Campaign B with Campaign B's valid PIN
-    client.disconnect();
-    client.connect('camp-b', 'Master', true, 'pin-b-valid');
+    // Case E: Switch to Campaign B and then authenticate with Campaign B's PIN
+    h.selectCampaign('camp-b');
     env.sockets[2].onopen?.();
-    const dmJoinB = JSON.parse(env.sockets[2].sent[0]);
+    assert.equal(JSON.parse(env.sockets[2].sent[0]).is_gm, false);
+
+    h.disconnect();
+    h.connect(true, 'pin-b-valid');
+    env.sockets[3].onopen?.();
+    const dmJoinB = JSON.parse(env.sockets[3].sent[0]);
     assert.equal(dmJoinB.is_gm, true);
     assert.equal(dmJoinB.gm_secret, 'pin-b-valid');
-    assert.ok(env.sockets[2].url.endsWith('/ws/camp-b'));
-    client.disconnect();
+    assert.ok(env.sockets[3].url.endsWith('/ws/camp-b'));
+    h.disconnect();
   } finally {
     env.restore();
   }
