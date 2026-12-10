@@ -19,6 +19,7 @@ export function getApiBase(): string {
 export class VttSocket {
   private ws: WebSocket | null = null;
   private pingInterval: number | null = null;
+  private connectionSeq = 0;
   private callbacks: WsCallbacks;
 
   constructor(callbacks: WsCallbacks) {
@@ -27,6 +28,7 @@ export class VttSocket {
 
   connect(roomId: string, userName: string, isGm = false, gmSecret = '') {
     this.disconnect();
+    const seq = ++this.connectionSeq;
     this.callbacks.onStatusChange?.('connecting');
 
     const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
@@ -40,6 +42,7 @@ export class VttSocket {
     this.ws = ws;
 
     ws.onopen = () => {
+      if (seq !== this.connectionSeq || this.ws !== ws) return;
       this.callbacks.onStatusChange?.('connected');
       this.send({
         type: 'join',
@@ -52,6 +55,7 @@ export class VttSocket {
     };
 
     ws.onmessage = (event) => {
+      if (seq !== this.connectionSeq || this.ws !== ws) return;
       try {
         const data = JSON.parse(event.data) as ServerMessage;
         if (data.type === 'pong') {
@@ -66,11 +70,13 @@ export class VttSocket {
     };
 
     ws.onclose = () => {
+      if (seq !== this.connectionSeq || this.ws !== ws) return;
       this.cleanupTimer();
       this.callbacks.onStatusChange?.('disconnected');
     };
 
     ws.onerror = () => {
+      if (seq !== this.connectionSeq || this.ws !== ws) return;
       this.cleanupTimer();
       this.callbacks.onStatusChange?.('disconnected');
     };
@@ -94,8 +100,11 @@ export class VttSocket {
   }
 
   disconnect() {
+    this.connectionSeq += 1;
     this.cleanupTimer();
     if (this.ws) {
+      this.ws.onopen = null;
+      this.ws.onmessage = null;
       this.ws.onclose = null;
       this.ws.onerror = null;
       this.ws.close();

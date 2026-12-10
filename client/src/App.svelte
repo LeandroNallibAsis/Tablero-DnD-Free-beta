@@ -23,6 +23,7 @@
   import TokenEditorModal from './components/TokenEditorModal.svelte';
   import { VttAudioEngine } from './lib/audio';
   import type { MiniatureSpec } from './lib/models3d/miniaturesCatalog';
+  import { sanitizeMediaUrl } from './lib/security';
   import { VttSocket, getApiBase, type ConnectionStatus } from './lib/ws';
   import {
     DEFAULT_AMBIENCE,
@@ -432,8 +433,8 @@
       switch (msg.type) {
         case 'welcome':
           tokens = msg.tokens;
-          mapUrl = msg.map_url;
-          mapInput = msg.map_url ?? '';
+          mapUrl = sanitizeMediaUrl(msg.map_url);
+          mapInput = mapUrl ?? '';
           grid = msg.grid ?? { size: 50, offset_x: 0, offset_y: 0, alpha: 0.45 };
           round = msg.round;
           activeTurnId = msg.active_turn_id;
@@ -468,6 +469,9 @@
           break;
         case 'join_result':
           isGm = msg.is_gm;
+          if (!msg.is_gm) {
+            viewAsPlayer = false;
+          }
           if (msg.reason) {
             messages = [...messages, { sender: 'Permisos', text: msg.reason, system: true }];
           }
@@ -587,8 +591,8 @@
           activeTurnId = msg.active_turn_id;
           break;
         case 'map_updated':
-          mapUrl = msg.url;
-          mapInput = msg.url ?? '';
+          mapUrl = sanitizeMediaUrl(msg.url);
+          mapInput = mapUrl ?? '';
           break;
         case 'grid_updated':
           grid = msg.grid;
@@ -620,8 +624,8 @@
         case 'scene_switched':
           activeSceneId = msg.active_scene_id;
           tokens = msg.tokens;
-          mapUrl = msg.map_url;
-          mapInput = msg.map_url ?? '';
+          mapUrl = sanitizeMediaUrl(msg.map_url);
+          mapInput = mapUrl ?? '';
           grid = msg.grid ?? { size: 50, offset_x: 0, offset_y: 0, alpha: 0.45 };
           fogEnabled = msg.fog_enabled;
           fogExplorer = msg.fog_explorer ?? true;
@@ -692,6 +696,24 @@
     });
   }
 
+  function resetCampaignSessionState() {
+    gmSecret = '';
+    isGm = false;
+    viewAsPlayer = false;
+    secretRoll = false;
+    selectedTokenId = null;
+    selectedTokenIds = [];
+    editingTokenId = null;
+    openSheetTokenId = null;
+    miniatureTargetTokenId = null;
+    presentedHandout = null;
+    activePinPopup = null;
+    pendingTextPos = null;
+    pendingPinPos = null;
+    mapSizeDialog = null;
+    openMenu = null;
+  }
+
   function handleConnect() {
     if (!roomId.trim() || !userName.trim()) return;
     socket.connect(roomId.trim(), userName.trim(), isGm, gmSecret);
@@ -707,9 +729,11 @@
   }
 
   function handleSelectCampaign(nextRoomId: string) {
+    socket.disconnect();
+    resetCampaignSessionState();
     roomId = nextRoomId;
     if (userName.trim()) {
-      socket.connect(nextRoomId, userName.trim(), isGm, gmSecret);
+      socket.connect(nextRoomId, userName.trim(), false, '');
     }
   }
 
@@ -761,7 +785,7 @@
 
   function handleDisconnect() {
     socket.disconnect();
-    openMenu = null;
+    resetCampaignSessionState();
   }
 
   function handleSendChat(e: Event) {
@@ -1708,9 +1732,12 @@
   }
 
   function loadImageSize(url: string): Promise<{ w: number; h: number } | null> {
+    const safeUrl = sanitizeMediaUrl(url);
+    if (!safeUrl) return Promise.resolve(null);
     return new Promise((resolve) => {
       const img = new Image();
-      if (!url.startsWith('data:')) {
+      img.referrerPolicy = 'no-referrer';
+      if (!safeUrl.startsWith('data:')) {
         img.crossOrigin = 'anonymous';
       }
       img.onload = () => {
@@ -1720,16 +1747,29 @@
         });
       };
       img.onerror = () => resolve(null);
-      img.src = url;
+      img.src = safeUrl;
     });
   }
 
   async function handleSetMapUrl() {
     if (status !== 'connected') return;
-    const url = mapInput.trim() || null;
-    if (!url) {
+    const raw = mapInput.trim();
+    if (!raw) {
       socket.send({ type: 'set_map', url: null });
       handleGridUpdate({ map_cols: 0, map_rows: 0 });
+      openMenu = null;
+      return;
+    }
+    const url = sanitizeMediaUrl(raw);
+    if (!url) {
+      messages = [
+        ...messages,
+        {
+          sender: 'Seguridad',
+          text: 'URL de mapa rechazada. Usa https://, http://, ruta relativa o imagen raster data: (PNG/JPEG/WebP/GIF).',
+          system: true,
+        },
+      ];
       openMenu = null;
       return;
     }
@@ -2754,8 +2794,13 @@
                       onchange={handleNewTokenAvatarChange}
                     />
                     <div class="avatar-upload-row">
-                      {#if newTokenAvatar}
-                        <img src={newTokenAvatar} alt="Avatar" class="preview-avatar" />
+                      {#if sanitizeMediaUrl(newTokenAvatar)}
+                        <img
+                          src={sanitizeMediaUrl(newTokenAvatar)}
+                          alt="Avatar"
+                          class="preview-avatar"
+                          referrerpolicy="no-referrer"
+                        />
                       {/if}
                       <button
                         class="btn secondary full"
@@ -3766,8 +3811,13 @@
 
                   <div class="combat-info">
                     <div class="combat-name">
-                      {#if token.avatar}
-                        <img src={token.avatar} alt={token.label} class="mini-avatar" />
+                      {#if sanitizeMediaUrl(token.avatar)}
+                        <img
+                          src={sanitizeMediaUrl(token.avatar)}
+                          alt={token.label}
+                          class="mini-avatar"
+                          referrerpolicy="no-referrer"
+                        />
                       {:else}
                         <span class="mini-dot" style:background={token.color}></span>
                       {/if}
@@ -4160,9 +4210,13 @@
         </div>
         <button class="btn secondary" onclick={() => (presentedHandout = null)}>Cerrar</button>
       </div>
-      {#if presentedHandout.image_url}
+      {#if sanitizeMediaUrl(presentedHandout.image_url)}
         <div class="presented-img-wrap">
-          <img src={presentedHandout.image_url} alt={presentedHandout.title} />
+          <img
+            src={sanitizeMediaUrl(presentedHandout.image_url)}
+            alt={presentedHandout.title}
+            referrerpolicy="no-referrer"
+          />
         </div>
       {/if}
       {#if presentedHandout.content.trim()}
