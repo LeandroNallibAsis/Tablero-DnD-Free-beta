@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, onDestroy } from 'svelte';
   import { Application, Circle, Container, Graphics, Sprite, Text, Texture } from 'pixi.js';
+  import { sanitizeMediaUrl } from '../lib/security';
   import {
     LAYER_RENDER_ORDER,
     type AmbientLight,
@@ -1159,14 +1160,16 @@
         box.addChild(lightRing);
       }
 
-      if (p.image_url) {
+      const safePropUrl = sanitizeMediaUrl(p.image_url);
+      if (safePropUrl) {
         if (view3D) {
           const shadow = new Graphics();
           shadow.ellipse(4, h * 0.28, w * 0.48, h * 0.24).fill({ color: 0x020617, alpha: 0.45 });
           box.addChild(shadow);
         }
         const img = new Image();
-        if (!p.image_url.startsWith('data:')) img.crossOrigin = 'anonymous';
+        img.referrerPolicy = 'no-referrer';
+        if (!safePropUrl.startsWith('data:')) img.crossOrigin = 'anonymous';
         img.onload = () => {
           if (box.destroyed) return;
           const sprite = new Sprite(Texture.from(img));
@@ -1175,7 +1178,7 @@
           sprite.height = h;
           box.addChild(sprite);
         };
-        img.src = p.image_url;
+        img.src = safePropUrl;
       } else {
         if (view3D) {
           const shadow = new Graphics();
@@ -2048,8 +2051,9 @@
   }
 
   function syncMap(url: string | null) {
-    if (!mapLayer || url === loadedMapUrl) return;
-    loadedMapUrl = url;
+    const safeUrl = sanitizeMediaUrl(url);
+    if (!mapLayer || safeUrl === loadedMapUrl) return;
+    loadedMapUrl = safeUrl;
 
     if (currentMapSprite) {
       mapLayer.removeChild(currentMapSprite);
@@ -2057,14 +2061,15 @@
       currentMapSprite = null;
     }
 
-    if (!url) return;
+    if (!safeUrl) return;
 
     const img = new Image();
-    if (!url.startsWith('data:')) {
+    img.referrerPolicy = 'no-referrer';
+    if (!safeUrl.startsWith('data:')) {
       img.crossOrigin = 'anonymous';
     }
     img.onload = () => {
-      if (!mapLayer || loadedMapUrl !== url) return;
+      if (!mapLayer || loadedMapUrl !== safeUrl) return;
       const texture = Texture.from(img);
       const sprite = new Sprite(texture);
       sprite.x = 0;
@@ -2074,13 +2079,13 @@
       applyMapSize();
     };
     img.onerror = () => {
-      if (loadedMapUrl === url) {
+      if (loadedMapUrl === safeUrl) {
         onMapError?.(
           'No se pudo cargar la imagen del mapa (verifica la URL o si el servidor externo bloquea CORS; usar "Subir desde carpeta" siempre funciona).'
         );
       }
     };
-    img.src = url;
+    img.src = safeUrl;
   }
 
   function syncTokens(
@@ -2284,18 +2289,20 @@
   }
 
   function updateTokenAvatar(entry: TokenEntry, avatarUrl: string | null) {
-    if (entry.loadedAvatar === avatarUrl) return;
-    entry.loadedAvatar = avatarUrl;
+    const safeAvatarUrl = sanitizeMediaUrl(avatarUrl);
+    if (entry.loadedAvatar === safeAvatarUrl) return;
+    entry.loadedAvatar = safeAvatarUrl;
 
     entry.avatarContainer.removeChildren().forEach((c) => c.destroy());
-    if (!avatarUrl) return;
+    if (!safeAvatarUrl) return;
 
     const img = new Image();
-    if (!avatarUrl.startsWith('data:')) {
+    img.referrerPolicy = 'no-referrer';
+    if (!safeAvatarUrl.startsWith('data:')) {
       img.crossOrigin = 'anonymous';
     }
     img.onload = () => {
-      if (entry.loadedAvatar !== avatarUrl) return;
+      if (entry.loadedAvatar !== safeAvatarUrl) return;
       const texture = Texture.from(img);
       const sprite = new Sprite(texture);
       const diameter = entry.radius * 2;
@@ -2309,7 +2316,7 @@
 
       entry.avatarContainer.addChild(mask, sprite);
     };
-    img.src = avatarUrl;
+    img.src = safeAvatarUrl;
   }
 
   function createTokenSprite(token: Token): TokenEntry {

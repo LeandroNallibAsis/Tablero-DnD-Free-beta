@@ -4,6 +4,7 @@
   import { buildMiniatureMesh } from '../lib/models3d/miniaturesCatalog';
   import { buildSceneryMesh } from '../lib/models3d/sceneryCatalog';
   import { disposeGroupResources } from '../lib/models3d/thumbnailRenderer';
+  import { sanitizeMediaUrl } from '../lib/security';
   import {
     DEFAULT_AMBIENCE,
     type AmbientSettings,
@@ -243,12 +244,22 @@
     return spr;
   }
 
-  function getCachedTexture(url: string): THREE.Texture {
-    const found = avatarTexCache.get(url);
+  function getCachedTexture(url: string): THREE.Texture | null {
+    const safeUrl = sanitizeMediaUrl(url);
+    if (!safeUrl) return null;
+    const found = avatarTexCache.get(safeUrl);
     if (found) return found;
-    const tex = textureLoader.load(url);
+    const tex = new THREE.Texture();
     tex.colorSpace = THREE.SRGBColorSpace;
-    avatarTexCache.set(url, tex);
+    const img = new Image();
+    img.referrerPolicy = 'no-referrer';
+    if (!safeUrl.startsWith('data:')) img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      tex.image = img;
+      tex.needsUpdate = true;
+    };
+    img.src = safeUrl;
+    avatarTexCache.set(safeUrl, tex);
     return tex;
   }
 
@@ -303,24 +314,26 @@
   }
 
   function rebuildMap() {
-    if (!groundMesh || mapUrl === currentMapUrl) return;
-    currentMapUrl = mapUrl;
+    const safeMapUrl = sanitizeMediaUrl(mapUrl);
+    if (!groundMesh || safeMapUrl === currentMapUrl) return;
+    currentMapUrl = safeMapUrl;
     const mat = groundMesh.material as THREE.MeshStandardMaterial;
     if (loadedMapTex) {
       loadedMapTex.dispose();
       loadedMapTex = null;
     }
     loadedMapImg = null;
-    if (!mapUrl) {
+    if (!safeMapUrl) {
       mat.map = null;
       mat.color.set('#1e293b');
       mat.needsUpdate = true;
       return;
     }
     const img = new Image();
-    if (!mapUrl.startsWith('data:')) img.crossOrigin = 'anonymous';
+    img.referrerPolicy = 'no-referrer';
+    if (!safeMapUrl.startsWith('data:')) img.crossOrigin = 'anonymous';
     img.onload = () => {
-      if (!groundMesh || currentMapUrl !== mapUrl) return;
+      if (!groundMesh || currentMapUrl !== safeMapUrl) return;
       const tex = new THREE.Texture(img);
       tex.colorSpace = THREE.SRGBColorSpace;
       loadedMapImg = img;
@@ -330,7 +343,7 @@
       mat.color.set('#ffffff');
       mat.needsUpdate = true;
     };
-    img.src = mapUrl;
+    img.src = safeMapUrl;
   }
 
   function rebuildWalls() {
@@ -490,8 +503,9 @@
       let topY = 0.35;
 
       if (mode === 'flat' || !standees3D) {
-        const discMat = tok.avatar
-          ? new THREE.MeshStandardMaterial({ map: getCachedTexture(tok.avatar), roughness: 0.6 })
+        const flatTex = tok.avatar ? getCachedTexture(tok.avatar) : null;
+        const discMat = flatTex
+          ? new THREE.MeshStandardMaterial({ map: flatTex, roughness: 0.6 })
           : new THREE.MeshStandardMaterial({ color: tok.color, roughness: 0.6 });
         const disc = new THREE.Mesh(new THREE.CylinderGeometry(rad * 0.88, rad * 0.88, 0.03, 24), discMat);
         disc.position.y = 0.095;
@@ -512,9 +526,10 @@
         // Standee vertical con textura de avatar o color
         const standH = 1.15 * Math.max(0.85, tok.size || 1);
         const standW = rad * 1.5;
-        const standMat = tok.avatar
+        const standTex = tok.avatar ? getCachedTexture(tok.avatar) : null;
+        const standMat = standTex
           ? new THREE.MeshStandardMaterial({
-              map: getCachedTexture(tok.avatar),
+              map: standTex,
               transparent: true,
               side: THREE.DoubleSide,
               roughness: 0.55,

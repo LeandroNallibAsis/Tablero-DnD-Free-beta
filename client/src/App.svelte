@@ -22,7 +22,16 @@
   import TokenActionBar from './components/TokenActionBar.svelte';
   import TokenEditorModal from './components/TokenEditorModal.svelte';
   import { VttAudioEngine } from './lib/audio';
+  import {
+    DEFAULT_AUDIO_STATE,
+    DEFAULT_GRID_CONFIG,
+    createCleanCampaignSessionState,
+    createDefaultCampaignInfo,
+    createInitialSystemMessages,
+    isCampaignLoading,
+  } from './lib/campaignSession';
   import type { MiniatureSpec } from './lib/models3d/miniaturesCatalog';
+  import { sanitizeMediaUrl } from './lib/security';
   import { VttSocket, getApiBase, type ConnectionStatus } from './lib/ws';
   import {
     DEFAULT_AMBIENCE,
@@ -142,24 +151,17 @@
   }
 
   let roomId = $state('mesa-1');
+  let lastConnectedRoomId = $state<string | null>(null);
   let userName = $state('Aventurero');
   let isGm = $state(false);
   let gmSecret = $state('');
+  let campaignReady = $state(false);
   let status = $state<ConnectionStatus>('disconnected');
   let latencyMs = $state<number | null>(null);
   let tokens = $state<Token[]>([]);
   let mapUrl = $state<string | null>(null);
   let mapInput = $state('');
-  let grid = $state<GridConfig>({
-    size: 50,
-    offset_x: 0,
-    offset_y: 0,
-    alpha: 0.45,
-    map_cols: 0,
-    map_rows: 0,
-    diagonal_rule: 'free',
-    snap_mode: 'center',
-  });
+  let grid = $state<GridConfig>({ ...DEFAULT_GRID_CONFIG });
 
   let round = $state(1);
   let activeTurnId = $state<string | null>(null);
@@ -210,13 +212,7 @@
   let activeSceneId = $state('');
   let newSceneName = $state('');
   let bestiary = $state<MonsterTemplate[]>([]);
-  let campaign = $state<CampaignInfo>({
-    id: 'mesa-1',
-    name: 'mesa-1',
-    description: '',
-    has_gm_pin: false,
-    scene_count: 1,
-  });
+  let campaign = $state<CampaignInfo>(createDefaultCampaignInfo('mesa-1'));
   let roomUsers = $state<RoomUser[]>([]);
   let handouts = $state<Handout[]>([]);
   let compendium = $state<CompendiumEntry[]>([]);
@@ -244,6 +240,7 @@
       const urlRoom = new URLSearchParams(window.location.search).get('room')?.trim();
       if (urlRoom) {
         roomId = urlRoom;
+        campaign = createDefaultCampaignInfo(urlRoom);
         messages = [
           ...messages,
           {
@@ -298,7 +295,7 @@
   let showAssetsProps = $state(false);
   let showLoot = $state(false);
   let showJukebox = $state(false);
-  let audioState = $state<AudioState>({ track: 'none', custom_url: null, playing: false });
+  let audioState = $state<AudioState>({ ...DEFAULT_AUDIO_STATE });
   const initialAudioVolume = readSavedVolume();
   const initialAudioMuted = readSavedMuted();
   let audioVolume = $state(initialAudioVolume);
@@ -329,13 +326,7 @@
 
   let chatInput = $state('');
   let secretRoll = $state(false);
-  let messages = $state<ChatEntry[]>([
-    {
-      sender: 'Sistema',
-      text: 'Conéctate a una sala. Usa /r 1d20+5 o /gmroll 1d20 para tirar dados.',
-      system: true,
-    },
-  ]);
+  let messages = $state<ChatEntry[]>(createInitialSystemMessages());
 
   let fileInputEl = $state<HTMLInputElement | null>(null);
   let newTokenAvatarInputEl = $state<HTMLInputElement | null>(null);
@@ -387,6 +378,7 @@
   );
 
   const effectiveIsGm = $derived(isGm && !viewAsPlayer);
+  const showCampaignLoading = $derived(isCampaignLoading(status, campaignReady));
 
   const activeLayerMeta = $derived(
     LAYER_MENU_ORDER.find((l) => l.id === activeLayer) ?? LAYER_MENU_ORDER[2]
@@ -423,6 +415,7 @@
       status = nextStatus;
       if (nextStatus === 'disconnected') {
         latencyMs = null;
+        campaignReady = false;
       }
     },
     onLatency: (ms) => {
@@ -432,8 +425,8 @@
       switch (msg.type) {
         case 'welcome':
           tokens = msg.tokens;
-          mapUrl = msg.map_url;
-          mapInput = msg.map_url ?? '';
+          mapUrl = sanitizeMediaUrl(msg.map_url);
+          mapInput = mapUrl ?? '';
           grid = msg.grid ?? { size: 50, offset_x: 0, offset_y: 0, alpha: 0.45 };
           round = msg.round;
           activeTurnId = msg.active_turn_id;
@@ -461,6 +454,7 @@
             audioState = msg.audio;
             audioEngine.applyState(msg.audio);
           }
+          campaignReady = true;
           messages = [
             ...messages,
             { sender: 'Sistema', text: `Conectado a campaña "${msg.campaign?.name ?? msg.room_id}"`, system: true },
@@ -468,6 +462,9 @@
           break;
         case 'join_result':
           isGm = msg.is_gm;
+          if (!msg.is_gm) {
+            viewAsPlayer = false;
+          }
           if (msg.reason) {
             messages = [...messages, { sender: 'Permisos', text: msg.reason, system: true }];
           }
@@ -587,8 +584,8 @@
           activeTurnId = msg.active_turn_id;
           break;
         case 'map_updated':
-          mapUrl = msg.url;
-          mapInput = msg.url ?? '';
+          mapUrl = sanitizeMediaUrl(msg.url);
+          mapInput = mapUrl ?? '';
           break;
         case 'grid_updated':
           grid = msg.grid;
@@ -620,8 +617,8 @@
         case 'scene_switched':
           activeSceneId = msg.active_scene_id;
           tokens = msg.tokens;
-          mapUrl = msg.map_url;
-          mapInput = msg.map_url ?? '';
+          mapUrl = sanitizeMediaUrl(msg.map_url);
+          mapInput = mapUrl ?? '';
           grid = msg.grid ?? { size: 50, offset_x: 0, offset_y: 0, alpha: 0.45 };
           fogEnabled = msg.fog_enabled;
           fogExplorer = msg.fog_explorer ?? true;
@@ -692,9 +689,128 @@
     });
   }
 
+  function resetCampaignSessionState(targetRoomId = roomId) {
+    const clean = createCleanCampaignSessionState(targetRoomId);
+    // Privilegios y metadatos de sesión
+    gmSecret = clean.gmSecret;
+    isGm = clean.isGm;
+    viewAsPlayer = clean.viewAsPlayer;
+    secretRoll = clean.secretRoll;
+    campaignReady = clean.campaignReady;
+    latencyMs = clean.latencyMs;
+    // Estado del tablero y escena
+    tokens = clean.tokens;
+    mapUrl = clean.mapUrl;
+    mapInput = clean.mapInput;
+    grid = clean.grid;
+    scenes = clean.scenes;
+    activeSceneId = clean.activeSceneId;
+    newSceneName = clean.newSceneName;
+    cloneSceneName = clean.cloneSceneName;
+    bestiary = clean.bestiary;
+    campaign = clean.campaign;
+    roomUsers = clean.roomUsers;
+    handouts = clean.handouts;
+    presentedHandout = clean.presentedHandout;
+    props = clean.props;
+    pins = clean.pins;
+    drawings = clean.drawings;
+    walls = clean.walls;
+    templates = clean.templates;
+    fogEnabled = clean.fogEnabled;
+    fogExplorer = clean.fogExplorer;
+    fogReveals = clean.fogReveals;
+    fogResetSeq += 1;
+    layersState = clean.layersState;
+    activeLayer = clean.activeLayer;
+    cameraLocked = clean.cameraLocked;
+    spawnZone = clean.spawnZone;
+    cameraFocus = clean.cameraFocus;
+    latestPing = clean.latestPing;
+    weather = clean.weather;
+    ambientLight = clean.ambientLight;
+    ambience = clean.ambience;
+    showMovementTrail = clean.showMovementTrail;
+    // Combate y temporizador
+    round = clean.round;
+    activeTurnId = clean.activeTurnId;
+    turnTimerLimit = clean.turnTimerLimit;
+    turnTimerLeft = clean.turnTimerLeft;
+    turnTimerPaused = clean.turnTimerPaused;
+    lastTimerTurnKey = clean.lastTimerTurnKey;
+    // Chat y audio de campaña
+    chatInput = clean.chatInput;
+    messages = clean.messages;
+    audioState = clean.audioState;
+    audioEngine.applyState(clean.audioState);
+    // Herramientas, selecciones, formularios efímeros y modales
+    tool = clean.tool;
+    pinTemplates = clean.pinTemplates;
+    drawLayer = clean.drawLayer;
+    selectedTokenId = clean.selectedTokenId;
+    selectedTokenIds = clean.selectedTokenIds;
+    openSheetTokenId = clean.openSheetTokenId;
+    editingTokenId = clean.editingTokenId;
+    miniatureTargetTokenId = clean.miniatureTargetTokenId;
+    pendingTextPos = clean.pendingTextPos;
+    pendingTextInput = clean.pendingTextInput;
+    pendingPinPos = clean.pendingPinPos;
+    pinTitleInput = clean.pinTitleInput;
+    pinNotesInput = clean.pinNotesInput;
+    pinHandoutId = clean.pinHandoutId;
+    pinVisiblePlayers = clean.pinVisiblePlayers;
+    activePinPopup = clean.activePinPopup;
+    mapSizeDialog = clean.mapSizeDialog;
+    awardXpAmount = clean.awardXpAmount;
+    awardXpReason = clean.awardXpReason;
+    newMacroName = clean.newMacroName;
+    newMacroCmd = clean.newMacroCmd;
+    newTokenLabel = clean.newTokenLabel;
+    newTokenColor = clean.newTokenColor;
+    newTokenSize = clean.newTokenSize;
+    newTokenLayer = clean.newTokenLayer;
+    newTokenHp = clean.newTokenHp;
+    newTokenAc = clean.newTokenAc;
+    newTokenAvatar = clean.newTokenAvatar;
+    openMenu = clean.openMenu;
+    showHelp = clean.showHelp;
+    showBestiary = clean.showBestiary;
+    showCharCreator = clean.showCharCreator;
+    showJournal = clean.showJournal;
+    showCampaigns = clean.showCampaigns;
+    showCompendium = clean.showCompendium;
+    showMiniaturesGallery = clean.showMiniaturesGallery;
+    showSceneryGallery = clean.showSceneryGallery;
+    showAmbiencePanel = clean.showAmbiencePanel;
+    showAssetsProps = clean.showAssetsProps;
+    showLoot = clean.showLoot;
+    showJukebox = clean.showJukebox;
+    sessionModalMode = clean.sessionModalMode;
+    showMacroForm = clean.showMacroForm;
+  }
+
+  function handleRoomIdChange(nextRoomId: string) {
+    if (nextRoomId === roomId) return;
+    if (lastConnectedRoomId !== null && nextRoomId.trim() !== lastConnectedRoomId) {
+      resetCampaignSessionState(nextRoomId);
+      lastConnectedRoomId = null;
+    } else if (isGm || gmSecret || viewAsPlayer) {
+      isGm = false;
+      gmSecret = '';
+      viewAsPlayer = false;
+    }
+    roomId = nextRoomId;
+  }
+
   function handleConnect() {
-    if (!roomId.trim() || !userName.trim()) return;
-    socket.connect(roomId.trim(), userName.trim(), isGm, gmSecret);
+    const targetRoom = roomId.trim();
+    if (!targetRoom || !userName.trim()) return;
+    if (lastConnectedRoomId !== null && lastConnectedRoomId !== targetRoom) {
+      resetCampaignSessionState(targetRoom);
+    }
+    campaignReady = false;
+    lastConnectedRoomId = targetRoom;
+    socket.connect(targetRoom, userName.trim(), isGm, gmSecret);
     openMenu = null;
   }
 
@@ -707,9 +823,14 @@
   }
 
   function handleSelectCampaign(nextRoomId: string) {
+    socket.disconnect();
+    resetCampaignSessionState(nextRoomId);
     roomId = nextRoomId;
     if (userName.trim()) {
-      socket.connect(nextRoomId, userName.trim(), isGm, gmSecret);
+      lastConnectedRoomId = nextRoomId;
+      socket.connect(nextRoomId, userName.trim(), false, '');
+    } else {
+      lastConnectedRoomId = null;
     }
   }
 
@@ -761,7 +882,8 @@
 
   function handleDisconnect() {
     socket.disconnect();
-    openMenu = null;
+    lastConnectedRoomId = null;
+    resetCampaignSessionState(roomId);
   }
 
   function handleSendChat(e: Event) {
@@ -1708,9 +1830,12 @@
   }
 
   function loadImageSize(url: string): Promise<{ w: number; h: number } | null> {
+    const safeUrl = sanitizeMediaUrl(url);
+    if (!safeUrl) return Promise.resolve(null);
     return new Promise((resolve) => {
       const img = new Image();
-      if (!url.startsWith('data:')) {
+      img.referrerPolicy = 'no-referrer';
+      if (!safeUrl.startsWith('data:')) {
         img.crossOrigin = 'anonymous';
       }
       img.onload = () => {
@@ -1720,16 +1845,29 @@
         });
       };
       img.onerror = () => resolve(null);
-      img.src = url;
+      img.src = safeUrl;
     });
   }
 
   async function handleSetMapUrl() {
     if (status !== 'connected') return;
-    const url = mapInput.trim() || null;
-    if (!url) {
+    const raw = mapInput.trim();
+    if (!raw) {
       socket.send({ type: 'set_map', url: null });
       handleGridUpdate({ map_cols: 0, map_rows: 0 });
+      openMenu = null;
+      return;
+    }
+    const url = sanitizeMediaUrl(raw);
+    if (!url) {
+      messages = [
+        ...messages,
+        {
+          sender: 'Seguridad',
+          text: 'URL de mapa rechazada. Usa https://, http://, ruta relativa o imagen raster data: (PNG/JPEG/WebP/GIF).',
+          system: true,
+        },
+      ];
       openMenu = null;
       return;
     }
@@ -1916,7 +2054,7 @@
       {round}
       {activeTurnId}
       onUpdateUserName={(v) => (userName = v)}
-      onUpdateRoomId={(v) => (roomId = v)}
+      onUpdateRoomId={handleRoomIdChange}
       onUpdateGmSecret={(v) => (gmSecret = v)}
       onToggleGm={(v) => (isGm = v)}
       onConnect={handleConnect}
@@ -2754,8 +2892,13 @@
                       onchange={handleNewTokenAvatarChange}
                     />
                     <div class="avatar-upload-row">
-                      {#if newTokenAvatar}
-                        <img src={newTokenAvatar} alt="Avatar" class="preview-avatar" />
+                      {#if sanitizeMediaUrl(newTokenAvatar)}
+                        <img
+                          src={sanitizeMediaUrl(newTokenAvatar)}
+                          alt="Avatar"
+                          class="preview-avatar"
+                          referrerpolicy="no-referrer"
+                        />
                       {/if}
                       <button
                         class="btn secondary full"
@@ -3102,7 +3245,12 @@
                 <div class="collapse-body">
                   <label class="field">
                     <span>ID de Sala</span>
-                    <input type="text" bind:value={roomId} disabled={status === 'connected'} />
+                    <input
+                      type="text"
+                      value={roomId}
+                      oninput={(e) => handleRoomIdChange((e.currentTarget as HTMLInputElement).value)}
+                      disabled={status === 'connected'}
+                    />
                   </label>
                   <label class="field">
                     <span>Tu Nombre</span>
@@ -3240,7 +3388,11 @@
 
   <main class="workspace">
     <section class="board-pane">
-      {#if view3D}
+      {#if showCampaignLoading}
+        <div class="board-loading" role="status" aria-live="polite">
+          <span>Conectando y cargando la campaña...</span>
+        </div>
+      {:else if view3D}
         <VttBoard3D
           {tokens}
           {mapUrl}
@@ -3766,8 +3918,13 @@
 
                   <div class="combat-info">
                     <div class="combat-name">
-                      {#if token.avatar}
-                        <img src={token.avatar} alt={token.label} class="mini-avatar" />
+                      {#if sanitizeMediaUrl(token.avatar)}
+                        <img
+                          src={sanitizeMediaUrl(token.avatar)}
+                          alt={token.label}
+                          class="mini-avatar"
+                          referrerpolicy="no-referrer"
+                        />
                       {:else}
                         <span class="mini-dot" style:background={token.color}></span>
                       {/if}
@@ -4160,9 +4317,13 @@
         </div>
         <button class="btn secondary" onclick={() => (presentedHandout = null)}>Cerrar</button>
       </div>
-      {#if presentedHandout.image_url}
+      {#if sanitizeMediaUrl(presentedHandout.image_url)}
         <div class="presented-img-wrap">
-          <img src={presentedHandout.image_url} alt={presentedHandout.title} />
+          <img
+            src={sanitizeMediaUrl(presentedHandout.image_url)}
+            alt={presentedHandout.title}
+            referrerpolicy="no-referrer"
+          />
         </div>
       {/if}
       {#if presentedHandout.content.trim()}
@@ -4722,6 +4883,22 @@
     min-height: 0;
     position: relative;
     overflow: hidden;
+  }
+
+  .board-loading {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #0b1120;
+    color: #cbd5e1;
+    font-size: 0.95rem;
+    font-weight: 600;
+  }
+  .layout.light-theme .board-loading {
+    background: #f1f5f9;
+    color: #0f172a;
   }
 
   .hint {

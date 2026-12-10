@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { Handout } from '../lib/protocol';
+  import { sanitizeMediaUrl } from '../lib/security';
 
   interface Props {
     handouts: Handout[];
@@ -33,6 +34,7 @@
   let editFolder = $state('General');
   let editContent = $state('');
   let editImageUrl = $state('');
+  let editImageError = $state('');
   let editVisible = $state(false);
   let editingMode = $state(false);
 
@@ -84,12 +86,19 @@
 
   function saveEdit() {
     if (!editTitle.trim()) return;
+    const rawImg = editImageUrl.trim();
+    const safeImg = rawImg ? sanitizeMediaUrl(rawImg) : null;
+    if (rawImg && !safeImg) {
+      editImageError = 'URL de imagen inválida. Usa https://, http://, ruta relativa o data:image/* (PNG/JPEG/WebP/GIF).';
+      return;
+    }
+    editImageError = '';
     const payload: Handout = {
       id: editId,
       folder: editFolder.trim() || 'General',
       title: editTitle.trim(),
       content: editContent,
-      image_url: editImageUrl.trim() ? editImageUrl.trim() : null,
+      image_url: safeImg,
       visible_to_players: editVisible,
       updated_at: Math.floor(Date.now() / 1000),
     };
@@ -210,7 +219,12 @@
             <div class="form-row">
               <label class="grow">
                 Imagen / Ilustración (URL o archivo local)
-                <input type="text" bind:value={editImageUrl} placeholder="https://... o subir imagen" />
+                <input
+                  type="text"
+                  bind:value={editImageUrl}
+                  oninput={() => (editImageError = '')}
+                  placeholder="https://... o subir imagen"
+                />
               </label>
               <div class="upload-wrap">
                 <input
@@ -224,9 +238,17 @@
               </div>
             </div>
 
-            {#if editImageUrl}
+            {#if editImageError}
+              <p class="img-url-error">{editImageError}</p>
+            {/if}
+            {#if sanitizeMediaUrl(editImageUrl)}
               <div class="preview-img-wrap">
-                <img src={editImageUrl} alt="Vista previa" class="preview-img" />
+                <img
+                  src={sanitizeMediaUrl(editImageUrl)}
+                  alt="Vista previa"
+                  class="preview-img"
+                  referrerpolicy="no-referrer"
+                />
               </div>
             {/if}
 
@@ -281,9 +303,13 @@
               {/if}
             </div>
 
-            {#if selectedHandout.image_url}
+            {#if sanitizeMediaUrl(selectedHandout.image_url)}
               <div class="view-image-box">
-                <img src={selectedHandout.image_url} alt={selectedHandout.title} />
+                <img
+                  src={sanitizeMediaUrl(selectedHandout.image_url)}
+                  alt={selectedHandout.title}
+                  referrerpolicy="no-referrer"
+                />
               </div>
             {/if}
 
@@ -637,6 +663,11 @@
   .empty-state {
     color: #64748b;
     font-size: 0.84rem;
+  }
+  .img-url-error {
+    margin: 0;
+    font-size: 0.78rem;
+    color: #f87171;
   }
 
   @media (max-width: 720px) {

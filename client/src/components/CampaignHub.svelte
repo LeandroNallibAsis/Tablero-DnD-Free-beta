@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import type { CampaignInfo, DiceRollResult, RoomUser, SceneInfo, Token } from '../lib/protocol';
   import { getApiBase, type ConnectionStatus } from '../lib/ws';
+  import { sanitizeMediaUrl } from '../lib/security';
 
   interface HubChatEntry {
     sender: string;
@@ -107,6 +108,15 @@
   let activeSection = $state<HubSection>('overview');
   let hubChatInput = $state('');
   let selectedTrackerId = $state<string | null>(null);
+  let lastTrackedRoomId = '';
+  $effect(() => {
+    const currentRoom = roomId;
+    if (currentRoom !== lastTrackedRoomId) {
+      lastTrackedRoomId = currentRoom;
+      selectedTrackerId = null;
+      hubChatInput = '';
+    }
+  });
   let dmNotesDraft = $state('');
   $effect(() => {
     dmNotesDraft = campaign.private_notes ?? '';
@@ -660,8 +670,13 @@
             {#each tokens as tok (tok.id)}
               <div class="char-card">
                 <div class="char-top">
-                  {#if tok.avatar}
-                    <img src={tok.avatar} alt={tok.label} class="char-avatar" />
+                  {#if sanitizeMediaUrl(tok.avatar)}
+                    <img
+                      src={sanitizeMediaUrl(tok.avatar)}
+                      alt={tok.label}
+                      class="char-avatar"
+                      referrerpolicy="no-referrer"
+                    />
                   {:else}
                     <span class="char-dot" style:background={tok.color}></span>
                   {/if}

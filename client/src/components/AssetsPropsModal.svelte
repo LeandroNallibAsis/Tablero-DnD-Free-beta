@@ -8,6 +8,7 @@
     type TokenLayer,
   } from '../lib/protocol';
   import { getApiBase } from '../lib/ws';
+  import { sanitizeMediaUrl } from '../lib/security';
 
   interface Props {
     propsList: MapProp[];
@@ -65,6 +66,7 @@
   let assetVisibility = $state<'private' | 'public'>('private');
   let assetTagsInput = $state('');
   let editingAssetId = $state<string | null>(null);
+  let assetUrlError = $state('');
   let fileEl = $state<HTMLInputElement | null>(null);
 
   const presets = [
@@ -151,12 +153,14 @@
   }
 
   function spawnImageProp(name: string, url: string) {
+    const safeUrl = sanitizeMediaUrl(url);
+    if (!safeUrl) return;
     const gs = Math.max(20, gridSize || 50);
     onAddProp({
       id: '',
       label: name,
       icon: '🖼️',
-      image_url: url,
+      image_url: safeUrl,
       x: Math.round(viewportCenter.x / gs) * gs + gs / 2,
       y: Math.round(viewportCenter.y / gs) * gs + gs / 2,
       width: gs * 1.5,
@@ -179,6 +183,12 @@
 
   async function saveAsset() {
     if (!assetName.trim() || !assetUrl.trim()) return;
+    const safeUrl = sanitizeMediaUrl(assetUrl);
+    if (!safeUrl) {
+      assetUrlError = 'URL rechazada: usa https://, http://, ruta relativa o data:image/* (PNG/JPEG/WebP/GIF).';
+      return;
+    }
+    assetUrlError = '';
     loading = true;
     try {
       await fetch(`${getApiBase()}/api/assets`, {
@@ -188,7 +198,7 @@
           id: editingAssetId ?? '',
           name: assetName.trim(),
           category: assetCat,
-          url: assetUrl.trim(),
+          url: safeUrl,
           folder: assetFolder.trim() || 'General',
           visibility: assetVisibility,
           tags: parseTags(assetTagsInput),
@@ -597,7 +607,12 @@
                 bind:value={assetTagsInput}
                 placeholder="Etiquetas (ej. bosque, taberna)"
               />
-              <input type="text" bind:value={assetUrl} placeholder="URL o subir archivo..." />
+              <input
+                type="text"
+                bind:value={assetUrl}
+                oninput={() => (assetUrlError = '')}
+                placeholder="URL o subir archivo..."
+              />
               <input
                 bind:this={fileEl}
                 type="file"
@@ -618,6 +633,9 @@
                 <button type="button" onclick={cancelEditAsset}>Cancelar</button>
               {/if}
             </div>
+            {#if assetUrlError}
+              <p class="asset-url-error">{assetUrlError}</p>
+            {/if}
 
             <div class="gallery-toolbar">
               <div class="gallery-filter">
@@ -670,9 +688,14 @@
                 <p class="muted">No hay recursos que coincidan con este filtro.</p>
               {:else}
                 {#each filteredAssets as a (a.id)}
+                  {@const safeAssetUrl = sanitizeMediaUrl(a.url)}
                   <div class="asset-card">
                     <div class="asset-thumb">
-                      <img src={a.url} alt={a.name} />
+                      {#if safeAssetUrl}
+                        <img src={safeAssetUrl} alt={a.name} referrerpolicy="no-referrer" />
+                      {:else}
+                        <span class="meta">URL inválida</span>
+                      {/if}
                       <span class="vis-badge">
                         {(a.visibility ?? 'private') === 'public' ? '🌐' : '🔒'}
                       </span>
@@ -690,8 +713,10 @@
                       {#if a.category === 'map'}
                         <button
                           type="button"
+                          disabled={!safeAssetUrl}
                           onclick={() => {
-                            onUseAssetAsMap(a.url);
+                            if (!safeAssetUrl) return;
+                            onUseAssetAsMap(safeAssetUrl);
                             onClose();
                           }}
                         >
@@ -700,15 +725,21 @@
                       {:else if a.category === 'token'}
                         <button
                           type="button"
+                          disabled={!safeAssetUrl}
                           onclick={() => {
-                            onUseAssetAsToken(a.name, a.url);
+                            if (!safeAssetUrl) return;
+                            onUseAssetAsToken(a.name, safeAssetUrl);
                             onClose();
                           }}
                         >
                           + Token
                         </button>
                       {:else}
-                        <button type="button" onclick={() => spawnImageProp(a.name, a.url)}>
+                        <button
+                          type="button"
+                          disabled={!safeAssetUrl}
+                          onclick={() => safeAssetUrl && spawnImageProp(a.name, safeAssetUrl)}
+                        >
                           + Escena
                         </button>
                       {/if}
@@ -1132,6 +1163,11 @@
   .mini-btns {
     display: flex;
     gap: 4px;
+  }
+  .asset-url-error {
+    margin: 0;
+    font-size: 0.78rem;
+    color: #f87171;
   }
   button {
     background: #1e293b;

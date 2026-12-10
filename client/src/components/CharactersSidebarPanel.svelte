@@ -1,6 +1,7 @@
 <script lang="ts">
   import { abilityMod } from '../lib/dnd5e';
   import type { Token } from '../lib/protocol';
+  import { sanitizeMediaUrl } from '../lib/security';
 
   interface Props {
     tokens: Token[];
@@ -210,8 +211,13 @@
           >
             <div class="char-top" class:has-sheet-btn={Boolean(onOpenSheet)}>
               <div class="char-avatar-wrap" class:turn-ring={isActiveTurn}>
-                {#if token.avatar}
-                  <img src={token.avatar} alt={token.label} class="char-avatar" />
+                {#if sanitizeMediaUrl(token.avatar)}
+                  <img
+                    src={sanitizeMediaUrl(token.avatar)}
+                    alt={token.label}
+                    class="char-avatar"
+                    referrerpolicy="no-referrer"
+                  />
                 {:else}
                   <span class="char-avatar-fallback" style:background={token.color}>
                     {getInitials(token.label)}

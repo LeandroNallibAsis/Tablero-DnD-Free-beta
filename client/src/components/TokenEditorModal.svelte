@@ -9,6 +9,7 @@
     type TokenLayer,
   } from '../lib/protocol';
   import { getApiBase } from '../lib/ws';
+  import { sanitizeMediaUrl } from '../lib/security';
 
   interface Props {
     token: Token;
@@ -81,6 +82,8 @@
   const layerMeta = $derived(
     LAYER_MENU_ORDER.find((l) => l.id === layer) ?? LAYER_MENU_ORDER[2]
   );
+  const safeAvatar = $derived(sanitizeMediaUrl(avatar));
+  const avatarUrlError = $derived(Boolean(avatar && avatar.trim() && !safeAvatar));
 
   onMount(async () => {
     const gs = Math.max(20, gridSize || 50);
@@ -287,12 +290,16 @@
   }
 
   function applySave() {
+    if (avatarUrlError) {
+      activeTab = 'appearance';
+      return;
+    }
     const gs = Math.max(20, gridSize || 50);
     onSave({
       label: label.trim() || token.label,
       color,
       size: Math.max(1, Math.min(6, Number(size) || 1)),
-      avatar,
+      avatar: safeAvatar,
       team,
       hide_name: hideName,
       display_2d: display2d,
@@ -312,10 +319,15 @@
   }
 
   async function saveToLibrary() {
-    if (!avatar || libSaving) {
-      if (!avatar) {
+    const validAvatar = safeAvatar;
+    if (!validAvatar || libSaving) {
+      if (!avatar || !avatar.trim()) {
         libError = true;
         libSavedMsg = 'Añade primero una imagen/avatar para guardar en la biblioteca.';
+      } else if (avatarUrlError) {
+        libError = true;
+        libSavedMsg =
+          'URL de avatar inválida. Usa https://, http://, ruta relativa o data:image/* (PNG/JPEG/WebP/GIF).';
       }
       return;
     }
@@ -329,9 +341,9 @@
     libError = false;
     libSavedMsg = '';
     try {
-      if (savedAssetId === null || savedAssetUrl !== avatar) {
+      if (savedAssetId === null || savedAssetUrl !== validAvatar) {
         const list = await fetchTokenAssets();
-        const existing = findTokenAssetByUrl(list, avatar);
+        const existing = findTokenAssetByUrl(list, validAvatar);
         if (existing) {
           applyExistingAsset(existing, libMetadataDirty);
         }
@@ -343,8 +355,8 @@
         .split(',')
         .map((s) => s.trim())
         .filter(Boolean);
-      const sig = buildAssetSignature(effectiveName, avatar, effectiveFolder, libVisibility, tags);
-      const isSameUrl = savedAssetId !== null && savedAssetUrl === avatar;
+      const sig = buildAssetSignature(effectiveName, validAvatar, effectiveFolder, libVisibility, tags);
+      const isSameUrl = savedAssetId !== null && savedAssetUrl === validAvatar;
 
       if (isSameUrl && savedAssetSignature === sig) {
         libError = false;
@@ -359,7 +371,7 @@
           id: isSameUrl && savedAssetId ? savedAssetId : '',
           name: effectiveName,
           category: 'token',
-          url: avatar,
+          url: validAvatar,
           folder: effectiveFolder,
           visibility: libVisibility,
           tags,
@@ -409,17 +421,17 @@
     <div class="preview-banner">
       <div
         class="preview-token"
-        class:clean-img={display2d === 'image' && Boolean(avatar)}
+        class:clean-img={display2d === 'image' && Boolean(safeAvatar)}
         style:border-color={display2d === 'circle' ? color : 'transparent'}
-        style:background={avatar ? 'transparent' : color}
+        style:background={safeAvatar ? 'transparent' : color}
         style:box-shadow={auraFt > 0
           ? `0 0 0 3px ${auraColor}55, 0 0 14px ${auraColor}88`
           : lightFt > 0
             ? `0 0 14px ${lightColor}88`
             : 'none'}
       >
-        {#if avatar}
-          <img src={avatar} alt="Previsualización de {label || token.label}" />
+        {#if safeAvatar}
+          <img src={safeAvatar} alt="Previsualización de {label || token.label}" referrerpolicy="no-referrer" />
         {:else}
           <span>{getInitials(label || token.label)}</span>
         {/if}
@@ -590,8 +602,8 @@
             <div class="field span2">
               <span class="field-lbl">Avatar / URL de imagen</span>
               <div class="row">
-                {#if avatar}
-                  <img src={avatar} alt="Avatar" class="mini-preview" />
+                {#if safeAvatar}
+                  <img src={safeAvatar} alt="Avatar" class="mini-preview" referrerpolicy="no-referrer" />
                 {/if}
                 <input
                   type="text"
@@ -613,6 +625,11 @@
                   </button>
                 {/if}
               </div>
+              {#if avatarUrlError}
+                <small class="saved-msg error">
+                  URL rechazada: usa https://, http://, ruta relativa o imagen raster data: (PNG/JPEG/WebP/GIF).
+                </small>
+              {/if}
             </div>
           </div>
         </section>

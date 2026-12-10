@@ -1,6 +1,7 @@
 <script lang="ts">
   import { SKILLS_5E, abilityMod, type AbilityKey } from '../lib/dnd5e';
   import { LAYER_MENU_ORDER, type SheetAction, type SpellEntry, type Token } from '../lib/protocol';
+  import { sanitizeMediaUrl } from '../lib/security';
 
   interface Props {
     token: Token;
@@ -716,8 +717,13 @@
   <div class="token-hud" class:defeated={isDefeated}>
     <div class="hud-identity">
       <div class="hud-avatar-wrap" class:defeated={isDefeated}>
-        {#if token.avatar}
-          <img src={token.avatar} alt={token.label} class="hud-avatar" />
+        {#if sanitizeMediaUrl(token.avatar)}
+          <img
+            src={sanitizeMediaUrl(token.avatar)}
+            alt={token.label}
+            class="hud-avatar"
+            referrerpolicy="no-referrer"
+          />
         {:else}
           <span class="hud-color" style:background={token.color}></span>
         {/if}
