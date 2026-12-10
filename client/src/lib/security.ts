@@ -1,8 +1,8 @@
 const CONTROL_CHARS_RE = /[\u0000-\u001f\u007f]/;
 const SAFE_RASTER_DATA_URI_RE =
-  /^data:image\/(?:png|jpeg|jpg|webp|gif)(?:;charset=[a-z0-9._-]+)?;base64,[a-z0-9+/=\s]+$/i;
+  /^data:image\/(?:png|jpeg|jpg|webp|gif)(?:;charset=[a-z0-9._-]+)?;base64,(?=[a-z0-9+/=\s]*[a-z0-9+/])[a-z0-9+/=\s]+$/i;
 const SAFE_AUDIO_DATA_URI_RE =
-  /^data:audio\/(?:mpeg|mp3|ogg|wav|webm|aac|flac)(?:;charset=[a-z0-9._-]+)?;base64,[a-z0-9+/=\s]+$/i;
+  /^data:audio\/(?:mpeg|mp3|ogg|wav|webm|aac|flac)(?:;charset=[a-z0-9._-]+)?;base64,(?=[a-z0-9+/=\s]*[a-z0-9+/])[a-z0-9+/=\s]+$/i;
 const HAS_SCHEME_RE = /^[a-z][a-z0-9+.-]*:/i;
 
 const HTML_ESCAPE_MAP: Record<string, string> = {
@@ -30,12 +30,13 @@ function sanitizeUrlWithDataPattern(
   if (!trimmed || CONTROL_CHARS_RE.test(trimmed)) return null;
 
   if (trimmed.startsWith('/')) {
-    // Reject protocol-relative URLs like //evil.example/asset.png
-    if (trimmed.startsWith('//')) return null;
+    // Reject protocol-relative URLs like //evil.example/asset.png or /\evil.example/asset.png
+    if (trimmed.startsWith('//') || trimmed.includes('\\')) return null;
     return trimmed;
   }
 
   if (trimmed.startsWith('./') || trimmed.startsWith('../')) {
+    if (trimmed.includes('\\')) return null;
     return trimmed;
   }
 

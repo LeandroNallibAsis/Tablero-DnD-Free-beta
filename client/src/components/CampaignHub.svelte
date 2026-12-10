@@ -108,6 +108,15 @@
   let activeSection = $state<HubSection>('overview');
   let hubChatInput = $state('');
   let selectedTrackerId = $state<string | null>(null);
+  let lastTrackedRoomId = '';
+  $effect(() => {
+    const currentRoom = roomId;
+    if (currentRoom !== lastTrackedRoomId) {
+      lastTrackedRoomId = currentRoom;
+      selectedTrackerId = null;
+      hubChatInput = '';
+    }
+  });
   let dmNotesDraft = $state('');
   $effect(() => {
     dmNotesDraft = campaign.private_notes ?? '';

@@ -61,6 +61,7 @@ function setupMockWsEnv() {
 function createSessionHarness() {
   let status: ConnectionStatus = 'disconnected';
   let roomId = 'mesa-1';
+  let lastConnectedRoomId: string | null = null;
   let state = createCleanCampaignSessionState(roomId);
   // Group B: global user preferences
   const prefs = {
@@ -121,19 +122,34 @@ function createSessionHarness() {
       return isCampaignLoading(status, state.campaignReady);
     },
     connect(nextIsGm = false, nextSecret = '') {
+      const targetRoom = roomId.trim();
+      if (!targetRoom) return;
+      if (lastConnectedRoomId !== null && lastConnectedRoomId !== targetRoom) {
+        resetCampaignSessionState(targetRoom);
+      }
       state.isGm = nextIsGm;
       state.gmSecret = nextSecret;
       state.campaignReady = false;
-      socket.connect(roomId, prefs.userName, nextIsGm, nextSecret);
+      lastConnectedRoomId = targetRoom;
+      socket.connect(targetRoom, prefs.userName, nextIsGm, nextSecret);
+    },
+    updateRoomId(nextRoomId: string) {
+      if (lastConnectedRoomId !== null && nextRoomId.trim() !== lastConnectedRoomId) {
+        resetCampaignSessionState(nextRoomId);
+        lastConnectedRoomId = null;
+      }
+      roomId = nextRoomId;
     },
     selectCampaign(nextRoomId: string) {
       socket.disconnect();
       resetCampaignSessionState(nextRoomId);
       roomId = nextRoomId;
+      lastConnectedRoomId = nextRoomId;
       socket.connect(nextRoomId, prefs.userName, false, '');
     },
     disconnect() {
       socket.disconnect();
+      lastConnectedRoomId = null;
       resetCampaignSessionState(roomId);
     },
   };
@@ -182,6 +198,10 @@ test('sanitizeMediaUrl rejects javascript:, data:text/html, data:image/svg+xml, 
   );
   assert.equal(sanitizeMediaUrl('data:image/svg+xml,<svg onload=alert(1)>'), null);
   assert.equal(sanitizeMediaUrl('//evil.example/payload.png'), null);
+  assert.equal(sanitizeMediaUrl('/\\evil.example/payload.png'), null);
+  assert.equal(sanitizeMediaUrl('./\\evil.png'), null);
+  assert.equal(sanitizeMediaUrl('../\\evil.png'), null);
+  assert.equal(sanitizeMediaUrl('data:image/png;base64,   '), null);
   assert.equal(sanitizeMediaUrl('vbscript:msgbox(1)'), null);
   assert.equal(sanitizeMediaUrl('file:///C:/Windows/win.ini'), null);
   assert.equal(sanitizeMediaUrl('not a valid url'), null);
@@ -197,6 +217,8 @@ test('sanitizeAudioUrl validates audio sources and rejects HTML/SVG/JS payloads'
   assert.equal(sanitizeAudioUrl('data:image/svg+xml;base64,PHN2Zz4='), null);
   assert.equal(sanitizeAudioUrl('data:text/html,<script>alert(1)</script>'), null);
   assert.equal(sanitizeAudioUrl('//evil.example/sound.mp3'), null);
+  assert.equal(sanitizeAudioUrl('/\\evil.example/sound.mp3'), null);
+  assert.equal(sanitizeAudioUrl('data:audio/mpeg;base64,   '), null);
 });
 
 test('Loading transition: stays in loading across connecting and connected-before-welcome, clears on welcome or disconnect/error', () => {
@@ -423,6 +445,51 @@ test('Case D & Case E: Reconnect clears prior DM privileges, and DM login with n
     assert.equal(dmJoinB.is_gm, true);
     assert.equal(dmJoinB.gm_secret, 'pin-b-valid');
     assert.ok(env.sockets[3].url.endsWith('/ws/camp-b'));
+    h.disconnect();
+
+    // Unexpected close on Campaign A as DM followed by manual roomId change clears credentials and tokens
+    h.updateRoomId('camp-a');
+    h.connect(true, 'pin-a-secret');
+    const wsDropA = env.sockets[4];
+    wsDropA.onopen?.();
+    wsDropA.onmessage?.({
+      data: JSON.stringify({
+        type: 'welcome',
+        room_id: 'camp-a',
+        tokens: [{ id: 'ta1', label: 'Secreto A' }],
+        scenes: [{ id: 'sa1', name: 'Cueva A' }],
+        active_scene_id: 'sa1',
+      }),
+    });
+    wsDropA.onmessage?.({ data: JSON.stringify({ type: 'join_result', is_gm: true }) });
+    assert.equal(h.state.isGm, true);
+    assert.equal(h.state.tokens.length, 1);
+
+    // Unexpected network drop (no explicit handleDisconnect)
+    wsDropA.onclose?.();
+    assert.equal(h.status, 'disconnected');
+
+    // User manually types a different roomId and connects with current isGm/gmSecret values
+    h.updateRoomId('camp-c');
+    assert.equal(h.state.isGm, false);
+    assert.equal(h.state.gmSecret, '');
+    assert.deepEqual(h.state.tokens, []);
+
+    h.connect(h.state.isGm, h.state.gmSecret);
+    const wsC = env.sockets[5];
+    wsC.onopen?.();
+    const joinC = JSON.parse(wsC.sent[0]);
+    assert.equal(joinC.is_gm, false);
+    assert.equal(joinC.gm_secret, undefined);
+    assert.ok(wsC.url.endsWith('/ws/camp-c'));
+
+    // User can subsequently enter Campaign C's valid PIN and authenticate cleanly
+    h.disconnect();
+    h.connect(true, 'pin-c-valid');
+    env.sockets[6].onopen?.();
+    const dmJoinC = JSON.parse(env.sockets[6].sent[0]);
+    assert.equal(dmJoinC.is_gm, true);
+    assert.equal(dmJoinC.gm_secret, 'pin-c-valid');
     h.disconnect();
   } finally {
     env.restore();

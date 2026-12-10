@@ -151,6 +151,7 @@
   }
 
   let roomId = $state('mesa-1');
+  let lastConnectedRoomId = $state<string | null>(null);
   let userName = $state('Aventurero');
   let isGm = $state(false);
   let gmSecret = $state('');
@@ -788,10 +789,23 @@
     showMacroForm = clean.showMacroForm;
   }
 
+  function handleRoomIdChange(nextRoomId: string) {
+    if (lastConnectedRoomId !== null && nextRoomId.trim() !== lastConnectedRoomId) {
+      resetCampaignSessionState(nextRoomId);
+      lastConnectedRoomId = null;
+    }
+    roomId = nextRoomId;
+  }
+
   function handleConnect() {
-    if (!roomId.trim() || !userName.trim()) return;
+    const targetRoom = roomId.trim();
+    if (!targetRoom || !userName.trim()) return;
+    if (lastConnectedRoomId !== null && lastConnectedRoomId !== targetRoom) {
+      resetCampaignSessionState(targetRoom);
+    }
     campaignReady = false;
-    socket.connect(roomId.trim(), userName.trim(), isGm, gmSecret);
+    lastConnectedRoomId = targetRoom;
+    socket.connect(targetRoom, userName.trim(), isGm, gmSecret);
     openMenu = null;
   }
 
@@ -808,7 +822,10 @@
     resetCampaignSessionState(nextRoomId);
     roomId = nextRoomId;
     if (userName.trim()) {
+      lastConnectedRoomId = nextRoomId;
       socket.connect(nextRoomId, userName.trim(), false, '');
+    } else {
+      lastConnectedRoomId = null;
     }
   }
 
@@ -860,6 +877,7 @@
 
   function handleDisconnect() {
     socket.disconnect();
+    lastConnectedRoomId = null;
     resetCampaignSessionState(roomId);
   }
 
@@ -2031,7 +2049,7 @@
       {round}
       {activeTurnId}
       onUpdateUserName={(v) => (userName = v)}
-      onUpdateRoomId={(v) => (roomId = v)}
+      onUpdateRoomId={handleRoomIdChange}
       onUpdateGmSecret={(v) => (gmSecret = v)}
       onToggleGm={(v) => (isGm = v)}
       onConnect={handleConnect}
@@ -3222,7 +3240,12 @@
                 <div class="collapse-body">
                   <label class="field">
                     <span>ID de Sala</span>
-                    <input type="text" bind:value={roomId} disabled={status === 'connected'} />
+                    <input
+                      type="text"
+                      value={roomId}
+                      oninput={(e) => handleRoomIdChange((e.currentTarget as HTMLInputElement).value)}
+                      disabled={status === 'connected'}
+                    />
                   </label>
                   <label class="field">
                     <span>Tu Nombre</span>
