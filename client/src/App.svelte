@@ -22,6 +22,13 @@
   import TokenActionBar from './components/TokenActionBar.svelte';
   import TokenEditorModal from './components/TokenEditorModal.svelte';
   import { VttAudioEngine } from './lib/audio';
+  import {
+    DEFAULT_AUDIO_STATE,
+    DEFAULT_GRID_CONFIG,
+    createCleanCampaignSessionState,
+    createDefaultCampaignInfo,
+    createInitialSystemMessages,
+  } from './lib/campaignSession';
   import type { MiniatureSpec } from './lib/models3d/miniaturesCatalog';
   import { sanitizeMediaUrl } from './lib/security';
   import { VttSocket, getApiBase, type ConnectionStatus } from './lib/ws';
@@ -146,21 +153,13 @@
   let userName = $state('Aventurero');
   let isGm = $state(false);
   let gmSecret = $state('');
+  let campaignReady = $state(false);
   let status = $state<ConnectionStatus>('disconnected');
   let latencyMs = $state<number | null>(null);
   let tokens = $state<Token[]>([]);
   let mapUrl = $state<string | null>(null);
   let mapInput = $state('');
-  let grid = $state<GridConfig>({
-    size: 50,
-    offset_x: 0,
-    offset_y: 0,
-    alpha: 0.45,
-    map_cols: 0,
-    map_rows: 0,
-    diagonal_rule: 'free',
-    snap_mode: 'center',
-  });
+  let grid = $state<GridConfig>({ ...DEFAULT_GRID_CONFIG });
 
   let round = $state(1);
   let activeTurnId = $state<string | null>(null);
@@ -211,13 +210,7 @@
   let activeSceneId = $state('');
   let newSceneName = $state('');
   let bestiary = $state<MonsterTemplate[]>([]);
-  let campaign = $state<CampaignInfo>({
-    id: 'mesa-1',
-    name: 'mesa-1',
-    description: '',
-    has_gm_pin: false,
-    scene_count: 1,
-  });
+  let campaign = $state<CampaignInfo>(createDefaultCampaignInfo('mesa-1'));
   let roomUsers = $state<RoomUser[]>([]);
   let handouts = $state<Handout[]>([]);
   let compendium = $state<CompendiumEntry[]>([]);
@@ -245,6 +238,7 @@
       const urlRoom = new URLSearchParams(window.location.search).get('room')?.trim();
       if (urlRoom) {
         roomId = urlRoom;
+        campaign = createDefaultCampaignInfo(urlRoom);
         messages = [
           ...messages,
           {
@@ -299,7 +293,7 @@
   let showAssetsProps = $state(false);
   let showLoot = $state(false);
   let showJukebox = $state(false);
-  let audioState = $state<AudioState>({ track: 'none', custom_url: null, playing: false });
+  let audioState = $state<AudioState>({ ...DEFAULT_AUDIO_STATE });
   const initialAudioVolume = readSavedVolume();
   const initialAudioMuted = readSavedMuted();
   let audioVolume = $state(initialAudioVolume);
@@ -330,13 +324,7 @@
 
   let chatInput = $state('');
   let secretRoll = $state(false);
-  let messages = $state<ChatEntry[]>([
-    {
-      sender: 'Sistema',
-      text: 'Conéctate a una sala. Usa /r 1d20+5 o /gmroll 1d20 para tirar dados.',
-      system: true,
-    },
-  ]);
+  let messages = $state<ChatEntry[]>(createInitialSystemMessages());
 
   let fileInputEl = $state<HTMLInputElement | null>(null);
   let newTokenAvatarInputEl = $state<HTMLInputElement | null>(null);
@@ -462,6 +450,7 @@
             audioState = msg.audio;
             audioEngine.applyState(msg.audio);
           }
+          campaignReady = true;
           messages = [
             ...messages,
             { sender: 'Sistema', text: `Conectado a campaña "${msg.campaign?.name ?? msg.room_id}"`, system: true },
@@ -696,26 +685,99 @@
     });
   }
 
-  function resetCampaignSessionState() {
-    gmSecret = '';
-    isGm = false;
-    viewAsPlayer = false;
-    secretRoll = false;
-    selectedTokenId = null;
-    selectedTokenIds = [];
-    editingTokenId = null;
-    openSheetTokenId = null;
-    miniatureTargetTokenId = null;
-    presentedHandout = null;
-    activePinPopup = null;
-    pendingTextPos = null;
-    pendingPinPos = null;
-    mapSizeDialog = null;
-    openMenu = null;
+  function resetCampaignSessionState(targetRoomId = roomId) {
+    const clean = createCleanCampaignSessionState(targetRoomId);
+    // Privilegios y metadatos de sesión
+    gmSecret = clean.gmSecret;
+    isGm = clean.isGm;
+    viewAsPlayer = clean.viewAsPlayer;
+    secretRoll = clean.secretRoll;
+    campaignReady = clean.campaignReady;
+    latencyMs = clean.latencyMs;
+    // Estado del tablero y escena
+    tokens = clean.tokens;
+    mapUrl = clean.mapUrl;
+    mapInput = clean.mapInput;
+    grid = clean.grid;
+    scenes = clean.scenes;
+    activeSceneId = clean.activeSceneId;
+    newSceneName = clean.newSceneName;
+    cloneSceneName = clean.cloneSceneName;
+    bestiary = clean.bestiary;
+    campaign = clean.campaign;
+    roomUsers = clean.roomUsers;
+    handouts = clean.handouts;
+    presentedHandout = clean.presentedHandout;
+    props = clean.props;
+    pins = clean.pins;
+    drawings = clean.drawings;
+    walls = clean.walls;
+    templates = clean.templates;
+    fogEnabled = clean.fogEnabled;
+    fogExplorer = clean.fogExplorer;
+    fogReveals = clean.fogReveals;
+    fogResetSeq += 1;
+    layersState = clean.layersState;
+    activeLayer = clean.activeLayer;
+    cameraLocked = clean.cameraLocked;
+    spawnZone = clean.spawnZone;
+    cameraFocus = clean.cameraFocus;
+    latestPing = clean.latestPing;
+    weather = clean.weather;
+    ambientLight = clean.ambientLight;
+    ambience = clean.ambience;
+    showMovementTrail = clean.showMovementTrail;
+    // Combate y temporizador
+    round = clean.round;
+    activeTurnId = clean.activeTurnId;
+    turnTimerLimit = clean.turnTimerLimit;
+    turnTimerLeft = clean.turnTimerLeft;
+    turnTimerPaused = clean.turnTimerPaused;
+    lastTimerTurnKey = clean.lastTimerTurnKey;
+    // Chat y audio de campaña
+    chatInput = clean.chatInput;
+    messages = clean.messages;
+    audioState = clean.audioState;
+    audioEngine.applyState(clean.audioState);
+    // Herramientas, selecciones, formularios efímeros y modales
+    tool = clean.tool;
+    pinTemplates = clean.pinTemplates;
+    drawLayer = clean.drawLayer;
+    selectedTokenId = clean.selectedTokenId;
+    selectedTokenIds = clean.selectedTokenIds;
+    openSheetTokenId = clean.openSheetTokenId;
+    editingTokenId = clean.editingTokenId;
+    miniatureTargetTokenId = clean.miniatureTargetTokenId;
+    pendingTextPos = clean.pendingTextPos;
+    pendingTextInput = clean.pendingTextInput;
+    pendingPinPos = clean.pendingPinPos;
+    pinTitleInput = clean.pinTitleInput;
+    pinNotesInput = clean.pinNotesInput;
+    pinHandoutId = clean.pinHandoutId;
+    pinVisiblePlayers = clean.pinVisiblePlayers;
+    activePinPopup = clean.activePinPopup;
+    mapSizeDialog = clean.mapSizeDialog;
+    awardXpReason = clean.awardXpReason;
+    newTokenAvatar = clean.newTokenAvatar;
+    openMenu = clean.openMenu;
+    showBestiary = clean.showBestiary;
+    showCharCreator = clean.showCharCreator;
+    showJournal = clean.showJournal;
+    showCampaigns = clean.showCampaigns;
+    showCompendium = clean.showCompendium;
+    showMiniaturesGallery = clean.showMiniaturesGallery;
+    showSceneryGallery = clean.showSceneryGallery;
+    showAmbiencePanel = clean.showAmbiencePanel;
+    showAssetsProps = clean.showAssetsProps;
+    showLoot = clean.showLoot;
+    showJukebox = clean.showJukebox;
+    sessionModalMode = clean.sessionModalMode;
+    showMacroForm = clean.showMacroForm;
   }
 
   function handleConnect() {
     if (!roomId.trim() || !userName.trim()) return;
+    campaignReady = false;
     socket.connect(roomId.trim(), userName.trim(), isGm, gmSecret);
     openMenu = null;
   }
@@ -730,7 +792,7 @@
 
   function handleSelectCampaign(nextRoomId: string) {
     socket.disconnect();
-    resetCampaignSessionState();
+    resetCampaignSessionState(nextRoomId);
     roomId = nextRoomId;
     if (userName.trim()) {
       socket.connect(nextRoomId, userName.trim(), false, '');
@@ -785,7 +847,7 @@
 
   function handleDisconnect() {
     socket.disconnect();
-    resetCampaignSessionState();
+    resetCampaignSessionState(roomId);
   }
 
   function handleSendChat(e: Event) {
@@ -3285,7 +3347,11 @@
 
   <main class="workspace">
     <section class="board-pane">
-      {#if view3D}
+      {#if !campaignReady && status === 'connecting'}
+        <div class="board-loading" role="status" aria-live="polite">
+          <span>Conectando y cargando la campaña...</span>
+        </div>
+      {:else if view3D}
         <VttBoard3D
           {tokens}
           {mapUrl}
@@ -4776,6 +4842,22 @@
     min-height: 0;
     position: relative;
     overflow: hidden;
+  }
+
+  .board-loading {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: #0b1120;
+    color: #cbd5e1;
+    font-size: 0.95rem;
+    font-weight: 600;
+  }
+  .layout.light-theme .board-loading {
+    background: #f1f5f9;
+    color: #0f172a;
   }
 
   .hint {
