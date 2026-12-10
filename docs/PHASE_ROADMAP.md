@@ -9,19 +9,41 @@
 
 ## 1. Mapa de Dependencias entre Etapas y Línea Paralela de Seguridad
 
+> **Regla de bloqueo real:** Los hitos de Seguridad Paralela (**Hito S1**, **Hito S2** y **Hito S3**) **continúan pendientes** y actúan como compuertas reales. Ninguna etapa o subetapa que requiera identidad autenticada, permisos DM/jugador o mutaciones autoritativas en servidor puede ejecutarse ni darse por completada antes de cerrar su hito correspondiente.
+
 ```mermaid
 flowchart TD
-    E0["Etapa 0: Documentación y auditoría"] --> E1["Etapa 1: Movimiento táctico y medición 2D"]
-    E1 --> E2["Etapa 2: Experiencia de dados"]
-    E2 --> E3["Etapa 3: Resolución automática de combate"]
-    E1 --> E4["Etapa 4: Editor de mapas 2D (módulo separado)"]
+    E0["Etapa 0: Documentación y auditoría"] --> E1A["Etapa 1A: Geometría, medición y UX 2D (paralela)"]
+    E0 --> E2A["Etapa 2A: UI flotante de dados, preferencias, historial y SFX"]
+    E0 --> SP["Seguridad paralela (REST, WS, aislamiento, secretos DM)"]
+
+    SP -->|"Hito S1 (Pendiente): Auth, authz REST/WS, salas, sender"| S1{"Hito S1 (Pendiente)"}
+    SP -->|"Hito S2 (Pendiente): Secretos DM y visibilidad autoritativa"| S2{"Hito S2 (Pendiente)"}
+    SP -->|"Hito S3 (Pendiente): Seguridad de recursos y archivos"| S3{"Hito S3 (Pendiente)"}
+
+    E1A --> E1B["Etapa 1B: Movimiento autoritativo en servidor"]
+    S1 -.->|"Bloquea"| E1B
+
+    E2A --> E2B["Etapa 2B: Tiradas secretas al DM y RNG servidor"]
+    S1 -.->|"Bloquea"| E2B
+
+    E1B --> E3["Etapa 3: Resolución automática de combate"]
+    E2B --> E3
+    S1 -.->|"Bloquea"| E3
+
+    E1A --> E4["Etapa 4: Editor de mapas 2D (módulo separado)"]
+    S1 -.->|"Bloquea guardado/publicación segura en servidor"| E4
+
     E4 --> E5["Etapa 5: Escenarios avanzados (luz, sombras, niebla)"]
+    S2 -.->|"Bloquea"| E5
+
+    E1B --> E6["Etapa 6: Construcción y experiencia 3D"]
+    E4 --> E6
+    E5 --> E6
+
     E3 --> E7["Etapa 7: Integración general y auditoría final"]
-    E5 --> E6["Etapa 6: Construcción y experiencia 3D"]
     E6 --> E7
-    SP["Seguridad paralela (REST, WS, aislamiento, secretos DM)"] -.->|"Hito S1 antes de combate"| E3
-    SP -.->|"Hito S2 antes de visibilidad autoritativa"| E5
-    SP -.->|"Hito S3 antes de cierre"| E7
+    S3 -.->|"Bloquea"| E7
 ```
 
 ---
@@ -41,43 +63,55 @@ flowchart TD
 
 ---
 
-### Etapa 1 — Movimiento Táctico y Medición 2D
-- **Objetivo:** Consolidar el movimiento táctico preciso en 2D, la medición multi-segmento y el respeto estricto de obstáculos y reglas de cuadrícula antes de construir combate automático encima.
+### Etapa 1 — Movimiento Táctico y Medición 2D *(Dividida en 1A y 1B por dependencias de seguridad)*
+- **Objetivo:** Separar el trabajo puro de geometría, medición e interfaz táctica (ejecutable en paralelo sin introducir confianza ciega en el cliente) de la validación autoritativa de movimientos en el servidor (bloqueada hasta cerrar **Hito S1**).
 - **IDs del catálogo cubiertos:** `MOV-001` a `MOV-006`, `MED-001` a `MED-004`, `B2D-003`, `B2D-004`, `PAR-001` a `PAR-003`.
+
+#### Subetapa 1A — Geometría, medición y UX visual de movimiento 2D *(Habilitada tras Etapa 0, sin bloqueo S1)*
 - **Alcance técnico:**
-  - Movimiento de tokens individuales y grupales (`move_token` / `move_tokens`) con estela e interpolación visual suave (`MOV-005`) y desplazamiento por teclado (`MOV-006`).
-  - Medición de distancias y recorridos por puntos de paso (*waypoints*) mostrando consumo frente a `sheet.speed` (`MOV-004`).
-  - Reglas de cuadrícula configurables (`dnd5e`, `euclidean`, `manhattan`, `free`) compartidas en un módulo puro de geometría (`client/src/lib/geometry.ts` + espejo en Rust) y preparación para cuadrícula hexagonal (`B2D-004`).
-  - Restricciones de movimiento e integración con paredes, ventanas y puertas cerradas, considerando tamaño del token (`size > 1`) y validación de colisión/permisos también en el servidor.
-  - Módulo geométrico de áreas de efecto (círculo, cono, cubo, línea) y detección de tokens alcanzados (`MED-004`) para reutilizar en Etapa 3.
-  - Pruebas unitarias exhaustivas de cancelación (`Escape`), límites de velocidad, colisiones y sincronización multi-cliente.
-- **Ramas pequeñas sugeridas:**
-  1. `feat/tactical-geometry-and-waypoints`
-  2. `feat/movement-restrictions-and-server-validation`
-  3. `feat/aoe-token-intersection`
-- **Dependencias:** Etapa 0 aprobada.
-- **Riesgos:** Desincronización entre posición optimista del cliente y rechazo del servidor por pared/capa bloqueada; se mitiga revirtiendo la vista local ante rechazo `move_rejected` y cubriendo con pruebas unitarias.
-- **Criterios de aceptación:** Cero regresiones en `VttBoard.svelte`, `Escape` cancela sin emitir WS, medición coincide con `diagonal_rule`, el servidor rechaza movimientos ilegales de jugadores.
+  - Módulo puro de geometría táctica (`client/src/lib/geometry.ts`) para reglas de cuadrícula configurables (`dnd5e`, `euclidean`, `manhattan`, `free`) y preparación de cuadrícula hexagonal (`B2D-004`).
+  - Medición multi-segmento y recorridos por puntos de paso (*waypoints*) mostrando consumo frente a `sheet.speed` (`MOV-004`).
+  - Estela visual e interpolación suave (tween/lerp) en renderizado cliente (`MOV-005`) sin modificar reglas de permisos.
+  - Detección geométrica pura de tokens dentro de áreas de efecto (`MED-004`: círculo, cono, cubo, línea) para reutilización en Etapa 3.
+  - Pruebas unitarias de geometría, cálculo diagonal, waypoints, intersección AoE y cancelación con `Escape`.
+- **Rama pequeña sugerida:** `feat/tactical-geometry-and-waypoints`, `feat/aoe-token-intersection`.
+- **Dependencias:** Etapa 0 aprobada. *(No habilita ni da por cerrada la seguridad del movimiento en servidor.)*
+
+#### Subetapa 1B — Movimiento autoritativo en servidor y rechazo de movimientos ilegales *(BLOQUEADA por Hito S1 — Pendiente)*
+- **Alcance técnico:**
+  - Validación autoritativa en servidor de `move_token`, `move_tokens` y movimiento por teclado (`MOV-001`, `MOV-002`, `MOV-006`): identidad autenticada, propiedad del token o rol DM, bloqueo de capa y finitud de coordenadas (`NaN`/`Infinity`).
+  - Integración autoritativa con obstáculos, paredes, ventanas y puertas cerradas (`MOV-003`, `PAR-001`–`PAR-003`), considerando tamaño de token (`size > 1`).
+  - Protocolo de rechazo (`move_rejected`) con reversión limpia en el cliente y pruebas de sincronización y rechazo de movimientos ilegales.
+- **Rama pequeña sugerida:** `feat/movement-restrictions-and-server-validation`.
+- **Dependencias:** **Subetapa 1A** + **Hito S1 (Pendiente)** (`ADM-001`, `ADM-002`, `SEG-002`, `SEG-003`).
+- **Riesgos:** Desincronización entre posición optimista del cliente y rechazo del servidor por pared/capa bloqueada; se mitiga revirtiendo la vista local ante rechazo `move_rejected` y cubriendo con pruebas de integración.
+- **Criterios de aceptación (Etapa 1 completa):** Cero regresiones en `VttBoard.svelte`, `Escape` cancela sin emitir WS, medición coincide con `diagonal_rule`, y el servidor rechaza y revierte movimientos ilegales o no autorizados de jugadores.
 
 ---
 
-### Etapa 2 — Experiencia de Dados
-- **Objetivo:** Hacer configurable la visualización de tiradas sin interrumpir el flujo táctico del tablero ni forzar cambios de pestaña.
+### Etapa 2 — Experiencia de Dados *(Dividida en 2A y 2B por dependencias de seguridad)*
+- **Objetivo:** Hacer configurable la visualización de tiradas sin interrumpir el flujo táctico ni forzar cambios de pestaña, separando las mejoras de interfaz local de las garantías de privacidad/RNG en servidor.
 - **IDs del catálogo cubiertos:** `DAD-001` a `DAD-004`, `CHT-002`, `UX-001`.
+
+#### Subetapa 2A — Interfaz flotante, preferencias, historial, animaciones y sonidos *(Habilitada tras Etapa 0, sin bloqueo S1)*
 - **Alcance técnico:**
-  - Unificar `handleQuickRoll()` (`App.svelte:906-916`) y `handleRollFormula()` (`App.svelte:1534-1542`) respetando la preferencia de presentación del usuario.
-  - Implementar selector individual (jugador y DM): **modo en chat**, **ventana flotante superior derecha** o ambos.
-  - Ventana flotante con tamaños **compacto** y **ampliado**, botones de **minimizar/expandir** e **historial de tiradas** de la sesión.
+  - Unificar el flujo de presentación de `handleQuickRoll()` (`App.svelte:906-916`) y `handleRollFormula()` (`App.svelte:1534-1542`) respetando la preferencia del usuario.
+  - Implementar selector individual por jugador y DM: **modo dentro del chat**, **ventana flotante en esquina superior derecha** o ambos (sin forzar cambio a `sidebarTab = 'chat'` ni abrir `sidebarCollapsed` cuando se usa el modo flotante).
+  - Ventana flotante con tamaños **compacto** y **ampliado**, botones de **minimizar/expandir** e **historial de tiradas** en tiempo real de la sesión.
   - Preferencias individuales de **animaciones configurables** y **sonidos configurables** (reparando de paso `playSfx('spell')` -> `'thunder'` en `lightning_triggered`).
-  - Actualización en tiempo real vía `dice_rolled`, diseño responsive en `1728×864`, `1280×800`, `1024×768`, `850×700` y temas claro/oscuro.
-  - Tiradas secretas (`/gmroll` y botón secreto) entregadas al emisor **y** al DM autenticado sin filtrar a otros jugadores.
-  - Migrar iniciativa (`rollTokenInitiative`, `handleRollSheetInitiative`) y recargas de `Math.random()` al motor de servidor (`dice.rs`).
-- **Ramas pequeñas sugeridas:**
-  1. `feat/floating-dice-tray-and-preferences`
-  2. `fix/secret-rolls-dm-routing-and-server-rng`
-- **Dependencias:** Etapa 0 (y coordinación con `SEG-004` para entrega segura de tiradas secretas).
-- **Riesgos:** Solapamiento de la ventana flotante con la barra superior o el zoom HUD en `850×700`; mitigar validando las 4 resoluciones en ambos temas.
-- **Criterios de aceptación:** En modo flotante ninguna tirada cambia `sidebarTab` ni abre `sidebarCollapsed`; las preferencias persisten por usuario; las tiradas secretas solo las ven el autor y el DM.
+  - Diseño responsive validado en `1728×864`, `1280×800`, `1024×768`, `850×700` y temas claro/oscuro.
+- **Rama pequeña sugerida:** `feat/floating-dice-tray-and-preferences`.
+- **Dependencias:** Etapa 0 aprobada. *(No depende de nuevas garantías de autorización en servidor.)*
+
+#### Subetapa 2B — Tiradas secretas al DM autenticado y migración del RNG al servidor *(BLOQUEADA por Hito S1 — Pendiente)*
+- **Alcance técnico:**
+  - Enrutar tiradas secretas (`/gmroll`, `/gr` y `secret: true`) al emisor **y** a los DMs autenticados de la sala, sin filtrar nunca a otros jugadores ni reproducir pistas públicas.
+  - Derivar `sender` desde la sesión autenticada del socket (eliminando suplantación en `RollDice`).
+  - Migrar iniciativa (`rollTokenInitiative`, `handleRollSheetInitiative`) y recargas (`rollActionQuick`) desde `Math.random()` en cliente al motor del servidor (`server/src/dice.rs`).
+- **Rama pequeña sugerida:** `fix/secret-rolls-dm-routing-and-server-rng`.
+- **Dependencias:** **Subetapa 2A** + **Hito S1 (Pendiente)** (`ADM-001`, `ADM-002`, `SEG-003`, `SEG-004` parcial para tiradas).
+- **Riesgos:** Solapamiento de la ventana flotante con la barra superior o el zoom HUD en `850×700`, o fuga de tiradas secretas antes de autenticar el rol DM; mitigar validando las 4 resoluciones en ambos temas y bloqueando 2B detrás de S1.
+- **Criterios de aceptación (Etapa 2 completa):** En modo flotante ninguna tirada cambia `sidebarTab` ni abre `sidebarCollapsed`; las preferencias persisten por usuario; todas las tiradas de juego usan `dice.rs` y las secretas solo las ven el autor y el DM autenticado.
 
 ---
 
@@ -98,7 +132,7 @@ flowchart TD
   1. `feat/combat-schema-normalization-and-defenses`
   2. `feat/board-targeting-and-aoe-capture`
   3. `feat/server-combat-resolution-and-revert`
-- **Dependencias:** Etapa 1 (`MED-004` detección AoE), Etapa 2 (presentación de resultados) y **Hito de Seguridad S1** (autorización WS + identidad del remitente).
+- **Dependencias:** **Subetapa 1B** (`MOV-003` + `MED-004`), **Subetapa 2B** (resultados/RNG servidor) y **Hito S1 (Pendiente)** (autorización WS, identidad del remitente y aislamiento de sala). No puede iniciarse sin S1 cerrado.
 - **Riesgos:** Complejidad de reglas D&D 5e con efectos especiales o conjuros sin daño; mitigar soportando confirmación DM y edición/reversión directa de cada objetivo.
 - **Criterios de aceptación:** Ningún ataque se resuelve como salvación ni viceversa; todas las tiradas y deducciones de PG ocurren en servidor; el DM puede revertir un lote completo restaurando PV y condiciones previas; pruebas unitarias en Rust y TypeScript cubren críticos, mitad por salvación, resistencias e inmunidades.
 
@@ -119,7 +153,7 @@ flowchart TD
   2. `feat/map-editor-terrain-water-and-paths`
   3. `feat/map-editor-rooms-walls-and-portals`
   4. `feat/map-editor-objects-prefabs-and-export`
-- **Dependencias:** Etapa 1 (`PAR-*`, `B2D-*`), módulo `GAL-001` consolidado.
+- **Dependencias:** **Subetapa 1A** (`PAR-*`, `B2D-*`) para prototipado de lienzo/herramientas locales del editor; **Hito S1 (Pendiente)** es obligatorio antes de habilitar guardado/publicación autorizada de escenas en servidor y **Hito S3 (Pendiente)** antes de subir/almacenar recursos externos o archivos binarios (`GAL-001`, `GAL-003`).
 - **Riesgos:** Peso de proyectos grandes en JSON/SQLite o texturas en WebGL; mitigar usando capas serializables compactas, compresión de texturas y guardado incremental.
 - **Criterios de aceptación:** Crear un mapa desde cero con terreno, agua, camino, habitación, puertas y muebles; deshacer/rehacer pasos; exportar `.dd2vtt`/JSON y cargarlo en el tablero 2D sin pérdida de paredes ni rejilla.
 
@@ -138,7 +172,7 @@ flowchart TD
   1. `feat/bright-dim-light-and-darkvision`
   2. `feat/server-fog-and-token-visibility-filtering`
   3. `feat/ambience-consolidation-and-animated-maps`
-- **Dependencias:** Etapa 4 (mapas con edificios/puertas/alturas) y **Hito de Seguridad S2** (filtrado autoritativo por jugador).
+- **Dependencias:** Etapa 4 (mapas con edificios/puertas/alturas) y **Hito S2 (Pendiente)** (filtrado autoritativo por jugador y protección de secretos DM, heredando **Hito S1**). No puede cerrarse sin S2.
 - **Riesgos:** Coste de CPU al recalcular visibilidad por jugador en servidor; mitigar calculando por escena solo al mover tokens/abrir puertas y cacheando polígonos.
 - **Criterios de aceptación:** Un jugador no recibe en red tokens ocultos tras muros cerrados; Darkvision permite ver en escala de grises sin luz; puertas cerradas con llave solo las abre el DM.
 
@@ -157,7 +191,7 @@ flowchart TD
   1. `fix/3d-grid-resize-and-tools-parity`
   2. `feat/3d-fog-walls-and-props-editing`
   3. `feat/3d-terrain-elevation-buildings-and-gltf`
-- **Dependencias:** Etapa 1, Etapa 4 y Etapa 5.
+- **Dependencias:** **Subetapa 1B**, Etapa 4 y Etapa 5 (hereda **Hito S1** e **Hito S2**; la importación de recursos/modelos requiere **Hito S3**).
 - **Riesgos:** Fugas de memoria WebGL o caída de FPS en GPU integradas; mitigar con reutilización de geometrías/materiales, límite de luces activas y modos de calidad (`low`/`medium`/`high`).
 - **Criterios de aceptación:** Cambiar de vista 2D a 3D conserva selección, herramientas, puertas, niebla y objetivos de combate sin fugas de memoria WebGL.
 
@@ -176,38 +210,51 @@ flowchart TD
   1. `refactor/server-modules-and-async-sqlite`
   2. `feat/ws-resync-and-room-eviction`
   3. `test/e2e-accessibility-and-performance-audit`
-- **Dependencias:** Etapas 1 a 6 y cierre de **Hito de Seguridad S3**.
+- **Dependencias:** Etapas 3 y 6, y cierre completo de **Hito S1**, **Hito S2** e **Hito S3 (Pendiente)**.
 - **Criterios de aceptación:** `npm run check`, `npm run build`, pruebas de cliente y `cargo test` ampliados pasan al 100%; auditoría de seguridad y rendimiento sin hallazgos críticos abiertos.
 
 ---
 
-## 3. Línea de Trabajo Independiente: Seguridad Paralela
+## 3. Línea de Trabajo Independiente: Seguridad Paralela *(Estado actual: Hitos S1, S2 y S3 Pendientes)*
 
-Esta línea corre **en paralelo** a las etapas funcionales y tiene prioridad bloqueante en sus tres hitos (`S1`, `S2`, `S3`):
+Esta línea corre **en paralelo** a las etapas funcionales y sus tres hitos (`S1`, `S2`, `S3`) —todos actualmente **pendientes**— actúan como **bloqueos reales** sobre cualquier implementación que requiera identidad autenticada, permisos DM/jugador, filtrado de secretos o mutaciones seguras en servidor:
+
+| Hito (Estado) | Qué desbloquea al cerrarse | Qué queda bloqueado mientras siga pendiente |
+|---|---|---|
+| **Hito S1 — Pendiente** | Autorización REST/WS (`ADM-001`, `ADM-002`, `SEG-001`, `SEG-002`), aislamiento de salas (`SEG-003`), anti-suplantación de `sender`, fix `Option<Option<T>>`, validación numérica/económica (`BuyShopItem`, `GrantLoot`), RNG servidor y enrutamiento secreto de `/gmroll`. | **Subetapa 1B** (movimiento autoritativo), **Subetapa 2B** (tiradas secretas al DM y RNG servidor), **Etapa 3** (combate automático), y guardado/publicación autorizada de escenas en **Etapa 4**. |
+| **Hito S2 — Pendiente** | Filtrado autoritativo por rol/jugador en servidor (`SEG-004`: `private_notes`, capa `gm`, `hide_name`, pines/handouts ocultos y tokens fuera de línea de visión). | **Etapa 5** (escenarios avanzados, niebla y visibilidad autoritativa) y cierre de paridad de niebla en **Etapa 6**. |
+| **Hito S3 — Pendiente** | Validación de URLs/MIME en servidor, almacenamiento seguro de recursos subidos y saneamiento completo de `AssetsPropsModal` / `localStorage`. | Carga segura de assets/modelos externos en **Etapas 4 y 6** y cierre de **Etapa 7**. |
 
 | Área de seguridad | Brecha actual detectada en auditoría | Acción requerida | Hito límite |
 |---|---|---|---|
-| **Autenticación y sesiones** | `gm_secret` en texto plano solo al enviar `Join`; si está vacío cualquiera entra como DM; sin tokens para REST. | Emitir token/sesión firmada por conexión y sala; exigir política segura cuando no hay PIN; verificación en tiempo constante / hash. | **Hito S1** (antes de Etapa 3) |
-| **Autorización REST y WS** | Ningún endpoint `/api/*` exige auth; `allowed_gm` nunca se comprueba tras `Join`; `POST /api/campaigns` usa `INSERT OR REPLACE`. | Middleware/guardas de rol DM o propietario en cada mutación WS y REST; prohibir sobrescritura de campañas/manuales builtin. | **Hito S1** (antes de Etapa 3) |
-| **Aislamiento de salas** | `SwitchScene` (`ws.rs:1645`) carga cualquier `scene_id` de la DB sin comprobar `room_id`. | Validar `scene.room_id == current_room.id` en cada operación de escena, handout o token. | **Hito S1** (antes de Etapa 3) |
-| **Anti-suplantación de remitentes** | `Chat`, `RollDice` y `PingMap` aceptan `sender` arbitrario enviado por el cliente. | Ignorar `sender` entrante para identidad y derivarlo siempre del `RoomUser` autenticado en servidor. | **Hito S1** (antes de Etapa 3) |
-| **Protección de info privada del DM** | `private_notes` en `GET /api/campaigns` y `Welcome`; tokens `gm`/`hide_name`, pines ocultos y broadcasts de handouts filtran datos a jugadores; `/gmroll` no llega al DM. | Proyectar payloads por rol en servidor (`filter_for_player`) antes de serializar REST y WS; enrutar `/gmroll` solo a emisor y DM. | **Hito S2** (antes de Etapa 5; `private_notes` e info de combate en S1) |
-| **Validación de acciones en servidor** | `BuyShopItem` acepta `price_gp < 0`; `GrantLoot` solo da ítems a `token_ids[0]` y acepta monedas negativas; `UpdateToken` tiene bug `Option<Option<T>>`; `NaN`/`Infinity` sin validar. | Deserializador `double_option`, validación de rangos/finitud y enums tipados, RNG en servidor para iniciativa/combate/recargas. | **Hito S1** |
-| **Seguridad de recursos y archivos** | Sin endpoint seguro de subida binaria; URLs en `POST /api/assets` sin validación servidor; `AssetsPropsModal` pasa URL sin `sanitizeMediaUrl` en un flujo. | Validar esquemas/tamaño/MIME en servidor y cliente; sanitizar `localStorage` macros y URLs antes de persistir o renderizar. | **Hito S3** (antes de Etapa 7) |
+| **Autenticación y sesiones** | `gm_secret` en texto plano solo al enviar `Join`; si está vacío cualquiera entra como DM; sin tokens para REST. | Emitir token/sesión firmada por conexión y sala; exigir política segura cuando no hay PIN; verificación en tiempo constante / hash. | **Hito S1 (Pendiente)** |
+| **Autorización REST y WS** | Ningún endpoint `/api/*` exige auth; `allowed_gm` nunca se comprueba tras `Join`; `POST /api/campaigns` usa `INSERT OR REPLACE`. | Middleware/guardas de rol DM o propietario en cada mutación WS y REST; prohibir sobrescritura de campañas/manuales builtin. | **Hito S1 (Pendiente)** |
+| **Aislamiento de salas** | `SwitchScene` (`ws.rs:1645`) carga cualquier `scene_id` de la DB sin comprobar `room_id`. | Validar `scene.room_id == current_room.id` en cada operación de escena, handout o token. | **Hito S1 (Pendiente)** |
+| **Anti-suplantación de remitentes** | `Chat`, `RollDice` y `PingMap` aceptan `sender` arbitrario enviado por el cliente. | Ignorar `sender` entrante para identidad y derivarlo siempre del `RoomUser` autenticado en servidor. | **Hito S1 (Pendiente)** |
+| **Protección de info privada del DM** | `private_notes` en `GET /api/campaigns` y `Welcome`; tokens `gm`/`hide_name`, pines ocultos y broadcasts de handouts filtran datos a jugadores; `/gmroll` no llega al DM. | Proyectar payloads por rol en servidor (`filter_for_player`) antes de serializar REST y WS; enrutar `/gmroll` solo a emisor y DM. | **Hito S2 (Pendiente)** *(`private_notes` y `/gmroll` en S1)* |
+| **Validación de acciones en servidor** | `BuyShopItem` acepta `price_gp < 0`; `GrantLoot` solo da ítems a `token_ids[0]` y acepta monedas negativas; `UpdateToken` tiene bug `Option<Option<T>>`; `NaN`/`Infinity` sin validar. | Deserializador `double_option`, validación de rangos/finitud y enums tipados, RNG en servidor para iniciativa/combate/recargas. | **Hito S1 (Pendiente)** |
+| **Seguridad de recursos y archivos** | Sin endpoint seguro de subida binaria; URLs en `POST /api/assets` sin validación servidor; `AssetsPropsModal` pasa URL sin `sanitizeMediaUrl` en un flujo. | Validar esquemas/tamaño/MIME en servidor y cliente; sanitizar `localStorage` macros y URLs antes de persistir o renderizar. | **Hito S3 (Pendiente)** |
 
 ---
 
 ## 4. Decisiones que Requieren Confirmación (Usuario + ChatGPT)
 
-Antes de iniciar la Etapa 1, confirmar las siguientes decisiones de diseño y producto:
+*(Ninguna de estas 7 decisiones está aprobada ni implementada. Las alternativas técnicas se incluyen únicamente como referencia para facilitar la revisión.)*
 
 1. **Política de autenticación sin PIN de DM:** Cuando una campaña se crea sin `gm_secret`, ¿cualquiera puede reclamar rol DM al conectarse (solo recomendado para mesas locales confiables) o debe generarse automáticamente un código de anfitrión/DM obligatorio?
+   - *Alternativa técnica sugerida (pendiente de aprobación):* Generar automáticamente un código DM aleatorio al crear la campaña cuando el campo quede vacío y permitir desactivar el requisito solo con una bandera explícita de "mesa local abierta".
 2. **Autoridad del movimiento frente a paredes:** Si un jugador intenta mover su token a través de una pared cerrada, ¿el servidor debe **bloquear y revertir** el movimiento por defecto con un botón de "DM permite atravesar / modo fantasma", o solo bloquear en cliente cuando esté activado en la escena?
+   - *Alternativa técnica sugerida (pendiente de aprobación):* Validar la colisión en servidor por defecto cuando `walls` estén presentes y ofrecer al DM un interruptor temporal por token o escena para ignorar obstáculos.
 3. **Resolución automática de combate — umbral de confirmación:** En conjuros AoE o ataques automáticos, ¿aplicar daño inmediatamente tras confirmar el lanzador (con botón de "Deshacer/Revertir" para el DM) o abrir una pausa previa de aprobación del DM por defecto?
+   - *Alternativa técnica sugerida (pendiente de aprobación):* Ejecución directa para ataques simples confirmados por el lanzador con snapshot reversible por el DM, reservando pausa previa opcional cuando haya objetivos ocultos o casos ambiguos.
 4. **Criterio de intersección en AoE:** Para conos, círculos y líneas sobre cuadrícula 5e, ¿usar criterio "toca la casilla/centro del token" (estilo D&D 5e en cuadrícula) o intersección geométrica exacta configurable por escena?
+   - *Alternativa técnica sugerida (pendiente de aprobación):* Soportar intersección geométrica de la huella del token (`size × grid.size`) con parámetro configurable por escena (`grid_cell` vs `exact_geometry`).
 5. **Almacenamiento de recursos e imágenes del Editor de Mapas:** ¿El editor guardará los assets subidos por el usuario como archivos en disco gestionados por el servidor (nuevo endpoint autenticado `/api/uploads`) o manteniendo URLs/WebP optimizados en SQLite?
+   - *Alternativa técnica sugerida (pendiente de aprobación):* Guardar archivos binarios en un directorio gestionado por el servidor con hash/MIME validado tras Hito S3 y almacenar solo metadatos y rutas relativas en SQLite.
 6. **Alcance del soporte 3D:** ¿Priorizar modelos procedurales ligeros + importación `.glb`/`.gltf` opcional en Etapa 6, o mantener exclusivamente el catálogo procedural propio ampliado?
+   - *Alternativa técnica sugerida (pendiente de aprobación):* Mantener el catálogo procedural como base ligera y añadir cargador `.glb`/`.gltf` optativo con límite de triángulos/tamaño en Etapa 6.
 7. **Persistencia de historial de chat y macros:** ¿Guardar historial de chat y macros en SQLite por campaña/usuario en lugar de memoria volátil y `localStorage`?
+   - *Alternativa técnica sugerida (pendiente de aprobación):* Persistir últimos mensajes de chat por campaña en SQLite (filtrando susurros/secretos) y sincronizar macros por perfil sin perder caché local de respaldo.
 
 ---
 
