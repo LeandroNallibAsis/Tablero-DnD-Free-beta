@@ -23,6 +23,11 @@
   import TokenEditorModal from './components/TokenEditorModal.svelte';
   import { VttAudioEngine } from './lib/audio';
   import {
+    getDeletableTokenIds,
+    isEditableElement,
+    shouldHandleDeleteShortcut,
+  } from './lib/board2d';
+  import {
     DEFAULT_AUDIO_STATE,
     DEFAULT_GRID_CONFIG,
     createCleanCampaignSessionState,
@@ -331,6 +336,7 @@
   let fileInputEl = $state<HTMLInputElement | null>(null);
   let newTokenAvatarInputEl = $state<HTMLInputElement | null>(null);
   let topbarEl = $state<HTMLElement | null>(null);
+  let board2dRef = $state<{ cancelActiveInteraction: () => boolean } | null>(null);
 
   const toolLabels: Record<BoardTool, string> = {
     select: 'Mover',
@@ -575,8 +581,11 @@
         }
         case 'token_removed':
           tokens = tokens.filter((t) => t.id !== msg.id);
+          if (selectedTokenIds.includes(msg.id)) {
+            selectedTokenIds = selectedTokenIds.filter((id) => id !== msg.id);
+          }
           if (selectedTokenId === msg.id) {
-            selectedTokenId = null;
+            selectedTokenId = selectedTokenIds[0] ?? null;
           }
           break;
         case 'turn_updated':
@@ -1822,10 +1831,32 @@
     socket.send({ type: 'award_xp', token_ids: tokenIds, xp_each: xpEach, reason });
   }
 
+  function handleSelectSingleToken(id: string | null) {
+    selectedTokenId = id;
+    if (id === null) {
+      selectedTokenIds = [];
+    } else if (!selectedTokenIds.includes(id)) {
+      selectedTokenIds = [id];
+    }
+  }
+
   function handleDeleteSelected() {
-    if (status !== 'connected' || !selectedTokenId) return;
-    socket.send({ type: 'remove_token', id: selectedTokenId });
-    selectedTokenId = null;
+    if (status !== 'connected') return;
+    const deletableIds = getDeletableTokenIds(selectedTokenIds, selectedTokenId, tokens, {
+      effectiveIsGm,
+      userName,
+      layersState,
+    });
+    if (deletableIds.length === 0) return;
+    for (const id of deletableIds) {
+      socket.send({ type: 'remove_token', id });
+    }
+    const removedSet = new Set(deletableIds);
+    selectedTokenIds = selectedTokenIds.filter((id) => !removedSet.has(id));
+    selectedTokenId =
+      selectedTokenId && !removedSet.has(selectedTokenId)
+        ? selectedTokenId
+        : (selectedTokenIds[0] ?? null);
     openMenu = null;
   }
 
@@ -1992,7 +2023,9 @@
   }
 
   function handleKeyDown(e: KeyboardEvent) {
+    if (isEditableElement(document.activeElement as HTMLElement | null)) return;
     if (e.key === 'Escape') {
+      board2dRef?.cancelActiveInteraction();
       if (openMenu && topbarEl) {
         const openTrigger = topbarEl.querySelector('.menu-trigger.open') as HTMLElement | null;
         openMenu = null;
@@ -2000,11 +2033,26 @@
       } else {
         openMenu = null;
       }
+      pendingTextPos = null;
+      pendingPinPos = null;
+      activePinPopup = null;
+      if (tool !== 'select') {
+        tool = 'select';
+      }
+      if (selectedTokenId !== null || selectedTokenIds.length > 0) {
+        selectedTokenId = null;
+        selectedTokenIds = [];
+      }
       return;
     }
-    const tag = document.activeElement?.tagName;
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
-    if ((e.key === 'Delete' || e.key === 'Backspace') && selectedTokenId) {
+    if (
+      shouldHandleDeleteShortcut(
+        e.key,
+        document.activeElement as HTMLElement | null,
+        Boolean(selectedTokenId || selectedTokenIds.length > 0)
+      )
+    ) {
+      e.preventDefault();
       handleDeleteSelected();
     } else if ((e.key === 'q' || e.key === 'Q') && selectedTokenId) {
       rotateSelectedToken(-45);
@@ -3418,7 +3466,7 @@
           {cameraLocked}
           {spawnZone}
           onSetSpawnZone={handleSetSpawnZone}
-          onSelectToken={(id) => (selectedTokenId = id)}
+          onSelectToken={handleSelectSingleToken}
           onSelectTokens={(ids) => (selectedTokenIds = ids)}
           onMoveToken={handleMoveToken}
           onToggleDoor={handleToggleDoor}
@@ -3432,6 +3480,7 @@
       {:else}
       {#key graphicsQuality}
       <VttBoard
+        bind:this={board2dRef}
         sceneId={activeSceneId}
         {tokens}
         {mapUrl}
@@ -3471,7 +3520,7 @@
         {cameraLocked}
         {spawnZone}
         onSetSpawnZone={handleSetSpawnZone}
-        onSelectToken={(id) => (selectedTokenId = id)}
+        onSelectToken={handleSelectSingleToken}
         onSelectTokens={(ids) => (selectedTokenIds = ids)}
         onMoveToken={handleMoveToken}
         onMoveTokens={handleMoveTokens}
@@ -3887,9 +3936,9 @@
                 class:selected={token.id === selectedTokenId}
                 role="button"
                 tabindex="0"
-                onclick={() => (selectedTokenId = token.id)}
+                onclick={() => handleSelectSingleToken(token.id)}
                 onkeydown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') selectedTokenId = token.id;
+                  if (e.key === 'Enter' || e.key === ' ') handleSelectSingleToken(token.id);
                 }}
               >
                 <div class="combat-card-top">
@@ -4036,7 +4085,7 @@
           tokens={characterTokens}
           {selectedTokenId}
           {activeTurnId}
-          onSelectToken={(id) => (selectedTokenId = id)}
+          onSelectToken={handleSelectSingleToken}
           onOpenSheet={(id) => (openSheetTokenId = id)}
         />
       {/if}

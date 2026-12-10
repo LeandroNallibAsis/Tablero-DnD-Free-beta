@@ -3,6 +3,16 @@
   import { Application, Circle, Container, Graphics, Sprite, Text, Texture } from 'pixi.js';
   import { sanitizeMediaUrl } from '../lib/security';
   import {
+    BOARD_MAX_ZOOM,
+    BOARD_MIN_ZOOM,
+    BOARD_ZOOM_STEP,
+    cancelTemporaryInteraction,
+    clampBoardZoom,
+    computeFitCamera,
+    shouldRebuildTokenSprite,
+    type TemporaryInteractionState,
+  } from '../lib/board2d';
+  import {
     LAYER_RENDER_ORDER,
     type AmbientLight,
     type AmbientSettings,
@@ -224,6 +234,8 @@
     size: number;
     color: string;
     display2d: 'circle' | 'image';
+    gridSize: number;
+    hasAvatar: boolean;
     layer: TokenLayer;
     display3d: 'standee' | 'flat' | 'model3d';
     radius: number;
@@ -262,7 +274,14 @@
     drift: (Math.random() - 0.5) * 0.6,
   }));
 
-  let draggingProp: { prop: MapProp; container: Container; ox: number; oy: number } | null = null;
+  let draggingProp: {
+    prop: MapProp;
+    container: Container;
+    ox: number;
+    oy: number;
+    originX: number;
+    originY: number;
+  } | null = null;
   let draggingId: string | null = null;
   let dragOffset = { x: 0, y: 0 };
   let dragOriginWorld = { x: 0, y: 0 };
@@ -278,6 +297,9 @@
   let camX = 420;
   let camY = 320;
   let camZoom = 1;
+  let camZoomPct = $state(100);
+  let isDestroyed = false;
+  let resizeObserver: ResizeObserver | null = null;
 
   let isMeasuring = false;
   let activeMeasureTool: Exclude<BoardTool, 'select' | 'ping' | 'draw_text' | 'pin' | 'spawn_zone'> =
@@ -291,8 +313,8 @@
 
   const WORLD_SIZE = 3000;
   const FOG_SCALE = 2;
-  const MIN_ZOOM = 0.25;
-  const MAX_ZOOM = 3;
+  const MIN_ZOOM = BOARD_MIN_ZOOM;
+  const MAX_ZOOM = BOARD_MAX_ZOOM;
 
   const CONDITION_COLORS: Record<string, number> = {
     Concentración: 0x38bdf8,
@@ -318,6 +340,10 @@
       autoDensity: true,
       resolution: res,
     });
+    if (isDestroyed || !containerEl) {
+      pixiApp.destroy(true, { children: true });
+      return;
+    }
     containerEl.appendChild(pixiApp.canvas);
     app = pixiApp;
 
@@ -482,6 +508,13 @@
       applyCameraTransform();
     });
 
+    if (typeof ResizeObserver !== 'undefined') {
+      resizeObserver = new ResizeObserver(() => {
+        syncCanvasSize();
+      });
+      resizeObserver.observe(containerEl);
+    }
+
     pixiApp.stage.on('pointerdown', (e) => {
       if (!worldLayer) return;
 
@@ -547,6 +580,7 @@
 
       if (!draggingId) {
         onSelectToken(null);
+        onSelectTokens?.([]);
         if (!cameraLocked || isGm) {
           isPanning = true;
           panStart = { x: e.global.x, y: e.global.y };
@@ -646,7 +680,7 @@
 
       if (isBoxSelecting) {
         isBoxSelecting = false;
-        rulerGraphics?.clear();
+        clearPreviewOverlay();
         const minX = Math.min(boxStart.x, boxEnd.x);
         const maxX = Math.max(boxStart.x, boxEnd.x);
         const minY = Math.min(boxStart.y, boxEnd.y);
@@ -729,8 +763,7 @@
           });
         }
 
-        rulerGraphics?.clear();
-        if (rulerLabel) rulerLabel.visible = false;
+        clearPreviewOverlay();
       }
 
       if (draggingProp) {
@@ -878,6 +911,43 @@
     return Math.max(0.42, Math.cos(rad));
   }
 
+  function clearPreviewOverlay() {
+    rulerGraphics?.clear();
+    if (rulerLabel) rulerLabel.visible = false;
+  }
+
+  export function cancelActiveInteraction(): boolean {
+    const snapshot: TemporaryInteractionState<MapProp, Container> = {
+      isMeasuring,
+      isBoxSelecting,
+      isPanning,
+      draggingId,
+      draggingProp,
+      dragOriginWorld,
+      groupDragOrigins,
+      freehandPoints,
+      lastMeasureLabel,
+    };
+    const canceled = cancelTemporaryInteraction(snapshot, {
+      getTokenContainer: (id) => tokenSprites.get(id)?.container,
+      clearPreview: clearPreviewOverlay,
+      onCancelPan: () => {
+        camX = panStartCam.x;
+        camY = panStartCam.y;
+        applyCameraTransform();
+        emitViewportCenter();
+      },
+    });
+    isMeasuring = snapshot.isMeasuring;
+    isBoxSelecting = snapshot.isBoxSelecting;
+    isPanning = snapshot.isPanning;
+    draggingId = snapshot.draggingId;
+    draggingProp = snapshot.draggingProp;
+    freehandPoints = snapshot.freehandPoints as DrawPoint[];
+    lastMeasureLabel = snapshot.lastMeasureLabel;
+    return canceled;
+  }
+
   function applyCameraTransform() {
     if (!cameraTiltLayer || !worldLayer || !app) return;
     const tiltY = getTiltScaleY();
@@ -891,8 +961,86 @@
     worldLayer.scale.set(camZoom);
     worldLayer.rotation = yawRad;
     worldLayer.position.set(0, 0);
+    camZoomPct = Math.round(camZoom * 100);
 
     updateAllToken3DTransforms();
+  }
+
+  function syncCanvasSize() {
+    if (!app || !containerEl || isDestroyed) return;
+    const width = Math.floor(containerEl.clientWidth);
+    const height = Math.floor(containerEl.clientHeight);
+    if (width <= 0 || height <= 0) return;
+    if (
+      Math.abs(app.screen.width - width) >= 1 ||
+      Math.abs(app.screen.height - height) >= 1
+    ) {
+      app.renderer.resize(width, height);
+    }
+    if (bgHitLayer) {
+      bgHitLayer.hitArea = app.screen;
+    }
+    app.stage.hitArea = app.screen;
+    applyCameraTransform();
+  }
+
+  function zoomBy(factor: number) {
+    if (cameraLocked && !isGm) return;
+    if (!app) return;
+    const nextZoom = clampBoardZoom(camZoom * factor);
+    if (nextZoom === camZoom) return;
+    camZoom = nextZoom;
+    applyCameraTransform();
+    emitViewportCenter();
+  }
+
+  function resetZoom100() {
+    if (cameraLocked && !isGm) return;
+    if (!app) return;
+    camZoom = 1;
+    applyCameraTransform();
+    emitViewportCenter();
+  }
+
+  function fitCameraToMap() {
+    if (cameraLocked && !isGm) return;
+    if (!app) return;
+
+    let bounds: { minX: number; minY: number; maxX: number; maxY: number } | null = null;
+    if (currentMapSprite && currentMapSprite.width > 0 && currentMapSprite.height > 0) {
+      bounds = {
+        minX: currentMapSprite.x,
+        minY: currentMapSprite.y,
+        maxX: currentMapSprite.x + currentMapSprite.width,
+        maxY: currentMapSprite.y + currentMapSprite.height,
+      };
+    } else {
+      const visible = tokens.filter((t) =>
+        isTokenVisibleInView(t, isGm, activeLayer, layersState)
+      );
+      if (visible.length > 0) {
+        const gs = Math.max(20, grid.size || 50);
+        let minX = Infinity;
+        let minY = Infinity;
+        let maxX = -Infinity;
+        let maxY = -Infinity;
+        for (const tok of visible) {
+          const half = ((tok.size || 1) * gs) / 2 + gs;
+          minX = Math.min(minX, tok.x - half);
+          minY = Math.min(minY, tok.y - half);
+          maxX = Math.max(maxX, tok.x + half);
+          maxY = Math.max(maxY, tok.y + half);
+        }
+        bounds = { minX, minY, maxX, maxY };
+      }
+    }
+
+    const fit = computeFitCamera(app.screen.width, app.screen.height, bounds);
+    camX = fit.x;
+    camY = fit.y;
+    camZoom = fit.zoom;
+    applyCameraTransform();
+    emitViewportCenter();
   }
 
   function emitViewportCenter() {
@@ -1218,6 +1366,8 @@
             container: box,
             ox: localPos.x - box.x,
             oy: localPos.y - box.y,
+            originX: box.x,
+            originY: box.y,
           };
         });
       } else {
@@ -2114,7 +2264,27 @@
       let entry = tokenSprites.get(token.id);
       const disp2d = token.display_2d ?? 'circle';
       const tokSize = token.size || 1;
-      if (entry && (entry.size !== tokSize || entry.color !== token.color || entry.display2d !== disp2d)) {
+      const gs = Math.max(20, grid.size || 50);
+      const hasAvatar = Boolean(sanitizeMediaUrl(token.avatar));
+      if (
+        entry &&
+        shouldRebuildTokenSprite(
+          {
+            size: entry.size,
+            color: entry.color,
+            display2d: entry.display2d,
+            gridSize: entry.gridSize,
+            hasAvatar: entry.hasAvatar,
+          },
+          {
+            size: tokSize,
+            color: token.color,
+            display2d: disp2d,
+            gridSize: gs,
+            hasAvatar,
+          }
+        )
+      ) {
         entry.container.parent?.removeChild(entry.container);
         entry.container.destroy({ children: true });
         tokenSprites.delete(token.id);
@@ -2323,6 +2493,7 @@
     const size = token.size || 1;
     const gs = Math.max(20, grid.size || 50);
     const radius = (gs * size) / 2 - 4;
+    const hasAvatar = Boolean(sanitizeMediaUrl(token.avatar));
 
     const group = new Container();
     group.x = token.x;
@@ -2359,7 +2530,7 @@
     group.addChild(standeeGroup);
 
     const bgCircle = new Graphics();
-    if (!(token.display_2d === 'image' && token.avatar)) {
+    if (!(token.display_2d === 'image' && hasAvatar)) {
       bgCircle.circle(0, 0, radius).fill(token.color);
     }
     standeeGroup.addChild(bgCircle);
@@ -2368,7 +2539,7 @@
     standeeGroup.addChild(avatarContainer);
 
     const borderCircle = new Graphics();
-    if (!(token.display_2d === 'image' && token.avatar)) {
+    if (!(token.display_2d === 'image' && hasAvatar)) {
       borderCircle.circle(0, 0, radius).stroke({ width: 2.5, color: 0xf8fafc });
     }
     standeeGroup.addChild(borderCircle);
@@ -2453,6 +2624,8 @@
       size,
       color: token.color,
       display2d: token.display_2d ?? 'circle',
+      gridSize: gs,
+      hasAvatar,
       layer: normalizeLayer(token.layer),
       display3d: token.display_3d ?? 'standee',
       radius,
@@ -2511,6 +2684,7 @@
   });
 
   $effect(() => {
+    void grid.size;
     syncTokens(tokens, selectedTokenId, selectedTokenIds, activeTurnId);
   });
 
@@ -2581,6 +2755,9 @@
   });
 
   onDestroy(() => {
+    isDestroyed = true;
+    resizeObserver?.disconnect();
+    resizeObserver = null;
     app?.destroy(true, { children: true });
     app = null;
   });
@@ -2594,7 +2771,58 @@
   bind:this={containerEl}
   onwheel={handleWheel}
   oncontextmenu={(e) => e.preventDefault()}
-></div>
+>
+  {#if !view3D}
+    <div
+      class="zoom2d-hud"
+      role="group"
+      aria-label="Controles de zoom del tablero 2D"
+      onpointerdown={(e) => e.stopPropagation()}
+      onwheel={(e) => e.stopPropagation()}
+    >
+      <button
+        type="button"
+        class="zoom2d-btn"
+        onclick={() => zoomBy(1 / BOARD_ZOOM_STEP)}
+        disabled={(cameraLocked && !isGm) || camZoomPct <= Math.round(BOARD_MIN_ZOOM * 100)}
+        title="Alejar (−)"
+        aria-label="Alejar zoom"
+      >
+        −
+      </button>
+      <button
+        type="button"
+        class="zoom2d-pct"
+        onclick={resetZoom100}
+        disabled={cameraLocked && !isGm}
+        title="Restablecer zoom al 100%"
+        aria-label="Restablecer zoom al 100%"
+      >
+        {camZoomPct}%
+      </button>
+      <button
+        type="button"
+        class="zoom2d-btn"
+        onclick={() => zoomBy(BOARD_ZOOM_STEP)}
+        disabled={(cameraLocked && !isGm) || camZoomPct >= Math.round(BOARD_MAX_ZOOM * 100)}
+        title="Acercar (+)"
+        aria-label="Acercar zoom"
+      >
+        +
+      </button>
+      <button
+        type="button"
+        class="zoom2d-btn zoom2d-fit"
+        onclick={fitCameraToMap}
+        disabled={cameraLocked && !isGm}
+        title="Centrar / ajustar al mapa"
+        aria-label="Centrar y ajustar cámara al mapa"
+      >
+        ⌖
+      </button>
+    </div>
+  {/if}
+</div>
 
 <style>
   .board-container {
@@ -2612,5 +2840,86 @@
     display: block;
     width: 100%;
     height: 100%;
+  }
+
+  .zoom2d-hud {
+    position: absolute;
+    top: 0.7rem;
+    right: 0.7rem;
+    z-index: 12;
+    display: inline-flex;
+    align-items: center;
+    gap: 0.2rem;
+    padding: 0.25rem;
+    border-radius: 9px;
+    background: rgba(15, 23, 42, 0.88);
+    border: 1px solid #334155;
+    box-shadow: 0 4px 14px rgba(2, 6, 23, 0.45);
+    backdrop-filter: blur(6px);
+  }
+
+  .zoom2d-btn,
+  .zoom2d-pct {
+    background: #1e293b;
+    color: #e2e8f0;
+    border: 1px solid #334155;
+    border-radius: 6px;
+    height: 26px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    padding: 0 0.42rem;
+    line-height: 1;
+  }
+
+  .zoom2d-btn {
+    min-width: 26px;
+    font-size: 0.92rem;
+  }
+
+  .zoom2d-pct {
+    min-width: 46px;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .zoom2d-btn:hover:not(:disabled),
+  .zoom2d-pct:hover:not(:disabled) {
+    background: #334155;
+    border-color: #60a5fa;
+  }
+
+  .zoom2d-btn:disabled,
+  .zoom2d-pct:disabled {
+    opacity: 0.45;
+    cursor: not-allowed;
+  }
+
+  :global(.layout.light-theme) .zoom2d-hud {
+    background: rgba(255, 255, 255, 0.92);
+    border-color: #cbd5e1;
+    box-shadow: 0 4px 14px rgba(15, 23, 42, 0.14);
+  }
+
+  :global(.layout.light-theme) .zoom2d-btn,
+  :global(.layout.light-theme) .zoom2d-pct {
+    background: #f1f5f9;
+    color: #0f172a;
+    border-color: #cbd5e1;
+  }
+
+  :global(.layout.light-theme) .zoom2d-btn:hover:not(:disabled),
+  :global(.layout.light-theme) .zoom2d-pct:hover:not(:disabled) {
+    background: #e2e8f0;
+    border-color: #3b82f6;
+  }
+
+  @media (max-width: 720px) {
+    .zoom2d-hud {
+      top: 0.45rem;
+      right: 0.45rem;
+    }
   }
 </style>
