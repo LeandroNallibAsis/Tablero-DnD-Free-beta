@@ -139,7 +139,7 @@ flowchart TD
 ---
 
 ### Etapa 4 — Editor de Mapas 2D *(Módulo Central Separado)*
-- **Objetivo:** Construir el módulo de autoría de mapas inspirado funcionalmente en Crosshead (Dungeondraft / Nimblehold), separado del tablero de juego en vivo y conectado al modelo de escenas del VTT.
+- **Objetivo:** Construir el módulo de autoría de mapas inspirado funcionalmente en Dungeondraft, Crosshead Studios y Nimblehold, separado del tablero de juego en vivo y conectado al modelo de escenas del VTT.
 - **IDs del catálogo cubiertos:** `MAP-001` a `MAP-008`, `TER-001` a `TER-004`, `EDI-001` a `EDI-003`, `PAR-004`, `OBJ-001`, `OBJ-002`, `GAL-003`, `DIB-002`.
 - **Alcance técnico:**
   - Nueva vista/workspace `MapEditor.svelte` desacoplada de `VttBoard.svelte`.
