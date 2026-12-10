@@ -134,9 +134,14 @@ function createSessionHarness() {
       socket.connect(targetRoom, prefs.userName, nextIsGm, nextSecret);
     },
     updateRoomId(nextRoomId: string) {
+      if (nextRoomId === roomId) return;
       if (lastConnectedRoomId !== null && nextRoomId.trim() !== lastConnectedRoomId) {
         resetCampaignSessionState(nextRoomId);
         lastConnectedRoomId = null;
+      } else if (state.isGm || state.gmSecret || state.viewAsPlayer) {
+        state.isGm = false;
+        state.gmSecret = '';
+        state.viewAsPlayer = false;
       }
       roomId = nextRoomId;
     },
@@ -490,6 +495,114 @@ test('Case D & Case E: Reconnect clears prior DM privileges, and DM login with n
     const dmJoinC = JSON.parse(env.sockets[6].sent[0]);
     assert.equal(dmJoinC.is_gm, true);
     assert.equal(dmJoinC.gm_secret, 'pin-c-valid');
+    h.disconnect();
+  } finally {
+    env.restore();
+  }
+});
+
+test('Manual roomId change while disconnected clears typed DM credentials and preserves global prefs; rapid connected switching isolates state', () => {
+  const env = setupMockWsEnv();
+  try {
+    const h = createSessionHarness();
+
+    // 1. Enter room A as DM
+    h.updateRoomId('sala-a');
+    h.connect(true, 'pin-a');
+    const wsA = env.sockets[0];
+    wsA.onopen?.();
+    wsA.onmessage?.({
+      data: JSON.stringify({
+        type: 'welcome',
+        room_id: 'sala-a',
+        tokens: [{ id: 't1', label: 'Aventurero A' }],
+        scenes: [{ id: 's1', name: 'Sala A' }],
+        active_scene_id: 's1',
+      }),
+    });
+    wsA.onmessage?.({ data: JSON.stringify({ type: 'join_result', is_gm: true }) });
+    assert.equal(h.state.isGm, true);
+
+    // 2. Disconnect
+    h.disconnect();
+    assert.equal(h.status, 'disconnected');
+    assert.equal(h.state.isGm, false);
+    assert.equal(h.state.gmSecret, '');
+
+    // 3. While disconnected, user manually enables DM mode and types a PIN
+    h.state.isGm = true;
+    h.state.gmSecret = 'pin-a-manual';
+    h.state.viewAsPlayer = true;
+
+    // 4. User changes roomId manually to sala-b without reconnecting
+    h.updateRoomId('sala-b');
+
+    // 5. Credentials and privileges are immediately cleared; global prefs remain intact
+    assert.equal(h.roomId, 'sala-b');
+    assert.equal(h.state.isGm, false);
+    assert.equal(h.state.gmSecret, '');
+    assert.equal(h.state.viewAsPlayer, false);
+    assert.equal(h.prefs.lightTheme, true);
+    assert.equal(h.prefs.audioVolume, 0.8);
+    assert.equal(h.prefs.graphicsQuality, 'medium');
+    assert.equal(h.prefs.macros.length, 1);
+
+    // 6. Reconnects without inherited privileges
+    h.connect(h.state.isGm, h.state.gmSecret);
+    const wsBPlayer = env.sockets[1];
+    wsBPlayer.onopen?.();
+    const joinBPlayer = JSON.parse(wsBPlayer.sent[0]);
+    assert.equal(joinBPlayer.is_gm, false);
+    assert.equal(joinBPlayer.gm_secret, undefined);
+    assert.ok(wsBPlayer.url.endsWith('/ws/sala-b'));
+
+    // 7. Enter valid PIN for sala-b and connect as DM
+    h.disconnect();
+    h.connect(true, 'pin-b-valido');
+    const wsBDm = env.sockets[2];
+    wsBDm.onopen?.();
+    const joinBDm = JSON.parse(wsBDm.sent[0]);
+    assert.equal(joinBDm.is_gm, true);
+    assert.equal(joinBDm.gm_secret, 'pin-b-valido');
+    wsBDm.onmessage?.({ data: JSON.stringify({ type: 'join_result', is_gm: true }) });
+    assert.equal(h.state.isGm, true);
+
+    // Rapid switching while connected (sala-b -> sala-c -> sala-d)
+    h.selectCampaign('sala-c');
+    const wsRapidC = env.sockets[3];
+    h.selectCampaign('sala-d');
+    const wsRapidD = env.sockets[4];
+    wsRapidC.onopen?.();
+    wsRapidC.onmessage?.({
+      data: JSON.stringify({
+        type: 'welcome',
+        room_id: 'sala-c',
+        tokens: [{ id: 'tc', label: 'Stale C' }],
+        scenes: [],
+        active_scene_id: 'sc',
+      }),
+    });
+    assert.equal(h.roomId, 'sala-d');
+    assert.deepEqual(h.state.tokens, []);
+    assert.equal(h.state.isGm, false);
+    assert.equal(h.loading, true);
+
+    wsRapidD.onopen?.();
+    const joinRapidD = JSON.parse(wsRapidD.sent[0]);
+    assert.equal(joinRapidD.is_gm, false);
+    assert.equal(joinRapidD.gm_secret, undefined);
+    wsRapidD.onmessage?.({
+      data: JSON.stringify({
+        type: 'welcome',
+        room_id: 'sala-d',
+        tokens: [{ id: 'td', label: 'Token D' }],
+        scenes: [{ id: 'sd', name: 'Sala D' }],
+        active_scene_id: 'sd',
+      }),
+    });
+    assert.equal(h.loading, false);
+    assert.equal(h.state.tokens.length, 1);
+    assert.equal(h.state.tokens[0].label, 'Token D');
     h.disconnect();
   } finally {
     env.restore();

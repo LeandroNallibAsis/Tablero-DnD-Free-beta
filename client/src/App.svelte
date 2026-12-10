@@ -790,9 +790,14 @@
   }
 
   function handleRoomIdChange(nextRoomId: string) {
+    if (nextRoomId === roomId) return;
     if (lastConnectedRoomId !== null && nextRoomId.trim() !== lastConnectedRoomId) {
       resetCampaignSessionState(nextRoomId);
       lastConnectedRoomId = null;
+    } else if (isGm || gmSecret || viewAsPlayer) {
+      isGm = false;
+      gmSecret = '';
+      viewAsPlayer = false;
     }
     roomId = nextRoomId;
   }
