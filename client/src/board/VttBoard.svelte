@@ -6,9 +6,11 @@
     BOARD_MAX_ZOOM,
     BOARD_MIN_ZOOM,
     BOARD_ZOOM_STEP,
+    cancelTemporaryInteraction,
     clampBoardZoom,
     computeFitCamera,
     shouldRebuildTokenSprite,
+    type TemporaryInteractionState,
   } from '../lib/board2d';
   import {
     LAYER_RENDER_ORDER,
@@ -272,7 +274,14 @@
     drift: (Math.random() - 0.5) * 0.6,
   }));
 
-  let draggingProp: { prop: MapProp; container: Container; ox: number; oy: number } | null = null;
+  let draggingProp: {
+    prop: MapProp;
+    container: Container;
+    ox: number;
+    oy: number;
+    originX: number;
+    originY: number;
+  } | null = null;
   let draggingId: string | null = null;
   let dragOffset = { x: 0, y: 0 };
   let dragOriginWorld = { x: 0, y: 0 };
@@ -671,7 +680,7 @@
 
       if (isBoxSelecting) {
         isBoxSelecting = false;
-        rulerGraphics?.clear();
+        clearPreviewOverlay();
         const minX = Math.min(boxStart.x, boxEnd.x);
         const maxX = Math.max(boxStart.x, boxEnd.x);
         const minY = Math.min(boxStart.y, boxEnd.y);
@@ -754,8 +763,7 @@
           });
         }
 
-        rulerGraphics?.clear();
-        if (rulerLabel) rulerLabel.visible = false;
+        clearPreviewOverlay();
       }
 
       if (draggingProp) {
@@ -901,6 +909,38 @@
     if (!view3D) return 1;
     const rad = (Math.min(64, Math.max(15, tiltDeg)) * Math.PI) / 180;
     return Math.max(0.42, Math.cos(rad));
+  }
+
+  function clearPreviewOverlay() {
+    rulerGraphics?.clear();
+    if (rulerLabel) rulerLabel.visible = false;
+  }
+
+  export function cancelActiveInteraction(): boolean {
+    const snapshot: TemporaryInteractionState<MapProp, Container> = {
+      isMeasuring,
+      isBoxSelecting,
+      isPanning,
+      draggingId,
+      draggingProp,
+      dragOriginWorld,
+      groupDragOrigins,
+      freehandPoints,
+      lastMeasureLabel,
+    };
+    const canceled = cancelTemporaryInteraction(snapshot, {
+      getTokenContainer: (id) => tokenSprites.get(id)?.container,
+      clearPreview: clearPreviewOverlay,
+      onEndPan: emitViewportCenter,
+    });
+    isMeasuring = snapshot.isMeasuring;
+    isBoxSelecting = snapshot.isBoxSelecting;
+    isPanning = snapshot.isPanning;
+    draggingId = snapshot.draggingId;
+    draggingProp = snapshot.draggingProp;
+    freehandPoints = snapshot.freehandPoints as DrawPoint[];
+    lastMeasureLabel = snapshot.lastMeasureLabel;
+    return canceled;
   }
 
   function applyCameraTransform() {
@@ -1321,6 +1361,8 @@
             container: box,
             ox: localPos.x - box.x,
             oy: localPos.y - box.y,
+            originX: box.x,
+            originY: box.y,
           };
         });
       } else {

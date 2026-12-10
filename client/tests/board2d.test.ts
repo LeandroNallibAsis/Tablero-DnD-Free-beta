@@ -4,11 +4,14 @@ import {
   BOARD_MAX_ZOOM,
   BOARD_MIN_ZOOM,
   canDeleteTokenInClient,
+  cancelTemporaryInteraction,
   clampBoardZoom,
   computeFitCamera,
   getDeletableTokenIds,
   isEditableElement,
+  shouldHandleDeleteShortcut,
   shouldRebuildTokenSprite,
+  type TemporaryInteractionState,
 } from '../src/lib/board2d.ts';
 
 test('shouldRebuildTokenSprite detects grid.size, size/color/display2d, and image avatar availability changes', () => {
@@ -118,4 +121,127 @@ test('canDeleteTokenInClient and getDeletableTokenIds respect ownership, GM role
     ),
     ['t-own', 't-other', 't-gm', 't-hidden']
   );
+});
+
+test('cancelTemporaryInteraction cancels measuring, freehand, box select, pan, prop drag, and group token drag', () => {
+  const tokenA = { x: 100, y: 100 };
+  const tokenB = { x: 200, y: 150 };
+  const propBox = { x: 420, y: 310 };
+  const containers = new Map<string, { x: number; y: number }>([
+    ['tA', tokenA],
+    ['tB', tokenB],
+  ]);
+
+  let previewCleared = 0;
+  let panEnded = 0;
+  const callbacks = {
+    getTokenContainer: (id: string) => containers.get(id),
+    clearPreview: () => {
+      previewCleared += 1;
+    },
+    onEndPan: () => {
+      panEnded += 1;
+    },
+  };
+
+  // Idle state does nothing
+  const idle: TemporaryInteractionState<{ id: string }> = {
+    isMeasuring: false,
+    isBoxSelecting: false,
+    isPanning: false,
+    draggingId: null,
+    draggingProp: null,
+    dragOriginWorld: { x: 0, y: 0 },
+    groupDragOrigins: new Map(),
+    freehandPoints: [],
+    lastMeasureLabel: '',
+  };
+  assert.equal(cancelTemporaryInteraction(idle, callbacks), false);
+  assert.equal(previewCleared, 0);
+  assert.equal(panEnded, 0);
+
+  // Active wall / ruler / freehand / AoE preview
+  const measuring: TemporaryInteractionState = {
+    ...idle,
+    isMeasuring: true,
+    freehandPoints: [{ x: 10, y: 10 }, { x: 40, y: 50 }],
+    lastMeasureLabel: 'Esfera 20 ft',
+    groupDragOrigins: new Map(),
+  };
+  assert.equal(cancelTemporaryInteraction(measuring, callbacks), true);
+  assert.equal(measuring.isMeasuring, false);
+  assert.deepEqual(measuring.freehandPoints, []);
+  assert.equal(measuring.lastMeasureLabel, '');
+  assert.equal(previewCleared, 1);
+
+  // Active box selection
+  const boxSelect: TemporaryInteractionState = {
+    ...idle,
+    isBoxSelecting: true,
+    groupDragOrigins: new Map(),
+  };
+  assert.equal(cancelTemporaryInteraction(boxSelect, callbacks), true);
+  assert.equal(boxSelect.isBoxSelecting, false);
+  assert.equal(previewCleared, 2);
+
+  // Active pan
+  const panning: TemporaryInteractionState = {
+    ...idle,
+    isPanning: true,
+    groupDragOrigins: new Map(),
+  };
+  assert.equal(cancelTemporaryInteraction(panning, callbacks), true);
+  assert.equal(panning.isPanning, false);
+  assert.equal(panEnded, 1);
+
+  // Active prop drag restores prop origin
+  const propDrag: TemporaryInteractionState<{ id: string }> = {
+    ...idle,
+    draggingProp: {
+      prop: { id: 'p1' },
+      container: propBox,
+      ox: 5,
+      oy: 5,
+      originX: 300,
+      originY: 250,
+    },
+    groupDragOrigins: new Map(),
+  };
+  assert.equal(cancelTemporaryInteraction(propDrag, callbacks), true);
+  assert.equal(propDrag.draggingProp, null);
+  assert.deepEqual(propBox, { x: 300, y: 250 });
+
+  // Active group token drag restores original positions for primary and secondary tokens
+  tokenA.x = 555;
+  tokenA.y = 666;
+  tokenB.x = 655;
+  tokenB.y = 716;
+  const tokenDrag: TemporaryInteractionState = {
+    ...idle,
+    draggingId: 'tA',
+    dragOriginWorld: { x: 125, y: 175 },
+    groupDragOrigins: new Map([
+      ['tA', { x: 125, y: 175 }],
+      ['tB', { x: 225, y: 225 }],
+    ]),
+  };
+  assert.equal(cancelTemporaryInteraction(tokenDrag, callbacks), true);
+  assert.equal(tokenDrag.draggingId, null);
+  assert.equal(tokenDrag.groupDragOrigins.size, 0);
+  assert.deepEqual(tokenA, { x: 125, y: 175 });
+  assert.deepEqual(tokenB, { x: 225, y: 225 });
+});
+
+test('shouldHandleDeleteShortcut activates only for Delete/Backspace outside editable fields when tokens are selected', () => {
+  assert.equal(shouldHandleDeleteShortcut('Delete', { tagName: 'BODY' }, true), true);
+  assert.equal(shouldHandleDeleteShortcut('Backspace', null, true), true);
+  assert.equal(shouldHandleDeleteShortcut('Delete', { tagName: 'INPUT' }, true), false);
+  assert.equal(shouldHandleDeleteShortcut('Backspace', { tagName: 'TEXTAREA' }, true), false);
+  assert.equal(shouldHandleDeleteShortcut('Delete', { tagName: 'SELECT' }, true), false);
+  assert.equal(
+    shouldHandleDeleteShortcut('Delete', { tagName: 'DIV', isContentEditable: true }, true),
+    false
+  );
+  assert.equal(shouldHandleDeleteShortcut('Delete', { tagName: 'BODY' }, false), false);
+  assert.equal(shouldHandleDeleteShortcut('KeyQ', { tagName: 'BODY' }, true), false);
 });

@@ -22,7 +22,11 @@
   import TokenActionBar from './components/TokenActionBar.svelte';
   import TokenEditorModal from './components/TokenEditorModal.svelte';
   import { VttAudioEngine } from './lib/audio';
-  import { getDeletableTokenIds, isEditableElement } from './lib/board2d';
+  import {
+    getDeletableTokenIds,
+    isEditableElement,
+    shouldHandleDeleteShortcut,
+  } from './lib/board2d';
   import {
     DEFAULT_AUDIO_STATE,
     DEFAULT_GRID_CONFIG,
@@ -332,6 +336,7 @@
   let fileInputEl = $state<HTMLInputElement | null>(null);
   let newTokenAvatarInputEl = $state<HTMLInputElement | null>(null);
   let topbarEl = $state<HTMLElement | null>(null);
+  let board2dRef = $state<{ cancelActiveInteraction: () => boolean } | null>(null);
 
   const toolLabels: Record<BoardTool, string> = {
     select: 'Mover',
@@ -2020,6 +2025,7 @@
   function handleKeyDown(e: KeyboardEvent) {
     if (isEditableElement(document.activeElement as HTMLElement | null)) return;
     if (e.key === 'Escape') {
+      board2dRef?.cancelActiveInteraction();
       if (openMenu && topbarEl) {
         const openTrigger = topbarEl.querySelector('.menu-trigger.open') as HTMLElement | null;
         openMenu = null;
@@ -2040,9 +2046,13 @@
       return;
     }
     if (
-      (e.key === 'Delete' || e.key === 'Backspace') &&
-      (selectedTokenId || selectedTokenIds.length > 0)
+      shouldHandleDeleteShortcut(
+        e.key,
+        document.activeElement as HTMLElement | null,
+        Boolean(selectedTokenId || selectedTokenIds.length > 0)
+      )
     ) {
+      e.preventDefault();
       handleDeleteSelected();
     } else if ((e.key === 'q' || e.key === 'Q') && selectedTokenId) {
       rotateSelectedToken(-45);
@@ -3470,6 +3480,7 @@
       {:else}
       {#key graphicsQuality}
       <VttBoard
+        bind:this={board2dRef}
         sceneId={activeSceneId}
         {tokens}
         {mapUrl}
