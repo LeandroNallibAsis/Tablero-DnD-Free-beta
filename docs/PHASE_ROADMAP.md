@@ -1,9 +1,9 @@
 # Hoja de Ruta de Desarrollo por Fases — Tablero D&D
 
-> **Repositorio:** `LeandroNallibAsis/Tablero-DnD-Free-beta`  
-> **Rama base de partida:** `main` (`167de49a310e77be70b6a0844053b1fe3bf41e0c`, con PR #7 y PR #8 fusionados)  
-> **Documento hermano:** [MASTER_FEATURE_CATALOG.md](./MASTER_FEATURE_CATALOG.md)  
-> **Estado de ejecución:** Etapa 0 en revisión mediante el **PR #9** (documentación y auditoría preparadas). **No iniciar Etapa 1 ni implementación funcional hasta que el usuario y ChatGPT revisen y aprueben esta documentación.**
+> **Repositorio:** `LeandroNallibAsis/Tablero-DnD-Free-beta`<br>
+> **Rama base:** `main` (`ac683ce7543d6674ab55906dd2d75420f9e91340`, con PR #7, PR #8 y PR #9 fusionados)<br>
+> **Documento hermano:** [MASTER_FEATURE_CATALOG.md](./MASTER_FEATURE_CATALOG.md)<br>
+> **Estado de ejecución:** Etapa 0 **aprobada y fusionada** en `main` mediante PR #9 (`ac683ce7543d6674ab55906dd2d75420f9e91340`). Los hitos de seguridad **S1, S2 y S3 continúan pendientes**; las subetapas 1B, 2B, Etapa 3, Etapa 5 y el guardado seguro de Etapa 4 permanecen bloqueados hasta cerrar sus hitos correspondientes.
 
 ---
 
@@ -13,7 +13,7 @@
 
 ```mermaid
 flowchart TD
-    E0["Etapa 0: Documentación y auditoría"] --> E1A["Etapa 1A: Geometría, medición y UX 2D (paralela)"]
+    E0["Etapa 0: Documentación y auditoría (Aprobada)"] --> E1A["Etapa 1A: Geometría, medición y UX 2D (paralela)"]
     E0 --> E2A["Etapa 2A: UI flotante de dados, preferencias, historial y SFX"]
     E0 --> SP["Seguridad paralela (REST, WS, aislamiento, secretos DM)"]
 
@@ -50,7 +50,7 @@ flowchart TD
 
 ## 2. Etapas de Desarrollo Ordenadas
 
-### Etapa 0 — Documentación y Auditoría *(Actual)*
+### Etapa 0 — Documentación y Auditoría *(Aprobada y fusionada — PR #9)*
 - **Objetivo:** Establecer la línea base verificada del código real, el inventario completo de 35 módulos, la deuda técnica, las dependencias y los criterios de aceptación.
 - **Entregables:**
   - [MASTER_FEATURE_CATALOG.md](./MASTER_FEATURE_CATALOG.md) (35 módulos + Anexos 3A, 3B y 4).
@@ -59,7 +59,7 @@ flowchart TD
   - Validado `npm run check` (0 errores/advertencias), `node --test tests/board2d.test.ts tests/security.test.ts` (16/16 pasan) y `cargo test` (1/1 pasa).
   - Documentadas las 6 duplicidades/inconsistencias (`VttBoard` vs `VttBoard3D`, `weather` legado vs `ambience`, `AssetsPropsModal` vs `SceneryGalleryModal`, `MonsterTemplate` sin `model_id`, `handleQuickRoll` vs `handleRollFormula`, `CR_XP_MAP` duplicado y `"srd-wolf"`/`"srd-bugbear"` repetidos en `bestiary.rs`).
   - Documentadas las vulnerabilidades críticas en `server/src/ws.rs`, `main.rs`, `db.rs` y `protocol.rs` (`Option<Option<T>>`).
-- **Criterios de aceptación:** Ambos documentos revisados en el PR #9 por el usuario y ChatGPT; `main` intacto; PR #9 abierto sin fusionar ni código funcional modificado.
+- **Criterios de aceptación (cumplidos):** Ambos documentos revisados y aprobados por el usuario y ChatGPT, fusionados en `main` mediante squash merge en el PR #9 (`ac683ce7543d6674ab55906dd2d75420f9e91340`) sin modificar código funcional. Los hitos de seguridad S1, S2 y S3 continúan pendientes.
 
 ---
 
