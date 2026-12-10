@@ -931,7 +931,12 @@
     const canceled = cancelTemporaryInteraction(snapshot, {
       getTokenContainer: (id) => tokenSprites.get(id)?.container,
       clearPreview: clearPreviewOverlay,
-      onEndPan: emitViewportCenter,
+      onCancelPan: () => {
+        camX = panStartCam.x;
+        camY = panStartCam.y;
+        applyCameraTransform();
+        emitViewportCenter();
+      },
     });
     isMeasuring = snapshot.isMeasuring;
     isBoxSelecting = snapshot.isBoxSelecting;

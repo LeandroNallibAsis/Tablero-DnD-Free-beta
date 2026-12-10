@@ -183,7 +183,7 @@ export interface TemporaryInteractionState<
 export interface CancelInteractionCallbacks {
   getTokenContainer: (id: string) => { x: number; y: number } | undefined;
   clearPreview: () => void;
-  onEndPan?: () => void;
+  onCancelPan?: () => void;
 }
 
 /**
@@ -201,7 +201,7 @@ export function cancelTemporaryInteraction<
 
   if (state.isPanning) {
     state.isPanning = false;
-    callbacks.onEndPan?.();
+    callbacks.onCancelPan?.();
     canceled = true;
   }
 

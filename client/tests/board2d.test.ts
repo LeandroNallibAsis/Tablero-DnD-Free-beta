@@ -133,18 +133,23 @@ test('cancelTemporaryInteraction cancels measuring, freehand, box select, pan, p
   ]);
 
   let previewCleared = 0;
-  let panEnded = 0;
+  let panCanceled = 0;
+  let camera = { x: 420, y: 320 };
+  const panStartCam = { x: 420, y: 320 };
   const callbacks = {
     getTokenContainer: (id: string) => containers.get(id),
     clearPreview: () => {
       previewCleared += 1;
     },
-    onEndPan: () => {
-      panEnded += 1;
+    onCancelPan: () => {
+      camera.x = panStartCam.x;
+      camera.y = panStartCam.y;
+      panCanceled += 1;
     },
   };
 
-  // Idle state does nothing
+  // Idle state does nothing (and normal completed pan keeps final camera position)
+  camera = { x: 580, y: 490 };
   const idle: TemporaryInteractionState<{ id: string }> = {
     isMeasuring: false,
     isBoxSelecting: false,
@@ -158,7 +163,8 @@ test('cancelTemporaryInteraction cancels measuring, freehand, box select, pan, p
   };
   assert.equal(cancelTemporaryInteraction(idle, callbacks), false);
   assert.equal(previewCleared, 0);
-  assert.equal(panEnded, 0);
+  assert.equal(panCanceled, 0);
+  assert.deepEqual(camera, { x: 580, y: 490 });
 
   // Active wall / ruler / freehand / AoE preview
   const measuring: TemporaryInteractionState = {
@@ -184,7 +190,8 @@ test('cancelTemporaryInteraction cancels measuring, freehand, box select, pan, p
   assert.equal(boxSelect.isBoxSelecting, false);
   assert.equal(previewCleared, 2);
 
-  // Active pan
+  // Active pan restores original camera position to panStartCam
+  camera = { x: 640, y: 510 };
   const panning: TemporaryInteractionState = {
     ...idle,
     isPanning: true,
@@ -192,7 +199,8 @@ test('cancelTemporaryInteraction cancels measuring, freehand, box select, pan, p
   };
   assert.equal(cancelTemporaryInteraction(panning, callbacks), true);
   assert.equal(panning.isPanning, false);
-  assert.equal(panEnded, 1);
+  assert.equal(panCanceled, 1);
+  assert.deepEqual(camera, panStartCam);
 
   // Active prop drag restores prop origin
   const propDrag: TemporaryInteractionState<{ id: string }> = {
