@@ -1,5 +1,6 @@
 <script lang="ts">
   import { untrack } from 'svelte';
+  import { escapeHtml, sanitizeMediaUrl } from '../lib/security';
   import {
     ARMORS_5E,
     SKILLS_5E,
@@ -283,6 +284,11 @@
   function printSheetPdf(compact = false) {
     const w = window.open('', '_blank', 'width=860,height=920');
     if (!w) return;
+    try {
+      w.opener = null;
+    } catch {
+      // Algunos navegadores bloquean reasignar opener
+    }
     const modStr = (val: number) => {
       const m = abilityMod(val);
       return m >= 0 ? `+${m}` : `${m}`;
@@ -303,24 +309,29 @@
                   : cha;
       const total = abilityMod(base) + prof * proficiency;
       const mark = prof === 2 ? '★★' : prof === 1 ? '●' : '○';
-      return `<li><span>${mark} ${sk.name} (${sk.ability})</span><strong>${total >= 0 ? `+${total}` : total}</strong></li>`;
+      return `<li><span>${mark} ${escapeHtml(sk.name)} (${escapeHtml(sk.ability)})</span><strong>${escapeHtml(total >= 0 ? `+${total}` : total)}</strong></li>`;
     }).join('');
     const actionsHtml = actions
       .map(
         (a) =>
-          `<li><strong>${a.name}</strong>: +${a.attack_bonus} al impacto · ${a.damage_formula}</li>`
+          `<li><strong>${escapeHtml(a.name)}</strong>: ${escapeHtml(a.attack_bonus >= 0 ? `+${a.attack_bonus}` : a.attack_bonus)} al impacto · ${escapeHtml(a.damage_formula)}</li>`
       )
       .join('');
     const spellsHtml = spells
       .map(
         (s) =>
-          `<li><strong>Nv ${s.level} · ${s.name}</strong>${s.concentration ? ' (Conc.)' : ''}: ${s.description || s.damage_formula}</li>`
+          `<li><strong>Nv ${escapeHtml(s.level)} · ${escapeHtml(s.name)}</strong>${s.concentration ? ' (Conc.)' : ''}: ${escapeHtml(s.description || s.damage_formula)}</li>`
       )
       .join('');
     const itemsHtml = inventory
-      .map((i) => `<li>${i.name} ×${i.quantity} (${i.weight} lb)</li>`)
+      .map(
+        (i) =>
+          `<li>${escapeHtml(i.name)} ×${escapeHtml(i.quantity)} (${escapeHtml(i.weight)} lb)</li>`
+      )
       .join('');
-    const safeHtml = `<!DOCTYPE html><html lang="es"><head><meta charset="utf-8"><title>${label} - Hoja D&D 5e</title>
+    const featsPrefix = feats.length ? `Dotes: ${feats.map((f) => escapeHtml(f)).join(', ')}\n\n` : '';
+    const notesContent = escapeHtml(notes || '—');
+    const safeHtml = `<!DOCTYPE html><html lang="es"><head><meta charset="utf-8"><title>${escapeHtml(label)} - Hoja D&amp;D 5e</title>
 <style>
   body { font-family: system-ui, -apple-system, sans-serif; color: #0f172a; padding: ${compact ? '12px' : '24px'}; max-width: ${compact ? '960px' : '800px'}; margin: 0 auto; font-size: ${compact ? '11px' : '13px'}; }
   h1 { margin: 0; font-size: ${compact ? '18px' : '24px'}; }
@@ -335,34 +346,34 @@
   li { display: flex; justify-content: space-between; padding: 2px 0; border-bottom: 1px dotted #e2e8f0; }
   .notes { white-space: pre-wrap; font-size: 12px; background: #f8fafc; padding: 10px; border: 1px solid #e2e8f0; border-radius: 6px; }
 </style></head><body>
-<h1>${label}</h1>
-<div class="sub">${race} · ${className} ${subclass ? `(${subclass})` : ''} · Nivel ${level} · PX ${xp} · Trasfondo: ${background || '—'}</div>
+<h1>${escapeHtml(label)}</h1>
+<div class="sub">${escapeHtml(race)} · ${escapeHtml(className)} ${subclass ? `(${escapeHtml(subclass)})` : ''} · Nivel ${escapeHtml(level)} · PX ${escapeHtml(xp)} · Trasfondo: ${escapeHtml(background || '—')}</div>
 <div class="grid6">
-  <div class="box"><small>PG / Temp</small><strong>${hp}/${maxHp} (+${tempHp})</strong></div>
-  <div class="box"><small>CA</small><strong>${ac}</strong></div>
-  <div class="box"><small>Competencia</small><strong>+${proficiency}</strong></div>
-  <div class="box"><small>Velocidad</small><strong>${speed} ft</strong></div>
-  <div class="box"><small>Iniciativa</small><strong>${modStr(dex)}</strong></div>
-  <div class="box"><small>Dado Golpe</small><strong>d${hitDie}</strong></div>
+  <div class="box"><small>PG / Temp</small><strong>${escapeHtml(hp)}/${escapeHtml(maxHp)} (+${escapeHtml(tempHp)})</strong></div>
+  <div class="box"><small>CA</small><strong>${escapeHtml(ac)}</strong></div>
+  <div class="box"><small>Competencia</small><strong>+${escapeHtml(proficiency)}</strong></div>
+  <div class="box"><small>Velocidad</small><strong>${escapeHtml(speed)} ft</strong></div>
+  <div class="box"><small>Iniciativa</small><strong>${escapeHtml(modStr(dex))}</strong></div>
+  <div class="box"><small>Dado Golpe</small><strong>d${escapeHtml(hitDie)}</strong></div>
 </div>
 <div class="grid6">
-  <div class="box"><small>FUE</small><strong>${str} (${modStr(str)})</strong></div>
-  <div class="box"><small>DES</small><strong>${dex} (${modStr(dex)})</strong></div>
-  <div class="box"><small>CON</small><strong>${con} (${modStr(con)})</strong></div>
-  <div class="box"><small>INT</small><strong>${intStat} (${modStr(intStat)})</strong></div>
-  <div class="box"><small>SAB</small><strong>${wis} (${modStr(wis)})</strong></div>
-  <div class="box"><small>CAR</small><strong>${cha} (${modStr(cha)})</strong></div>
+  <div class="box"><small>FUE</small><strong>${escapeHtml(str)} (${escapeHtml(modStr(str))})</strong></div>
+  <div class="box"><small>DES</small><strong>${escapeHtml(dex)} (${escapeHtml(modStr(dex))})</strong></div>
+  <div class="box"><small>CON</small><strong>${escapeHtml(con)} (${escapeHtml(modStr(con))})</strong></div>
+  <div class="box"><small>INT</small><strong>${escapeHtml(intStat)} (${escapeHtml(modStr(intStat))})</strong></div>
+  <div class="box"><small>SAB</small><strong>${escapeHtml(wis)} (${escapeHtml(modStr(wis))})</strong></div>
+  <div class="box"><small>CAR</small><strong>${escapeHtml(cha)} (${escapeHtml(modStr(cha))})</strong></div>
 </div>
 <div class="cols">
   <div><h2>Habilidades</h2><ul>${skillsHtml}</ul></div>
   <div>
     <h2>Ataques y Acciones</h2><ul>${actionsHtml || '<li>Sin acciones</li>'}</ul>
     <h2>Conjuros</h2><ul>${spellsHtml || '<li>Sin conjuros</li>'}</ul>
-    <h2>Equipo y Monedas (${currency.gp} PO)</h2><ul>${itemsHtml || '<li>Sin equipo</li>'}</ul>
+    <h2>Equipo y Monedas (${escapeHtml(currency.gp)} PO)</h2><ul>${itemsHtml || '<li>Sin equipo</li>'}</ul>
   </div>
 </div>
 <h2>Rasgos, Dotes y Notas</h2>
-<div class="notes">${feats.length ? `Dotes: ${feats.join(', ')}\n\n` : ''}${notes || '—'}</div>
+<div class="notes">${featsPrefix}${notesContent}</div>
 </body></html>`;
     w.document.open();
     w.document.write(safeHtml);
@@ -727,8 +738,8 @@
           onclick={() => avatarFileEl?.click()}
           title="Cambiar imagen de ficha"
         >
-          {#if avatar}
-            <img src={avatar} alt={label} />
+          {#if sanitizeMediaUrl(avatar)}
+            <img src={sanitizeMediaUrl(avatar)} alt={label} referrerpolicy="no-referrer" />
           {:else}
             <span class="avatar-placeholder" style:background={token.color}>
               {label.slice(0, 2).toUpperCase()}
