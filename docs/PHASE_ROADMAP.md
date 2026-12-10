@@ -3,7 +3,7 @@
 > **Repositorio:** `LeandroNallibAsis/Tablero-DnD-Free-beta`  
 > **Rama base de partida:** `main` (`167de49a310e77be70b6a0844053b1fe3bf41e0c`, con PR #7 y PR #8 fusionados)  
 > **Documento hermano:** [MASTER_FEATURE_CATALOG.md](./MASTER_FEATURE_CATALOG.md)  
-> **Estado de ejecución:** Etapa 0 en revisión (documentación y auditoría preparadas; revisión final y apertura de PR pendientes). **No iniciar Etapa 1 ni implementación funcional hasta que el usuario y ChatGPT revisen y aprueben esta documentación.**
+> **Estado de ejecución:** Etapa 0 en revisión mediante el **PR #9** (documentación y auditoría preparadas). **No iniciar Etapa 1 ni implementación funcional hasta que el usuario y ChatGPT revisen y aprueben esta documentación.**
 
 ---
 
@@ -17,8 +17,8 @@ flowchart TD
     E0 --> E2A["Etapa 2A: UI flotante de dados, preferencias, historial y SFX"]
     E0 --> SP["Seguridad paralela (REST, WS, aislamiento, secretos DM)"]
 
-    SP -->|"Hito S1 (Pendiente): Auth, authz REST/WS, salas, sender"| S1{"Hito S1 (Pendiente)"}
-    SP -->|"Hito S2 (Pendiente): Secretos DM y visibilidad autoritativa"| S2{"Hito S2 (Pendiente)"}
+    SP -->|"Hito S1 (Pendiente): Auth, authz REST/WS, salas, sender, private_notes y /gmroll"| S1{"Hito S1 (Pendiente)"}
+    SP -->|"Hito S2 (Pendiente): Filtrado de escena DM y visibilidad autoritativa"| S2{"Hito S2 (Pendiente)"}
     SP -->|"Hito S3 (Pendiente): Seguridad de recursos y archivos"| S3{"Hito S3 (Pendiente)"}
 
     E1A --> E1B["Etapa 1B: Movimiento autoritativo en servidor"]
@@ -59,7 +59,7 @@ flowchart TD
   - Validado `npm run check` (0 errores/advertencias), `node --test tests/board2d.test.ts tests/security.test.ts` (16/16 pasan) y `cargo test` (1/1 pasa).
   - Documentadas las 6 duplicidades/inconsistencias (`VttBoard` vs `VttBoard3D`, `weather` legado vs `ambience`, `AssetsPropsModal` vs `SceneryGalleryModal`, `MonsterTemplate` sin `model_id`, `handleQuickRoll` vs `handleRollFormula`, `CR_XP_MAP` duplicado y `"srd-wolf"`/`"srd-bugbear"` repetidos en `bestiary.rs`).
   - Documentadas las vulnerabilidades críticas en `server/src/ws.rs`, `main.rs`, `db.rs` y `protocol.rs` (`Option<Option<T>>`).
-- **Criterios de aceptación:** Ambos documentos revisados por usuario y ChatGPT; `main` intacto; PR documental abierto sin fusionar.
+- **Criterios de aceptación:** Ambos documentos revisados en el PR #9 por el usuario y ChatGPT; `main` intacto; PR #9 abierto sin fusionar ni código funcional modificado.
 
 ---
 
@@ -109,7 +109,7 @@ flowchart TD
   - Derivar `sender` desde la sesión autenticada del socket (eliminando suplantación en `RollDice`).
   - Migrar iniciativa (`rollTokenInitiative`, `handleRollSheetInitiative`) y recargas (`rollActionQuick`) desde `Math.random()` en cliente al motor del servidor (`server/src/dice.rs`).
 - **Rama pequeña sugerida:** `fix/secret-rolls-dm-routing-and-server-rng`.
-- **Dependencias:** **Subetapa 2A** + **Hito S1 (Pendiente)** (`ADM-001`, `ADM-002`, `SEG-003`, `SEG-004` parcial para tiradas).
+- **Dependencias:** **Subetapa 2A** + **Hito S1 (Pendiente)** (`ADM-001`, `ADM-002`, `SEG-003` y `SEG-004` alcance S1: tiradas secretas al emisor y DM autenticado).
 - **Riesgos:** Solapamiento de la ventana flotante con la barra superior o el zoom HUD en `850×700`, o fuga de tiradas secretas antes de autenticar el rol DM; mitigar validando las 4 resoluciones en ambos temas y bloqueando 2B detrás de S1.
 - **Criterios de aceptación (Etapa 2 completa):** En modo flotante ninguna tirada cambia `sidebarTab` ni abre `sidebarCollapsed`; las preferencias persisten por usuario; todas las tiradas de juego usan `dice.rs` y las secretas solo las ven el autor y el DM autenticado.
 
@@ -221,8 +221,8 @@ Esta línea corre **en paralelo** a las etapas funcionales y sus tres hitos (`S1
 
 | Hito (Estado) | Qué desbloquea al cerrarse | Qué queda bloqueado mientras siga pendiente |
 |---|---|---|
-| **Hito S1 — Pendiente** | Autorización REST/WS (`ADM-001`, `ADM-002`, `SEG-001`, `SEG-002`), aislamiento de salas (`SEG-003`), anti-suplantación de `sender`, fix `Option<Option<T>>`, validación numérica/económica (`BuyShopItem`, `GrantLoot`), RNG servidor y enrutamiento secreto de `/gmroll`. | **Subetapa 1B** (movimiento autoritativo), **Subetapa 2B** (tiradas secretas al DM y RNG servidor), **Etapa 3** (combate automático), y guardado/publicación autorizada de escenas en **Etapa 4**. |
-| **Hito S2 — Pendiente** | Filtrado autoritativo por rol/jugador en servidor (`SEG-004`: `private_notes`, capa `gm`, `hide_name`, pines/handouts ocultos y tokens fuera de línea de visión). | **Etapa 5** (escenarios avanzados, niebla y visibilidad autoritativa) y cierre de paridad de niebla en **Etapa 6**. |
+| **Hito S1 — Pendiente** | Autorización REST/WS (`ADM-001`, `ADM-002`, `SEG-001`, `SEG-002`), aislamiento de salas (`SEG-003`), anti-suplantación de `sender`, fix `Option<Option<T>>`, validación numérica/económica (`BuyShopItem`, `GrantLoot`), RNG servidor y **`SEG-004` alcance S1** (`private_notes` en REST/WS y enrutamiento secreto de `/gmroll` solo a emisor y DM autenticado). | **Subetapa 1B** (movimiento autoritativo), **Subetapa 2B** (tiradas secretas al DM y RNG servidor), **Etapa 3** (combate automático), y guardado/publicación autorizada de escenas en **Etapa 4**. |
+| **Hito S2 — Pendiente** | **`SEG-004` alcance S2**: filtrado autoritativo de escena y visibilidad del DM en servidor (tokens en capa `gm`, enmascaramiento de `hide_name` y ficha privada, pines ocultos, broadcast filtrado de handouts y tokens fuera de línea de visión / tras muros `FOG-002`). | **Etapa 5** (escenarios avanzados, niebla y visibilidad autoritativa) y cierre de paridad de niebla en **Etapa 6**. |
 | **Hito S3 — Pendiente** | Validación de URLs/MIME en servidor, almacenamiento seguro de recursos subidos y saneamiento completo de `AssetsPropsModal` / `localStorage`. | Carga segura de assets/modelos externos en **Etapas 4 y 6** y cierre de **Etapa 7**. |
 
 | Área de seguridad | Brecha actual detectada en auditoría | Acción requerida | Hito límite |
@@ -231,7 +231,8 @@ Esta línea corre **en paralelo** a las etapas funcionales y sus tres hitos (`S1
 | **Autorización REST y WS** | Ningún endpoint `/api/*` exige auth; `allowed_gm` nunca se comprueba tras `Join`; `POST /api/campaigns` usa `INSERT OR REPLACE`. | Middleware/guardas de rol DM o propietario en cada mutación WS y REST; prohibir sobrescritura de campañas/manuales builtin. | **Hito S1 (Pendiente)** |
 | **Aislamiento de salas** | `SwitchScene` (`ws.rs:1645`) carga cualquier `scene_id` de la DB sin comprobar `room_id`. | Validar `scene.room_id == current_room.id` en cada operación de escena, handout o token. | **Hito S1 (Pendiente)** |
 | **Anti-suplantación de remitentes** | `Chat`, `RollDice` y `PingMap` aceptan `sender` arbitrario enviado por el cliente. | Ignorar `sender` entrante para identidad y derivarlo siempre del `RoomUser` autenticado en servidor. | **Hito S1 (Pendiente)** |
-| **Protección de info privada del DM** | `private_notes` en `GET /api/campaigns` y `Welcome`; tokens `gm`/`hide_name`, pines ocultos y broadcasts de handouts filtran datos a jugadores; `/gmroll` no llega al DM. | Proyectar payloads por rol en servidor (`filter_for_player`) antes de serializar REST y WS; enrutar `/gmroll` solo a emisor y DM. | **Hito S2 (Pendiente)** *(`private_notes` y `/gmroll` en S1)* |
+| **Protección de info privada (alcance S1: sesión, campaña y tiradas)** | `CampaignInfo.private_notes` expuesto en `GET /api/campaigns`, `Welcome` y `CampaignUpdated`; `/gmroll` y `secret: true` no se enrutan al DM autenticado. | Omitir `private_notes` para no-DM en REST/WS y enrutar tiradas secretas únicamente al emisor y DMs autenticados (`SEG-004` alcance S1). | **Hito S1 (Pendiente)** |
+| **Filtrado de escena DM y visibilidad (alcance S2)** | Tokens en capa `gm`, nombre/ficha real de `hide_name`, pines ocultos, broadcasts sin filtrar en `UpsertHandout`/`DeleteHandout`/`ShowHandoutToPlayers` y enemigos tras muros/niebla se envían íntegros a jugadores. | Proyectar payloads de escena por rol en servidor (`filter_for_player`) antes de serializar REST/WS (`SEG-004` alcance S2 y `FOG-002`). | **Hito S2 (Pendiente)** |
 | **Validación de acciones en servidor** | `BuyShopItem` acepta `price_gp < 0`; `GrantLoot` solo da ítems a `token_ids[0]` y acepta monedas negativas; `UpdateToken` tiene bug `Option<Option<T>>`; `NaN`/`Infinity` sin validar. | Deserializador `double_option`, validación de rangos/finitud y enums tipados, RNG en servidor para iniciativa/combate/recargas. | **Hito S1 (Pendiente)** |
 | **Seguridad de recursos y archivos** | Sin endpoint seguro de subida binaria; URLs en `POST /api/assets` sin validación servidor; `AssetsPropsModal` pasa URL sin `sanitizeMediaUrl` en un flujo. | Validar esquemas/tamaño/MIME en servidor y cliente; sanitizar `localStorage` macros y URLs antes de persistir o renderizar. | **Hito S3 (Pendiente)** |
 
