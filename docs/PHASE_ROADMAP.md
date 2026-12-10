@@ -3,7 +3,7 @@
 > **Repositorio:** `LeandroNallibAsis/Tablero-DnD-Free-beta`  
 > **Rama base de partida:** `main` (`167de49a310e77be70b6a0844053b1fe3bf41e0c`, con PR #7 y PR #8 fusionados)  
 > **Documento hermano:** [MASTER_FEATURE_CATALOG.md](./MASTER_FEATURE_CATALOG.md)  
-> **Estado de ejecución:** Etapa 0 completada (documentación y auditoría). **No iniciar Etapa 1 ni implementación funcional hasta que el usuario y ChatGPT revisen y aprueben esta documentación.**
+> **Estado de ejecución:** Etapa 0 en revisión (documentación y auditoría preparadas; revisión final y apertura de PR pendientes). **No iniciar Etapa 1 ni implementación funcional hasta que el usuario y ChatGPT revisen y aprueben esta documentación.**
 
 ---
 
