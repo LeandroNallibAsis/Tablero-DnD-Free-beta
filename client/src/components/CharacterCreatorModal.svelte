@@ -33,6 +33,7 @@
     type SheetAction,
     type TokenLayer,
   } from '../lib/protocol';
+  import { sanitizeMediaUrl } from '../lib/security';
 
   interface Props {
     isGm: boolean;
@@ -1560,8 +1561,8 @@
               onclick={() => avatarFileEl?.click()}
               title="Subir imagen del personaje"
             >
-              {#if avatar}
-                <img src={avatar} alt={charName} />
+              {#if sanitizeMediaUrl(avatar)}
+                <img src={sanitizeMediaUrl(avatar)} alt={charName} referrerpolicy="no-referrer" />
               {:else}
                 <span style:background={tokenColor}>{charName.slice(0, 2).toUpperCase()}</span>
               {/if}

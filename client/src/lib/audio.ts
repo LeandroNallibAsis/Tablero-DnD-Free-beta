@@ -1,4 +1,5 @@
 import type { AudioState } from './protocol';
+import { sanitizeAudioUrl } from './security';
 
 export const AMBIENT_TRACKS = [
   { id: 'tavern', label: '🍺 Taberna Acogedora', desc: 'Murmullo cálido, fuego y acordes suaves' },
@@ -109,7 +110,12 @@ export class VttAudioEngine {
     this.currentSignature = sig;
 
     if (state.track === 'custom' && state.custom_url) {
-      const audio = new Audio(state.custom_url);
+      const safeUrl = sanitizeAudioUrl(state.custom_url);
+      if (!safeUrl) {
+        this.currentSignature = '';
+        return;
+      }
+      const audio = new Audio(safeUrl);
       audio.loop = true;
       audio.volume = this.muted ? 0 : this.volume;
       audio.play().catch(() => {});

@@ -1,6 +1,7 @@
 <script lang="ts">
   import { AMBIENT_TRACKS, SFX_LIST } from '../lib/audio';
   import type { AudioState } from '../lib/protocol';
+  import { sanitizeAudioUrl } from '../lib/security';
 
   interface Props {
     audioState: AudioState;
@@ -29,6 +30,17 @@
   }: Props = $props();
 
   let customUrl = $state('');
+  let customUrlError = $state('');
+
+  function playCustomUrl() {
+    const safe = sanitizeAudioUrl(customUrl);
+    if (!safe) {
+      customUrlError = 'URL de audio inválida. Usa https://, http://, ruta relativa o data:audio/* base64.';
+      return;
+    }
+    customUrlError = '';
+    onSetAudio('custom', safe, true);
+  }
 </script>
 
 <div class="modal-backdrop" role="presentation" onclick={onClose}>
@@ -106,17 +118,21 @@
             <input
               type="text"
               bind:value={customUrl}
+              oninput={() => (customUrlError = '')}
               placeholder="URL directa de audio (.mp3 / .ogg)..."
             />
             <button
               type="button"
               class="btn-primary"
               disabled={!connected || !customUrl.trim()}
-              onclick={() => onSetAudio('custom', customUrl.trim(), true)}
+              onclick={playCustomUrl}
             >
               ▶ Reproducir URL
             </button>
           </div>
+          {#if customUrlError}
+            <p class="url-error">{customUrlError}</p>
+          {/if}
         {/if}
       </section>
 
@@ -269,6 +285,12 @@
     border-radius: 7px;
     padding: 6px 8px;
     font-size: 0.78rem;
+  }
+
+  .url-error {
+    margin: 6px 0 0;
+    font-size: 0.78rem;
+    color: #f87171;
   }
 
   .sfx-grid {

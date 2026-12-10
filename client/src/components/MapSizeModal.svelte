@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { sanitizeMediaUrl } from '../lib/security';
 
   interface Props {
     imageUrl: string;
@@ -127,7 +128,13 @@
 
       <div class="preview-box">
         <div class="preview-stage">
-          <img src={imageUrl} alt="Vista previa del mapa" />
+          {#if sanitizeMediaUrl(imageUrl)}
+            <img
+              src={sanitizeMediaUrl(imageUrl)}
+              alt="Vista previa del mapa"
+              referrerpolicy="no-referrer"
+            />
+          {/if}
           <div
             class="grid-overlay"
             style={`background-size: calc(100% / ${Math.max(1, cols)}) calc(100% / ${Math.max(1, rows)});`}

@@ -6,6 +6,7 @@
     type SpawnEntry,
     type TokenLayer,
   } from '../lib/protocol';
+  import { sanitizeMediaUrl } from '../lib/security';
 
   interface Props {
     bestiary: MonsterTemplate[];
@@ -441,8 +442,13 @@
             {#each filteredMonsters as m (m.id)}
               <div class="monster-card">
                 <div class="monster-main">
-                  {#if m.avatar}
-                    <img src={m.avatar} alt={m.name} class="m-avatar" />
+                  {#if sanitizeMediaUrl(m.avatar)}
+                    <img
+                      src={sanitizeMediaUrl(m.avatar)}
+                      alt={m.name}
+                      class="m-avatar"
+                      referrerpolicy="no-referrer"
+                    />
                   {:else}
                     <span class="m-dot" style:background={m.color}>
                       {m.name.slice(0, 2).toUpperCase()}
@@ -593,8 +599,8 @@
             onclick={() => avatarInputEl?.click()}
             title="Subir imagen"
           >
-            {#if editAvatar}
-              <img src={editAvatar} alt={editName} />
+            {#if sanitizeMediaUrl(editAvatar)}
+              <img src={sanitizeMediaUrl(editAvatar)} alt={editName} referrerpolicy="no-referrer" />
             {:else}
               <span style:background={editColor}>{editName.slice(0, 2).toUpperCase()}</span>
             {/if}
