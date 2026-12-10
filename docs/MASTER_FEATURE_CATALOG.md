@@ -1,9 +1,8 @@
 # Catálogo Maestro de Funcionalidades — Tablero D&D
 
-> **Repositorio:** `LeandroNallibAsis/Tablero-DnD-Free-beta`  
-> **Rama base auditada:** `main` (`167de49a310e77be70b6a0844053b1fe3bf41e0c`, con PR #7 y PR #8 fusionados)  
-> **Rama documental:** `docs/master-feature-catalog-and-phase-roadmap`  
-> **PR en revisión:** #9  
+> **Repositorio:** `LeandroNallibAsis/Tablero-DnD-Free-beta`<br>
+> **Rama base:** `main` (`ac683ce7543d6674ab55906dd2d75420f9e91340`, con PR #7, PR #8 y PR #9 fusionados)<br>
+> **Estado de la Etapa 0:** Aprobada y fusionada en `main` mediante PR #9 (hitos de seguridad S1, S2 y S3 continúan pendientes).<br>
 > **Documento complementario:** [PHASE_ROADMAP.md](./PHASE_ROADMAP.md)
 
 ---
