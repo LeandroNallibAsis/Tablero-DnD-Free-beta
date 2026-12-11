@@ -1255,12 +1255,103 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 continue;
                             };
 
+                            if now_unix_secs() >= identity.expires_at {
+                                if let Ok(json) = serde_json::to_string(&ServerMessage::AuthError {
+                                    code: "session_expired".to_string(),
+                                    message: "Tu sesión expiró.".to_string(),
+                                }) {
+                                    let _ = ws_sender.send(Message::Text(json.into())).await;
+                                    let _ = ws_sender.close().await;
+                                }
+                                break;
+                            }
+
+                            let mut init_expiry = Box::pin(tokio::time::sleep(
+                                duration_until_unix_ts(identity.expires_at),
+                            ));
+
                             state
                                 .register_active_session(&identity.session_id, conn_id, tx_ctrl.clone())
                                 .await;
-                            rx_room = Some(room.tx.subscribe());
 
                             let is_gm = identity.role.is_dm();
+                            let welcome = tokio::select! {
+                                biased;
+                                Some(ctrl) = rx_ctrl.recv() => {
+                                    let (code, message) = match ctrl {
+                                        SessionControl::Revoked(msg) => ("session_revoked", msg),
+                                        SessionControl::Replaced => (
+                                            "session_replaced",
+                                            "Tu sesión se abrió en otra conexión.".to_string(),
+                                        ),
+                                        SessionControl::Logout => ("logged_out", "Sesión cerrada.".to_string()),
+                                    };
+                                    if let Ok(json) = serde_json::to_string(&ServerMessage::AuthError {
+                                        code: code.to_string(),
+                                        message,
+                                    }) {
+                                        let _ = ws_sender.send(Message::Text(json.into())).await;
+                                        let _ = ws_sender.close().await;
+                                    }
+                                    state
+                                        .unregister_active_session(&identity.session_id, conn_id)
+                                        .await;
+                                    break;
+                                }
+                                _ = init_expiry.as_mut() => {
+                                    if let Ok(json) = serde_json::to_string(&ServerMessage::AuthError {
+                                        code: "session_expired".to_string(),
+                                        message: "Tu sesión expiró.".to_string(),
+                                    }) {
+                                        let _ = ws_sender.send(Message::Text(json.into())).await;
+                                        let _ = ws_sender.close().await;
+                                    }
+                                    state
+                                        .unregister_active_session(&identity.session_id, conn_id)
+                                        .await;
+                                    break;
+                                }
+                                w = build_welcome_snapshot(&room, &identity.player_id, is_gm, &state) => w,
+                            };
+
+                            if let Ok(ctrl) = rx_ctrl.try_recv() {
+                                let (code, message) = match ctrl {
+                                    SessionControl::Revoked(msg) => ("session_revoked", msg),
+                                    SessionControl::Replaced => (
+                                        "session_replaced",
+                                        "Tu sesión se abrió en otra conexión.".to_string(),
+                                    ),
+                                    SessionControl::Logout => ("logged_out", "Sesión cerrada.".to_string()),
+                                };
+                                if let Ok(json) = serde_json::to_string(&ServerMessage::AuthError {
+                                    code: code.to_string(),
+                                    message,
+                                }) {
+                                    let _ = ws_sender.send(Message::Text(json.into())).await;
+                                    let _ = ws_sender.close().await;
+                                }
+                                state
+                                    .unregister_active_session(&identity.session_id, conn_id)
+                                    .await;
+                                break;
+                            }
+
+                            if now_unix_secs() >= identity.expires_at {
+                                if let Ok(json) = serde_json::to_string(&ServerMessage::AuthError {
+                                    code: "session_expired".to_string(),
+                                    message: "Tu sesión expiró.".to_string(),
+                                }) {
+                                    let _ = ws_sender.send(Message::Text(json.into())).await;
+                                    let _ = ws_sender.close().await;
+                                }
+                                state
+                                    .unregister_active_session(&identity.session_id, conn_id)
+                                    .await;
+                                break;
+                            }
+
+                            rx_room = Some(room.tx.subscribe());
+
                             if let Ok(json) = serde_json::to_string(&ServerMessage::AuthResult {
                                 session_id: identity.session_id.clone(),
                                 room_id: identity.room_id.clone(),
@@ -1274,9 +1365,6 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 let _ = tx_direct.send(json);
                             }
 
-                            let welcome =
-                                build_welcome_snapshot(&room, &identity.player_id, is_gm, &state)
-                                    .await;
                             if let Ok(json) = serde_json::to_string(&welcome) {
                                 let _ = tx_direct.send(json);
                             }
@@ -1334,9 +1422,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 identity.room_id,
                                 identity.role.as_str()
                             );
-                            expiry_sleep = Some(Box::pin(tokio::time::sleep(
-                                duration_until_unix_ts(identity.expires_at),
-                            )));
+                            expiry_sleep = Some(init_expiry);
                             auth_identity = Some(identity);
                             room_opt = Some(room);
                         }

@@ -1763,3 +1763,240 @@ async fn rest_auth_order_runs_before_json_deserialization() {
 
     assert!(created["session_token"].as_str().is_some());
 }
+
+#[tokio::test]
+async fn ws_session_expiration_during_and_before_initialization() {
+    let tmp = TempDbFile::new("s1b_ws_init_exp");
+    let db = Db::open(tmp.path_str()).unwrap();
+    let state = AppState::new(db);
+    let app = build_router(state.clone());
+
+    let (_, camp) = http_json(
+        &app,
+        Method::POST,
+        "/api/campaigns",
+        None,
+        Some(json!({
+            "name": "Mesa Init Exp",
+            "room_id": "mesa-init-exp",
+            "gm_secret": "ClaveInit2026!",
+            "host_name": "DMInit"
+        })),
+    )
+    .await;
+    let dm_tok = camp["session_token"].as_str().unwrap().to_string();
+
+    // Token secreto para un handout visible que no debe filtrarse si expira al inicializar
+    let room = state.get_existing_room("mesa-init-exp").await.unwrap();
+    let (ws_base, server_handle) = spawn_ws_server(state.clone()).await;
+
+    // 1. Sesión ya expirada antes de inicializar -> rechazada sin recibir bienvenida ni datos de sala
+    let pre_exp_tok = generate_session_token().unwrap();
+    let pre_exp_id = state
+        .db
+        .create_player_and_session(
+            "mesa-init-exp",
+            "PreExpirado",
+            SessionRole::Player,
+            &hash_token(&pre_exp_tok),
+            60,
+        )
+        .unwrap();
+    {
+        let conn = Connection::open(tmp.path_str()).unwrap();
+        conn.execute(
+            "UPDATE auth_sessions SET expires_at = ?1 WHERE id = ?2",
+            params![now_unix_secs() - 5, &pre_exp_id.session_id],
+        )
+        .unwrap();
+    }
+
+    let (mut pre_ws, _) = connect_async(format!("{}/mesa-init-exp", ws_base))
+        .await
+        .unwrap();
+    pre_ws
+        .send(Message::Text(
+            json!({ "type": "authenticate", "session_token": pre_exp_tok })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let pre_err = recv_json_of_type(&mut pre_ws, "auth_error").await;
+    assert_eq!(pre_err["code"], "invalid_session");
+    assert_no_broadcast_of_type(
+        &mut pre_ws,
+        &[
+            "auth_result",
+            "welcome",
+            "handouts_updated",
+            "users_updated",
+        ],
+    )
+    .await;
+
+    // 2. Sesión válida al validar credencial que expira durante build_welcome_snapshot()
+    let dur_tok = generate_session_token().unwrap();
+    let dur_id = state
+        .db
+        .create_player_and_session(
+            "mesa-init-exp",
+            "DuranteInit",
+            SessionRole::Player,
+            &hash_token(&dur_tok),
+            60,
+        )
+        .unwrap();
+    {
+        let conn = Connection::open(tmp.path_str()).unwrap();
+        conn.execute(
+            "UPDATE auth_sessions SET expires_at = ?1 WHERE id = ?2",
+            params![now_unix_secs() + 1, &dur_id.session_id],
+        )
+        .unwrap();
+    }
+
+    // Bloqueamos determinísticamente room.tokens mientras el servidor intenta construir el snapshot
+    let tokens_guard = room.tokens.write().await;
+
+    let (mut dur_ws, _) = connect_async(format!("{}/mesa-init-exp", ws_base))
+        .await
+        .unwrap();
+    dur_ws
+        .send(Message::Text(
+            json!({ "type": "authenticate", "session_token": dur_tok })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+
+    let mut received_types: Vec<String> = Vec::new();
+    let saw_close_or_eof: bool;
+    loop {
+        let next_res = tokio::time::timeout(std::time::Duration::from_secs(3), dur_ws.next())
+            .await
+            .expect("el vencimiento durante inicialización debe cortar el socket antes de 3s");
+        match next_res {
+            None => {
+                saw_close_or_eof = true;
+                break;
+            }
+            Some(Ok(Message::Close(_))) => {
+                saw_close_or_eof = true;
+                break;
+            }
+            Some(Ok(Message::Text(txt))) => {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                received_types.push(v["type"].as_str().unwrap_or("").to_string());
+                if v["type"] == "auth_error" {
+                    assert_eq!(v["code"], "session_expired");
+                }
+            }
+            Some(Ok(_)) => {}
+            Some(Err(_)) => {
+                saw_close_or_eof = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_close_or_eof, "el socket debe cerrarse al expirar durante init");
+    assert_eq!(
+        received_types,
+        vec!["auth_error".to_string()],
+        "no deben enviarse auth_result, welcome, handouts ni users tras expirar durante init"
+    );
+
+    drop(tokens_guard);
+    tokio::task::yield_now().await;
+    assert!(
+        !room.users.read().await.contains_key(&dur_id.player_id),
+        "el jugador expirado durante init no debe quedar registrado en room.users"
+    );
+
+    // 3. Sesión vigente recibe bienvenida y opera normalmente; logout y revocación siguen funcionando
+    let ok_tok = generate_session_token().unwrap();
+    let _ok_id = state
+        .db
+        .create_player_and_session(
+            "mesa-init-exp",
+            "Vigente",
+            SessionRole::Player,
+            &hash_token(&ok_tok),
+            3600,
+        )
+        .unwrap();
+    let rev_tok = generate_session_token().unwrap();
+    let rev_id = state
+        .db
+        .create_player_and_session(
+            "mesa-init-exp",
+            "ARevocar",
+            SessionRole::Player,
+            &hash_token(&rev_tok),
+            3600,
+        )
+        .unwrap();
+
+    let (mut ok_ws, _) = connect_async(format!("{}/mesa-init-exp", ws_base))
+        .await
+        .unwrap();
+    ok_ws
+        .send(Message::Text(
+            json!({ "type": "authenticate", "session_token": ok_tok })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let ok_auth = recv_json_of_type(&mut ok_ws, "auth_result").await;
+    assert_eq!(ok_auth["user_name"], "Vigente");
+    let _ = recv_json_of_type(&mut ok_ws, "welcome").await;
+
+    let (mut rev_ws, _) = connect_async(format!("{}/mesa-init-exp", ws_base))
+        .await
+        .unwrap();
+    rev_ws
+        .send(Message::Text(
+            json!({ "type": "authenticate", "session_token": rev_tok })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = recv_json_of_type(&mut rev_ws, "welcome").await;
+
+    ok_ws
+        .send(Message::Text(
+            json!({ "type": "chat", "sender": "Vigente", "text": "Hola sala" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let chat_ev = recv_json_of_type(&mut rev_ws, "chat").await;
+    assert_eq!(chat_ev["text"], "Hola sala");
+
+    // Revocación vía REST sigue cerrando el socket
+    let (rev_st, _) = http_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/rooms/mesa-init-exp/sessions/{}", rev_id.session_id),
+        Some(&dm_tok),
+        None,
+    )
+    .await;
+    assert_eq!(rev_st, StatusCode::NO_CONTENT);
+    let rev_err = recv_json_of_type(&mut rev_ws, "auth_error").await;
+    assert_eq!(rev_err["code"], "session_revoked");
+
+    // Logout por WS sigue cerrando el socket
+    ok_ws
+        .send(Message::Text(json!({ "type": "logout" }).to_string().into()))
+        .await
+        .unwrap();
+    let logout_err = recv_json_of_type(&mut ok_ws, "auth_error").await;
+    assert_eq!(logout_err["code"], "logged_out");
+
+    server_handle.abort();
+}
