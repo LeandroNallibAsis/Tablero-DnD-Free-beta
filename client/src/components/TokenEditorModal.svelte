@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onDestroy, onMount } from 'svelte';
+  import { buildAuthHeaders, readApiErrorMessage } from '../lib/campaignSession';
   import {
     LAYER_MENU_ORDER,
     type AssetFolder,
@@ -14,8 +15,10 @@
   interface Props {
     token: Token;
     isGm: boolean;
+    sessionToken?: string | null;
     gridSize: number;
     roomUsers: RoomUser[];
+    onAuthError?: (status: number, message?: string) => void;
     onClose: () => void;
     onSave: (fields: Record<string, unknown>) => void;
     onOpenMiniaturesGallery?: (tokenId: string) => void;
@@ -24,8 +27,10 @@
   let {
     token,
     isGm,
+    sessionToken = null,
     gridSize,
     roomUsers,
+    onAuthError,
     onClose,
     onSave,
     onOpenMiniaturesGallery,
@@ -366,7 +371,7 @@
 
       const res = await fetch(`${getApiBase()}/api/assets`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildAuthHeaders(sessionToken, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           id: isSameUrl && savedAssetId ? savedAssetId : '',
           name: effectiveName,
@@ -378,16 +383,22 @@
           created_at: isSameUrl ? savedAssetCreatedAt : 0,
         }),
       });
-      if (!res.ok) throw new Error('Error al guardar');
+      if (!res.ok) {
+        const msg = await readApiErrorMessage(res, 'Error al guardar');
+        if (res.status === 401 || res.status === 403) {
+          onAuthError?.(res.status, msg);
+        }
+        throw new Error(msg);
+      }
       const saved = (await res.json()) as AssetItem;
       upsertKnownAsset(saved);
       applyExistingAsset(saved, false);
       libSavedMsg = isSameUrl
         ? '✓ Retrato actualizado en la Biblioteca.'
         : '✓ Retrato guardado en la Biblioteca.';
-    } catch {
+    } catch (err) {
       libError = true;
-      libSavedMsg = 'No se pudo guardar el retrato en la Biblioteca.';
+      libSavedMsg = err instanceof Error ? err.message : 'No se pudo guardar el retrato en la Biblioteca.';
     } finally {
       libSaving = false;
     }

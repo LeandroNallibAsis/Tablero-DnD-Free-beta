@@ -1,5 +1,6 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { buildAuthHeaders, readApiErrorMessage } from '../lib/campaignSession';
   import {
     LAYER_MENU_ORDER,
     type AssetFolder,
@@ -13,9 +14,11 @@
   interface Props {
     propsList: MapProp[];
     isGm: boolean;
+    sessionToken?: string | null;
     connected: boolean;
     gridSize: number;
     viewportCenter: { x: number; y: number };
+    onAuthError?: (status: number, message?: string) => void;
     onClose: () => void;
     onAddProp: (prop: MapProp) => void;
     onUpdateProp: (prop: MapProp) => void;
@@ -29,9 +32,11 @@
   let {
     propsList,
     isGm,
+    sessionToken = null,
     connected,
     gridSize,
     viewportCenter,
+    onAuthError,
     onClose,
     onAddProp,
     onUpdateProp,
@@ -181,6 +186,16 @@
       .filter(Boolean);
   }
 
+  async function handleAssetMutationError(res: Response, fallback: string): Promise<boolean> {
+    if (res.ok) return true;
+    const msg = await readApiErrorMessage(res, fallback);
+    assetUrlError = msg;
+    if (res.status === 401 || res.status === 403) {
+      onAuthError?.(res.status, msg);
+    }
+    return false;
+  }
+
   async function saveAsset() {
     if (!assetName.trim() || !assetUrl.trim()) return;
     const safeUrl = sanitizeMediaUrl(assetUrl);
@@ -191,9 +206,9 @@
     assetUrlError = '';
     loading = true;
     try {
-      await fetch(`${getApiBase()}/api/assets`, {
+      const res = await fetch(`${getApiBase()}/api/assets`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildAuthHeaders(sessionToken, { 'Content-Type': 'application/json' }),
         body: JSON.stringify({
           id: editingAssetId ?? '',
           name: assetName.trim(),
@@ -205,6 +220,7 @@
           created_at: 0,
         }),
       });
+      if (!(await handleAssetMutationError(res, 'No se pudo guardar el recurso'))) return;
       assetName = '';
       assetUrl = '';
       assetTagsInput = '';
@@ -233,16 +249,20 @@
   }
 
   async function deleteAsset(id: string) {
-    await fetch(`${getApiBase()}/api/assets/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    const res = await fetch(`${getApiBase()}/api/assets/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: buildAuthHeaders(sessionToken),
+    });
+    if (!(await handleAssetMutationError(res, 'No se pudo eliminar el recurso'))) return;
     await fetchAssets();
   }
 
   async function createFolder() {
     const clean = newFolderName.trim();
     if (!clean) return;
-    await fetch(`${getApiBase()}/api/asset-folders`, {
+    const res = await fetch(`${getApiBase()}/api/asset-folders`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: buildAuthHeaders(sessionToken, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         id: '',
         name: clean,
@@ -250,6 +270,7 @@
         visibility: newFolderVis,
       }),
     });
+    if (!(await handleAssetMutationError(res, 'No se pudo crear la carpeta'))) return;
     newFolderName = '';
     assetFolder = clean;
     await fetchAssets();
@@ -258,11 +279,12 @@
   async function saveRenameFolder(f: AssetFolder) {
     const clean = editingFolderName.trim();
     if (!clean) return;
-    await fetch(`${getApiBase()}/api/asset-folders`, {
+    const res = await fetch(`${getApiBase()}/api/asset-folders`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: buildAuthHeaders(sessionToken, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({ ...f, name: clean }),
     });
+    if (!(await handleAssetMutationError(res, 'No se pudo renombrar la carpeta'))) return;
     if (folderFilter === f.name) folderFilter = clean;
     editingFolderId = null;
     await fetchAssets();
@@ -270,16 +292,21 @@
 
   async function toggleFolderVisibility(f: AssetFolder) {
     const nextVis = f.visibility === 'public' ? 'private' : 'public';
-    await fetch(`${getApiBase()}/api/asset-folders`, {
+    const res = await fetch(`${getApiBase()}/api/asset-folders`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: buildAuthHeaders(sessionToken, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({ ...f, visibility: nextVis }),
     });
+    if (!(await handleAssetMutationError(res, 'No se pudo cambiar la visibilidad'))) return;
     await fetchAssets();
   }
 
   async function deleteFolder(id: string, name: string) {
-    await fetch(`${getApiBase()}/api/asset-folders/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    const res = await fetch(`${getApiBase()}/api/asset-folders/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers: buildAuthHeaders(sessionToken),
+    });
+    if (!(await handleAssetMutationError(res, 'No se pudo eliminar la carpeta'))) return;
     if (folderFilter === name) folderFilter = '__all';
     await fetchAssets();
   }

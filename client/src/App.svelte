@@ -925,6 +925,27 @@
     openMenu = null;
   }
 
+  function handleHttpAuthError(httpStatus: number, message?: string) {
+    if (httpStatus === 401) {
+      clearRoomSessionToken(roomId);
+      sessionToken = null;
+      sessionId = null;
+      playerId = null;
+      isGm = false;
+      viewAsPlayer = false;
+      campaignReady = false;
+      lastConnectedRoomId = null;
+      authError = message || 'Tu sesión expiró o fue revocada. Vuelve a autenticarte.';
+      socket.disconnect();
+      return;
+    }
+    if (httpStatus === 403) {
+      const msg = message || 'No tenés permiso de Director de Juego para esa operación.';
+      authError = msg;
+      messages = [...messages, { sender: 'Permisos', text: msg, system: true }];
+    }
+  }
+
   function handleSelectCampaign(nextRoomId: string) {
     socket.disconnect();
     resetCampaignSessionState(nextRoomId);
@@ -4330,8 +4351,10 @@
   <TokenEditorModal
     token={editingToken}
     isGm={effectiveIsGm}
+    {sessionToken}
     gridSize={grid.size}
     {roomUsers}
+    onAuthError={handleHttpAuthError}
     onClose={() => (editingTokenId = null)}
     onSave={(fields) =>
       socket.send({ type: 'update_token', id: editingToken.id, ...fields } as never)}
@@ -4401,6 +4424,8 @@
 {#if showCompendium}
   <CompendiumModal
     {isGm}
+    {sessionToken}
+    onAuthError={handleHttpAuthError}
     onClose={() => (showCompendium = false)}
     onCompendiumChanged={fetchCompendium}
     onSendToChat={(title, text) => handleChatNotice('Compendio', `📖 ${title}: ${text}`)}
@@ -4451,7 +4476,9 @@
     currentCampaign={campaign}
     users={roomUsers}
     {isGm}
+    {sessionToken}
     connected={status === 'connected'}
+    onAuthError={handleHttpAuthError}
     onClose={() => (showCampaigns = false)}
     onSelectCampaign={handleSelectCampaign}
     onCampaignCreated={handleCampaignCreated}
@@ -4463,9 +4490,11 @@
   <AssetsPropsModal
     propsList={props}
     isGm={effectiveIsGm}
+    {sessionToken}
     connected={status === 'connected'}
     gridSize={grid.size}
     {viewportCenter}
+    onAuthError={handleHttpAuthError}
     onClose={() => (showAssetsProps = false)}
     onAddProp={(p) => socket.send({ type: 'add_prop', prop: p })}
     onUpdateProp={(p) => socket.send({ type: 'update_prop', prop: p })}

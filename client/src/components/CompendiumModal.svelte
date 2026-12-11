@@ -1,17 +1,27 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { buildAuthHeaders, readApiErrorMessage } from '../lib/campaignSession';
   import { convertFiveEToolsJson, isFiveEToolsPayload } from '../lib/fiveEToolsImport';
   import type { CompendiumEntry, ManualInfo } from '../lib/protocol';
   import { getApiBase } from '../lib/ws';
 
   interface Props {
     isGm: boolean;
+    sessionToken?: string | null;
+    onAuthError?: (status: number, message?: string) => void;
     onClose: () => void;
     onCompendiumChanged: () => void;
     onSendToChat?: (title: string, text: string) => void;
   }
 
-  let { isGm, onClose, onCompendiumChanged, onSendToChat }: Props = $props();
+  let {
+    isGm,
+    sessionToken = null,
+    onAuthError,
+    onClose,
+    onCompendiumChanged,
+    onSendToChat,
+  }: Props = $props();
 
   type TabId = 'manuals' | 'browse' | 'create';
   let tab = $state<TabId>('manuals');
@@ -105,20 +115,33 @@
     }
   }
 
+  async function handleCompendiumResponse(res: Response, fallback: string): Promise<boolean> {
+    if (res.ok) return true;
+    const msg = await readApiErrorMessage(res, fallback);
+    statusMsg = `❌ ${msg}`;
+    if (res.status === 401 || res.status === 403) {
+      onAuthError?.(res.status, msg);
+    }
+    return false;
+  }
+
   async function toggleManual(m: ManualInfo) {
-    await fetch(`${getApiBase()}/api/manuals/${encodeURIComponent(m.id)}/toggle`, {
+    const res = await fetch(`${getApiBase()}/api/manuals/${encodeURIComponent(m.id)}/toggle`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: buildAuthHeaders(sessionToken, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({ enabled: !m.enabled }),
     });
+    if (!(await handleCompendiumResponse(res, 'No se pudo cambiar el estado del manual'))) return;
     await refresh();
     onCompendiumChanged();
   }
 
   async function deleteManual(id: string) {
-    await fetch(`${getApiBase()}/api/manuals/${encodeURIComponent(id)}`, {
+    const res = await fetch(`${getApiBase()}/api/manuals/${encodeURIComponent(id)}`, {
       method: 'DELETE',
+      headers: buildAuthHeaders(sessionToken),
     });
+    if (!(await handleCompendiumResponse(res, 'No se pudo eliminar el manual'))) return;
     await refresh();
     onCompendiumChanged();
   }
@@ -133,10 +156,10 @@
 
       const res = await fetch(`${getApiBase()}/api/manuals/import`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: buildAuthHeaders(sessionToken, { 'Content-Type': 'application/json' }),
         body: JSON.stringify(payload),
       });
-      if (!res.ok) throw new Error('Error importando manual JSON');
+      if (!(await handleCompendiumResponse(res, 'Error importando manual JSON'))) return;
       importJsonText = '';
       if (is5eTools && typeof payload === 'object' && payload !== null && 'entries' in payload && 'monsters' in payload) {
         const p = payload as { entries: unknown[]; monsters: unknown[] };
@@ -193,9 +216,9 @@
       };
     }
 
-    await fetch(`${getApiBase()}/api/compendium`, {
+    const res = await fetch(`${getApiBase()}/api/compendium`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: buildAuthHeaders(sessionToken, { 'Content-Type': 'application/json' }),
       body: JSON.stringify({
         id: '',
         manual_id: 'custom-homebrew',
@@ -205,6 +228,7 @@
         mechanics_json: JSON.stringify(mechanics),
       }),
     });
+    if (!(await handleCompendiumResponse(res, 'No se pudo guardar la entrada'))) return;
 
     newName = '';
     newDescription = '';
@@ -220,9 +244,11 @@
   }
 
   async function deleteEntry(id: string) {
-    await fetch(`${getApiBase()}/api/compendium/${encodeURIComponent(id)}`, {
+    const res = await fetch(`${getApiBase()}/api/compendium/${encodeURIComponent(id)}`, {
       method: 'DELETE',
+      headers: buildAuthHeaders(sessionToken),
     });
+    if (!(await handleCompendiumResponse(res, 'No se pudo eliminar la entrada'))) return;
     await refresh();
     onCompendiumChanged();
   }
