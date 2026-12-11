@@ -35,6 +35,16 @@ use crate::{
         MonsterTemplate, PinnedTemplate, RoomUser, ServerMessage, SessionSummary, Token, Wall,
     },
     state::{AppState, Room, RoomAudience, RoomBroadcast, SessionControl},
+    validation::{
+        validate_ac, validate_ambience, validate_aura_radius, validate_award_xp,
+        validate_buy_shop_item, validate_coords, validate_drawing, validate_fog_reveal,
+        validate_grant_loot, validate_grid, validate_group_hp_delta, validate_hp,
+        validate_initiative, validate_light_radius, validate_max_hp, validate_monster,
+        validate_pin, validate_prop, validate_rotation, validate_sheet, validate_spawn_encounter,
+        validate_temp_hp, validate_template, validate_timed_effects, validate_token_moves,
+        validate_token_size, validate_vision_angle, validate_vision_range, validate_wall,
+        validate_zoom, ITEM_QTY_MAX, MAX_UVTT_WALLS,
+    },
 };
 
 #[derive(Serialize)]
@@ -2092,6 +2102,8 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             Some(token) => {
                                 if !can_control_token(token, identity, &layers_snapshot) {
                                     Err(("forbidden", "No tenés permiso para mover este token."))
+                                } else if let Err(msg) = validate_coords(x, y) {
+                                    Err(("invalid_input", msg))
                                 } else {
                                     let trail = vec![
                                         DrawPoint {
@@ -2163,6 +2175,11 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                     break;
                                 }
                                 Some(_) => {}
+                            }
+                        }
+                        if auth_err.is_none() {
+                            if let Err(msg) = validate_token_moves(&moves) {
+                                auth_err = Some(("invalid_input", msg));
                             }
                         }
                         if let Some(err) = auth_err {
@@ -2265,6 +2282,16 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     if !require_dm_ws(identity, tx_direct_clone, "enfocar la cámara global") {
                         continue;
                     }
+                    if let Err(msg) = validate_coords(x, y).and_then(|_| {
+                        if let Some(z) = zoom {
+                            validate_zoom(z).map(|_| ())
+                        } else {
+                            Ok(())
+                        }
+                    }) {
+                        send_auth_error(tx_direct_clone, "invalid_input", msg);
+                        continue;
+                    }
                     send_room_broadcast(
                         room_clone,
                         RoomBroadcast::public(ServerMessage::CameraFocused { x, y, zoom }),
@@ -2294,6 +2321,22 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     walls,
                 } => {
                     if !require_dm_ws(identity, tx_direct_clone, "importar mapas UVTT") {
+                        continue;
+                    }
+                    if let Err(msg) = validate_grid(&grid) {
+                        send_auth_error(tx_direct_clone, "invalid_input", msg);
+                        continue;
+                    }
+                    if walls.len() > MAX_UVTT_WALLS {
+                        send_auth_error(
+                            tx_direct_clone,
+                            "invalid_input",
+                            "El mapa UVTT excede el máximo de muros permitidos.",
+                        );
+                        continue;
+                    }
+                    if let Some(Err(msg)) = walls.iter().map(validate_wall).find(|r| r.is_err()) {
+                        send_auth_error(tx_direct_clone, "invalid_input", msg);
                         continue;
                     }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
@@ -2336,17 +2379,44 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     if !require_dm_ws(identity, tx_direct_clone, "otorgar experiencia") {
                         continue;
                     }
-                    if xp_each > 0 && !token_ids.is_empty() {
-                        let scene_id = room_clone.active_scene_id.read().await.clone();
-                        let layers_snapshot = room_clone.layers_state.read().await.clone();
-                        let mut updated_list: Vec<Token> = Vec::new();
-                        let mut level_ups_dm: Vec<String> = Vec::new();
-                        let mut level_ups_players: Vec<String> = Vec::new();
-                        {
-                            let mut tokens = room_clone.tokens.write().await;
+                    if let Err(msg) = validate_award_xp(&token_ids, xp_each) {
+                        send_auth_error(tx_direct_clone, "invalid_input", msg);
+                        continue;
+                    }
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    let layers_snapshot = room_clone.layers_state.read().await.clone();
+                    let outcome: Result<(Vec<Token>, Vec<String>, Vec<String>), (&'static str, &'static str)> = {
+                        let mut tokens = room_clone.tokens.write().await;
+                        let mut err_opt: Option<(&'static str, &'static str)> = None;
+                        for tid in &token_ids {
+                            match tokens.get(tid) {
+                                None => {
+                                    err_opt = Some((
+                                        "not_found",
+                                        "Uno o más tokens indicados no existen en la escena.",
+                                    ));
+                                    break;
+                                }
+                                Some(tok) => {
+                                    if tok.sheet.xp.checked_add(xp_each).is_none_or(|v| v > 100_000_000) {
+                                        err_opt = Some((
+                                            "invalid_input",
+                                            "La experiencia resultante excede el máximo permitido.",
+                                        ));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(err) = err_opt {
+                            Err(err)
+                        } else {
+                            let mut updated_list: Vec<Token> = Vec::with_capacity(token_ids.len());
+                            let mut level_ups_dm: Vec<String> = Vec::new();
+                            let mut level_ups_players: Vec<String> = Vec::new();
                             for tid in &token_ids {
                                 if let Some(tok) = tokens.get_mut(tid) {
-                                    tok.sheet.xp = tok.sheet.xp.saturating_add(xp_each);
+                                    tok.sheet.xp += xp_each;
                                     let req = next_level_xp_5e(tok.sheet.level);
                                     if tok.sheet.level < 20 && tok.sheet.xp >= req {
                                         level_ups_dm.push(format!(
@@ -2372,87 +2442,95 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                     updated_list.push(tok.clone());
                                 }
                             }
+                            Ok((updated_list, level_ups_dm, level_ups_players))
                         }
-                        for tok in &updated_list {
-                            state_clone.db.save_token(&room_clone.id, &scene_id, tok);
-                            send_room_broadcast(
-                                room_clone,
-                                RoomBroadcast::with_layers(
-                                    ServerMessage::TokenUpdated { token: tok.clone() },
-                                    layers_snapshot.clone(),
-                                ),
-                            );
+                    };
+                    let (updated_list, level_ups_dm, level_ups_players) = match outcome {
+                        Err((code, msg)) => {
+                            send_auth_error(tx_direct_clone, code, msg);
+                            continue;
                         }
-                        let dm_names: Vec<String> =
-                            updated_list.iter().map(|t| t.label.clone()).collect();
-                        let player_names: Vec<String> = updated_list
-                            .iter()
-                            .filter(|t| is_token_visible_to_players(t, &layers_snapshot))
-                            .map(|t| {
-                                if t.hide_name {
-                                    "Criatura desconocida".to_string()
-                                } else {
-                                    t.label.clone()
-                                }
-                            })
-                            .collect();
-                        let reason_str = if reason.trim().is_empty() {
-                            String::new()
-                        } else {
-                            format!(" ({})", reason.trim())
-                        };
-                        let dm_summary = format!(
+                        Ok(res) => res,
+                    };
+                    for tok in &updated_list {
+                        state_clone.db.save_token(&room_clone.id, &scene_id, tok);
+                        send_room_broadcast(
+                            room_clone,
+                            RoomBroadcast::with_layers(
+                                ServerMessage::TokenUpdated { token: tok.clone() },
+                                layers_snapshot.clone(),
+                            ),
+                        );
+                    }
+                    let dm_names: Vec<String> =
+                        updated_list.iter().map(|t| t.label.clone()).collect();
+                    let player_names: Vec<String> = updated_list
+                        .iter()
+                        .filter(|t| is_token_visible_to_players(t, &layers_snapshot))
+                        .map(|t| {
+                            if t.hide_name {
+                                "Criatura desconocida".to_string()
+                            } else {
+                                t.label.clone()
+                            }
+                        })
+                        .collect();
+                    let reason_str = if reason.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", reason.trim())
+                    };
+                    let dm_summary = format!(
+                        "⭐ +{} PX otorgados a {}{}.",
+                        xp_each,
+                        dm_names.join(", "),
+                        reason_str
+                    );
+                    send_room_broadcast(
+                        room_clone,
+                        RoomBroadcast::dm_only(ServerMessage::Chat {
+                            sender: "Experiencia".to_string(),
+                            text: dm_summary,
+                        }),
+                    );
+                    if !player_names.is_empty() {
+                        let player_summary = format!(
                             "⭐ +{} PX otorgados a {}{}.",
                             xp_each,
-                            dm_names.join(", "),
+                            player_names.join(", "),
                             reason_str
                         );
                         send_room_broadcast(
                             room_clone,
+                            RoomBroadcast::players_only(
+                                ServerMessage::Chat {
+                                    sender: "Experiencia".to_string(),
+                                    text: player_summary,
+                                },
+                                HashMap::new(),
+                            ),
+                        );
+                    }
+                    for msg in level_ups_dm {
+                        send_room_broadcast(
+                            room_clone,
                             RoomBroadcast::dm_only(ServerMessage::Chat {
-                                sender: "Experiencia".to_string(),
-                                text: dm_summary,
+                                sender: "Subida de Nivel".to_string(),
+                                text: msg,
                             }),
                         );
-                        if !player_names.is_empty() {
-                            let player_summary = format!(
-                                "⭐ +{} PX otorgados a {}{}.",
-                                xp_each,
-                                player_names.join(", "),
-                                reason_str
-                            );
-                            send_room_broadcast(
-                                room_clone,
-                                RoomBroadcast::players_only(
-                                    ServerMessage::Chat {
-                                        sender: "Experiencia".to_string(),
-                                        text: player_summary,
-                                    },
-                                    HashMap::new(),
-                                ),
-                            );
-                        }
-                        for msg in level_ups_dm {
-                            send_room_broadcast(
-                                room_clone,
-                                RoomBroadcast::dm_only(ServerMessage::Chat {
+                    }
+                    for msg in level_ups_players {
+                        send_room_broadcast(
+                            room_clone,
+                            RoomBroadcast::players_only(
+                                ServerMessage::Chat {
                                     sender: "Subida de Nivel".to_string(),
                                     text: msg,
-                                }),
-                            );
-                        }
-                        for msg in level_ups_players {
-                            send_room_broadcast(
-                                room_clone,
-                                RoomBroadcast::players_only(
-                                    ServerMessage::Chat {
-                                        sender: "Subida de Nivel".to_string(),
-                                        text: msg,
-                                    },
-                                    HashMap::new(),
-                                ),
-                            );
-                        }
+                                },
+                                HashMap::new(),
+                            ),
+                        );
                     }
                 }
                 ClientMessage::AddToken {
@@ -2533,23 +2611,45 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 false,
                             )
                         };
+                    let effective_vision = vision_range.unwrap_or(250.0);
+                    let effective_light = light_radius.unwrap_or(0.0);
+                    let effective_sheet = sheet.unwrap_or_else(CharacterSheet::default);
+                    if let Err(msg) = validate_coords(x, y)
+                        .and_then(|_| validate_token_size(size).map(|_| ()))
+                        .and_then(|_| validate_max_hp(max_hp).map(|_| ()))
+                        .and_then(|_| validate_hp(hp).map(|_| ()))
+                        .and_then(|_| {
+                            if hp > max_hp {
+                                Err("Los PG iniciales no pueden superar los PG máximos.")
+                            } else {
+                                Ok(())
+                            }
+                        })
+                        .and_then(|_| validate_ac(ac).map(|_| ()))
+                        .and_then(|_| validate_vision_range(effective_vision).map(|_| ()))
+                        .and_then(|_| validate_light_radius(effective_light).map(|_| ()))
+                        .and_then(|_| validate_sheet(&effective_sheet))
+                    {
+                        send_auth_error(tx_direct_clone, "invalid_input", msg);
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let token = Token {
                         id: Uuid::new_v4().to_string(),
                         label,
                         color,
-                        size: size.max(1),
+                        size,
                         layer: effective_layer,
                         x,
                         y,
                         hp,
-                        max_hp: max_hp.max(1),
+                        max_hp,
                         ac,
                         initiative: None,
                         avatar,
                         aura_radius: 0,
                         aura_color: "#38bdf8".to_string(),
-                        vision_range: vision_range.unwrap_or(250.0),
+                        vision_range: effective_vision,
                         conditions: Vec::new(),
                         patrol_id: None,
                         owner: effective_owner,
@@ -2559,13 +2659,13 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         timed_effects: Vec::new(),
                         team: resolved_team,
                         hide_name: effective_hide_name,
-                        light_radius: light_radius.unwrap_or(0.0).max(0.0),
+                        light_radius: effective_light,
                         light_color: light_color.unwrap_or_else(|| "#f59e0b".to_string()),
                         display_2d: display_2d.unwrap_or_else(|| "circle".to_string()),
                         display_3d: display_3d.unwrap_or_else(|| "standee".to_string()),
                         model_id,
                         last_trail: Vec::new(),
-                        sheet: sheet.unwrap_or_else(CharacterSheet::default),
+                        sheet: effective_sheet,
                     };
                     {
                         let mut tokens = room_clone.tokens.write().await;
@@ -2633,87 +2733,184 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                         "Solo el DM puede cambiar propietario, capa, bando o visibilidad del nombre.",
                                     ))
                                 } else {
-                                    let was_visible =
-                                        is_token_visible_to_players(token, &layers_snapshot);
-                                    if let Some(v) = label {
-                                        token.label = v;
-                                    }
-                                    if let Some(v) = color {
-                                        token.color = v;
-                                    }
+                                    let mut validation_err: Option<&'static str> = None;
                                     if let Some(v) = size {
-                                        token.size = v.clamp(1, 6);
+                                        if let Err(e) = validate_token_size(v) {
+                                            validation_err = Some(e);
+                                        }
                                     }
-                                    if let Some(v) = layer {
-                                        token.layer = v;
+                                    if validation_err.is_none() {
+                                        if let Some(v) = max_hp {
+                                            if let Err(e) = validate_max_hp(v) {
+                                                validation_err = Some(e);
+                                            }
+                                        }
                                     }
-                                    if let Some(v) = max_hp {
-                                        token.max_hp = v.max(1);
+                                    if validation_err.is_none() {
+                                        if let Some(v) = hp {
+                                            if let Err(e) = validate_hp(v) {
+                                                validation_err = Some(e);
+                                            }
+                                        }
                                     }
-                                    if let Some(v) = hp {
-                                        token.hp = v.clamp(0, token.max_hp);
+                                    if validation_err.is_none() {
+                                        if let Some(v) = ac {
+                                            if let Err(e) = validate_ac(v) {
+                                                validation_err = Some(e);
+                                            }
+                                        }
                                     }
-                                    if let Some(v) = ac {
-                                        token.ac = v;
+                                    if validation_err.is_none() {
+                                        if let Some(Some(v)) = initiative {
+                                            if let Err(e) = validate_initiative(v) {
+                                                validation_err = Some(e);
+                                            }
+                                        }
                                     }
-                                    if let Some(v) = initiative {
-                                        token.initiative = v;
+                                    if validation_err.is_none() {
+                                        if let Some(v) = aura_radius {
+                                            if let Err(e) = validate_aura_radius(v) {
+                                                validation_err = Some(e);
+                                            }
+                                        }
                                     }
-                                    if let Some(v) = avatar {
-                                        token.avatar = v;
+                                    if validation_err.is_none() {
+                                        if let Some(v) = vision_range {
+                                            if let Err(e) = validate_vision_range(v) {
+                                                validation_err = Some(e);
+                                            }
+                                        }
                                     }
-                                    if let Some(v) = aura_radius {
-                                        token.aura_radius = v;
+                                    if validation_err.is_none() {
+                                        if let Some(v) = light_radius {
+                                            if let Err(e) = validate_light_radius(v) {
+                                                validation_err = Some(e);
+                                            }
+                                        }
                                     }
-                                    if let Some(v) = aura_color {
-                                        token.aura_color = v;
+                                    if validation_err.is_none() {
+                                        if let Some(v) = temp_hp {
+                                            if let Err(e) = validate_temp_hp(v) {
+                                                validation_err = Some(e);
+                                            }
+                                        }
                                     }
-                                    if let Some(v) = vision_range {
-                                        token.vision_range = v;
+                                    if validation_err.is_none() {
+                                        if let Some(v) = rotation {
+                                            if let Err(e) = validate_rotation(v) {
+                                                validation_err = Some(e);
+                                            }
+                                        }
                                     }
-                                    if let Some(v) = conditions {
-                                        token.conditions = v;
+                                    if validation_err.is_none() {
+                                        if let Some(v) = vision_angle {
+                                            if let Err(e) = validate_vision_angle(v) {
+                                                validation_err = Some(e);
+                                            }
+                                        }
                                     }
-                                    if let Some(v) = owner {
-                                        token.owner = v;
+                                    if validation_err.is_none() {
+                                        if let Some(ref v) = timed_effects {
+                                            if let Err(e) = validate_timed_effects(v) {
+                                                validation_err = Some(e);
+                                            }
+                                        }
                                     }
-                                    if let Some(v) = team {
-                                        token.team = v;
+                                    if validation_err.is_none() {
+                                        if let Some(ref v) = sheet {
+                                            if let Err(e) = validate_sheet(v) {
+                                                validation_err = Some(e);
+                                            }
+                                        }
                                     }
-                                    if let Some(v) = hide_name {
-                                        token.hide_name = v;
+                                    if let Some(err_msg) = validation_err {
+                                        Err(("invalid_input", err_msg))
+                                    } else {
+                                        let was_visible =
+                                            is_token_visible_to_players(token, &layers_snapshot);
+                                        if let Some(v) = label {
+                                            token.label = v;
+                                        }
+                                        if let Some(v) = color {
+                                            token.color = v;
+                                        }
+                                        if let Some(v) = size {
+                                            token.size = v;
+                                        }
+                                        if let Some(v) = layer {
+                                            token.layer = v;
+                                        }
+                                        if let Some(v) = max_hp {
+                                            token.max_hp = v;
+                                            if token.hp > token.max_hp {
+                                                token.hp = token.max_hp;
+                                            }
+                                        }
+                                        if let Some(v) = hp {
+                                            token.hp = v.clamp(0, token.max_hp);
+                                        }
+                                        if let Some(v) = ac {
+                                            token.ac = v;
+                                        }
+                                        if let Some(v) = initiative {
+                                            token.initiative = v;
+                                        }
+                                        if let Some(v) = avatar {
+                                            token.avatar = v;
+                                        }
+                                        if let Some(v) = aura_radius {
+                                            token.aura_radius = v;
+                                        }
+                                        if let Some(v) = aura_color {
+                                            token.aura_color = v;
+                                        }
+                                        if let Some(v) = vision_range {
+                                            token.vision_range = v;
+                                        }
+                                        if let Some(v) = conditions {
+                                            token.conditions = v;
+                                        }
+                                        if let Some(v) = owner {
+                                            token.owner = v;
+                                        }
+                                        if let Some(v) = team {
+                                            token.team = v;
+                                        }
+                                        if let Some(v) = hide_name {
+                                            token.hide_name = v;
+                                        }
+                                        if let Some(v) = light_radius {
+                                            token.light_radius = v;
+                                        }
+                                        if let Some(v) = light_color {
+                                            token.light_color = v;
+                                        }
+                                        if let Some(v) = display_2d {
+                                            token.display_2d = v;
+                                        }
+                                        if let Some(v) = display_3d {
+                                            token.display_3d = v;
+                                        }
+                                        if let Some(v) = model_id {
+                                            token.model_id = v;
+                                        }
+                                        if let Some(v) = temp_hp {
+                                            token.temp_hp = v;
+                                        }
+                                        if let Some(v) = rotation {
+                                            token.rotation = v;
+                                        }
+                                        if let Some(v) = vision_angle {
+                                            token.vision_angle = v;
+                                        }
+                                        if let Some(v) = timed_effects {
+                                            token.timed_effects = v;
+                                        }
+                                        if let Some(v) = sheet {
+                                            token.sheet = v;
+                                        }
+                                        Ok((token.clone(), was_visible))
                                     }
-                                    if let Some(v) = light_radius {
-                                        token.light_radius = v.max(0.0);
-                                    }
-                                    if let Some(v) = light_color {
-                                        token.light_color = v;
-                                    }
-                                    if let Some(v) = display_2d {
-                                        token.display_2d = v;
-                                    }
-                                    if let Some(v) = display_3d {
-                                        token.display_3d = v;
-                                    }
-                                    if let Some(v) = model_id {
-                                        token.model_id = v;
-                                    }
-                                    if let Some(v) = temp_hp {
-                                        token.temp_hp = v.max(0);
-                                    }
-                                    if let Some(v) = rotation {
-                                        token.rotation = v;
-                                    }
-                                    if let Some(v) = vision_angle {
-                                        token.vision_angle = v.clamp(15.0, 360.0);
-                                    }
-                                    if let Some(v) = timed_effects {
-                                        token.timed_effects = v;
-                                    }
-                                    if let Some(v) = sheet {
-                                        token.sheet = v;
-                                    }
-                                    Ok((token.clone(), was_visible))
                                 }
                             }
                         }
@@ -2883,6 +3080,12 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     if !require_dm_ws(identity, tx_direct_clone, "definir la zona de aparición") {
                         continue;
                     }
+                    if let Some(ref sz) = spawn_zone {
+                        if let Err(msg) = validate_coords(sz.x, sz.y) {
+                            send_auth_error(tx_direct_clone, "invalid_input", msg);
+                            continue;
+                        }
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     {
                         let mut sz = room_clone.spawn_zone.write().await;
@@ -2897,7 +3100,11 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     );
                 }
                 ClientMessage::GroupHpAdjust { token_ids, delta } => {
-                    if delta != 0 && !token_ids.is_empty() {
+                    if !token_ids.is_empty() {
+                        if let Err(msg) = validate_group_hp_delta(delta) {
+                            send_auth_error(tx_direct_clone, "invalid_input", msg);
+                            continue;
+                        }
                         let scene_id = room_clone.active_scene_id.read().await.clone();
                         let layers_snapshot = room_clone.layers_state.read().await.clone();
                         let outcome: Result<Vec<Token>, (&'static str, &'static str)> = {
@@ -3452,14 +3659,14 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         RoomBroadcast::public(ServerMessage::MapUpdated { url }),
                     );
                 }
-                ClientMessage::SetGrid { mut grid } => {
+                ClientMessage::SetGrid { grid } => {
                     if !require_dm_ws(identity, tx_direct_clone, "modificar la cuadrícula") {
                         continue;
                     }
-                    grid.size = grid.size.clamp(20.0, 150.0);
-                    grid.alpha = grid.alpha.clamp(0.0, 1.0);
-                    grid.map_cols = grid.map_cols.clamp(0.0, 500.0).round();
-                    grid.map_rows = grid.map_rows.clamp(0.0, 500.0).round();
+                    if let Err(msg) = validate_grid(&grid) {
+                        send_auth_error(tx_direct_clone, "invalid_input", msg);
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     {
                         let mut g = room_clone.grid.write().await;
@@ -3506,10 +3713,15 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     if !require_dm_ws(identity, tx_direct_clone, "revelar niebla de guerra") {
                         continue;
                     }
+                    let reveal = FogReveal { x, y, r };
+                    if let Err(msg) = validate_fog_reveal(&reveal) {
+                        send_auth_error(tx_direct_clone, "invalid_input", msg);
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let snapshot = {
                         let mut fog = room_clone.fog.write().await;
-                        fog.reveals.push(FogReveal { x, y, r: r.max(10.0) });
+                        fog.reveals.push(reveal);
                         fog.clone()
                     };
                     state_clone.db.save_fog(
@@ -3566,18 +3778,23 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     if !require_dm_ws(identity, tx_direct_clone, "añadir muros o puertas") {
                         continue;
                     }
+                    let wall = Wall {
+                        id: Uuid::new_v4().to_string(),
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        kind,
+                        open: false,
+                    };
+                    if let Err(msg) = validate_wall(&wall) {
+                        send_auth_error(tx_direct_clone, "invalid_input", msg);
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let walls_snapshot = {
                         let mut walls = room_clone.walls.write().await;
-                        walls.push(Wall {
-                            id: Uuid::new_v4().to_string(),
-                            x1,
-                            y1,
-                            x2,
-                            y2,
-                            kind,
-                            open: false,
-                        });
+                        walls.push(wall);
                         walls.clone()
                     };
                     state_clone
@@ -3667,19 +3884,24 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         );
                         continue;
                     }
+                    let template = PinnedTemplate {
+                        id: Uuid::new_v4().to_string(),
+                        kind,
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        color,
+                        label,
+                    };
+                    if let Err(msg) = validate_template(&template) {
+                        send_auth_error(tx_direct_clone, "invalid_input", msg);
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let list = {
                         let mut tpls = room_clone.templates.write().await;
-                        tpls.push(PinnedTemplate {
-                            id: Uuid::new_v4().to_string(),
-                            kind,
-                            x1,
-                            y1,
-                            x2,
-                            y2,
-                            color,
-                            label,
-                        });
+                        tpls.push(template);
                         tpls.clone()
                     };
                     state_clone.db.save_templates(&room_clone.id, &scene_id, &list);
@@ -3747,19 +3969,24 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         }
                         "tokens".to_string()
                     };
+                    let drawing = MapDrawing {
+                        id: Uuid::new_v4().to_string(),
+                        kind,
+                        points,
+                        x,
+                        y,
+                        text,
+                        color,
+                        layer: effective_layer,
+                    };
+                    if let Err(msg) = validate_drawing(&drawing) {
+                        send_auth_error(tx_direct_clone, "invalid_input", msg);
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let list = {
                         let mut drw = room_clone.drawings.write().await;
-                        drw.push(MapDrawing {
-                            id: Uuid::new_v4().to_string(),
-                            kind,
-                            points,
-                            x,
-                            y,
-                            text,
-                            color,
-                            layer: effective_layer,
-                        });
+                        drw.push(drawing);
                         drw.clone()
                     };
                     state_clone.db.save_drawings(&room_clone.id, &scene_id, &list);
@@ -3832,6 +4059,10 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                 ClientMessage::SetAmbience { ambience } => {
                     if !require_dm_ws(identity, tx_direct_clone, "modificar el ambiente de la escena")
                     {
+                        continue;
+                    }
+                    if let Err(msg) = validate_ambience(&ambience) {
+                        send_auth_error(tx_direct_clone, "invalid_input", msg);
                         continue;
                     }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
@@ -4005,6 +4236,10 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     {
                         continue;
                     }
+                    if let Err(msg) = validate_monster(&monster) {
+                        send_auth_error(tx_direct_clone, "invalid_input", msg);
+                        continue;
+                    }
                     if monster.id.trim().is_empty() {
                         monster.id = Uuid::new_v4().to_string();
                     }
@@ -4036,6 +4271,10 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     origin_y,
                 } => {
                     if !require_dm_ws(identity, tx_direct_clone, "desplegar encuentros") {
+                        continue;
+                    }
+                    if let Err(msg) = validate_spawn_encounter(&entries, origin_x, origin_y) {
+                        send_auth_error(tx_direct_clone, "invalid_input", msg);
                         continue;
                     }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
@@ -4217,6 +4456,10 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         y,
                         color,
                     } => {
+                        if let Err(msg) = validate_coords(x, y) {
+                            send_auth_error(tx_direct_clone, "invalid_input", msg);
+                            continue;
+                        }
                         send_room_broadcast(
                             room_clone,
                             RoomBroadcast::public(ServerMessage::MapPinged {
@@ -4336,6 +4579,10 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     if !require_dm_ws(identity, tx_direct_clone, "añadir objetos al mapa") {
                         continue;
                     }
+                    if let Err(msg) = validate_prop(&prop) {
+                        send_auth_error(tx_direct_clone, "invalid_input", msg);
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let layers_snapshot = room_clone.layers_state.read().await.clone();
                     if prop.id.trim().is_empty() {
@@ -4357,6 +4604,10 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                 }
                 ClientMessage::UpdateProp { prop } => {
                     if !require_dm_ws(identity, tx_direct_clone, "modificar objetos del mapa") {
+                        continue;
+                    }
+                    if let Err(msg) = validate_prop(&prop) {
+                        send_auth_error(tx_direct_clone, "invalid_input", msg);
                         continue;
                     }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
@@ -4420,6 +4671,10 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     if !require_dm_ws(identity, tx_direct_clone, "añadir marcadores en el mapa") {
                         continue;
                     }
+                    if let Err(msg) = validate_pin(&pin) {
+                        send_auth_error(tx_direct_clone, "invalid_input", msg);
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     if pin.id.trim().is_empty() {
                         pin.id = Uuid::new_v4().to_string();
@@ -4463,16 +4718,90 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     if !require_dm_ws(identity, tx_direct_clone, "otorgar botín o monedas") {
                         continue;
                     }
-                    if !token_ids.is_empty() {
-                        let scene_id = room_clone.active_scene_id.read().await.clone();
-                        let layers_snapshot = room_clone.layers_state.read().await.clone();
-                        let count = token_ids.len() as i32;
-                        let each_gp = if split_coins && count > 1 { gp / count } else { gp };
-                        let each_sp = if split_coins && count > 1 { sp / count } else { sp };
-                        let each_cp = if split_coins && count > 1 { cp / count } else { cp };
-                        let mut updated_tokens: Vec<Token> = Vec::new();
-                        {
-                            let mut tokens = room_clone.tokens.write().await;
+                    if let Err(msg) = validate_grant_loot(&token_ids, gp, sp, cp, &items) {
+                        send_auth_error(tx_direct_clone, "invalid_input", msg);
+                        continue;
+                    }
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    let layers_snapshot = room_clone.layers_state.read().await.clone();
+                    let count = token_ids.len() as i32;
+                    let each_gp = if split_coins && count > 1 { gp / count } else { gp };
+                    let each_sp = if split_coins && count > 1 { sp / count } else { sp };
+                    let each_cp = if split_coins && count > 1 { cp / count } else { cp };
+                    let outcome: Result<Vec<Token>, (&'static str, &'static str)> = {
+                        let mut tokens = room_clone.tokens.write().await;
+                        // Fase 1: validación atómica de pertenencia a la sala activa y límites antes de mutar.
+                        let mut precheck_err: Option<(&'static str, &'static str)> = None;
+                        for (idx, tid) in token_ids.iter().enumerate() {
+                            match tokens.get(tid) {
+                                None => {
+                                    precheck_err = Some((
+                                        "not_found",
+                                        "Uno o más tokens destinatarios no existen en la escena de esta sala.",
+                                    ));
+                                    break;
+                                }
+                                Some(tok) => {
+                                    let valid_coins = tok
+                                        .sheet
+                                        .currency
+                                        .gp
+                                        .checked_add(each_gp)
+                                        .is_some_and(|v| v <= 10_000_000)
+                                        && tok
+                                            .sheet
+                                            .currency
+                                            .sp
+                                            .checked_add(each_sp)
+                                            .is_some_and(|v| v <= 10_000_000)
+                                        && tok
+                                            .sheet
+                                            .currency
+                                            .cp
+                                            .checked_add(each_cp)
+                                            .is_some_and(|v| v <= 10_000_000);
+                                    if !valid_coins {
+                                        precheck_err = Some((
+                                            "invalid_input",
+                                            "Las monedas resultantes exceden el máximo permitido.",
+                                        ));
+                                        break;
+                                    }
+                                    if idx == 0 {
+                                        for item in &items {
+                                            let trimmed = item.name.trim();
+                                            if let Some(existing) = tok
+                                                .sheet
+                                                .inventory
+                                                .iter()
+                                                .find(|i| i.name.eq_ignore_ascii_case(trimmed))
+                                            {
+                                                if existing
+                                                    .quantity
+                                                    .checked_add(item.quantity)
+                                                    .is_none_or(|q| q > ITEM_QTY_MAX)
+                                                {
+                                                    precheck_err = Some((
+                                                        "invalid_input",
+                                                        "La cantidad resultante de un objeto excede el máximo permitido.",
+                                                    ));
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if precheck_err.is_some() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(err) = precheck_err {
+                            Err(err)
+                        } else {
+                            // Fase 2: mutación atómica; objetos físicos se entregan una sola vez al destinatario principal (token_ids[0])
+                            // para evitar duplicación accidental, mientras que las monedas se reparten o entregan según `split_coins`.
+                            let mut updated = Vec::with_capacity(token_ids.len());
                             for (idx, tid) in token_ids.iter().enumerate() {
                                 if let Some(tok) = tokens.get_mut(tid) {
                                     tok.sheet.currency.gp += each_gp;
@@ -4480,21 +4809,19 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                     tok.sheet.currency.cp += each_cp;
                                     if idx == 0 {
                                         for item in &items {
-                                            if item.name.trim().is_empty() {
-                                                continue;
-                                            }
+                                            let trimmed = item.name.trim();
                                             if let Some(existing) = tok
                                                 .sheet
                                                 .inventory
                                                 .iter_mut()
-                                                .find(|i| i.name.eq_ignore_ascii_case(item.name.trim()))
+                                                .find(|i| i.name.eq_ignore_ascii_case(trimmed))
                                             {
-                                                existing.quantity += item.quantity.max(1);
+                                                existing.quantity += item.quantity;
                                             } else {
                                                 tok.sheet.inventory.push(InventoryItem {
                                                     id: Uuid::new_v4().to_string(),
-                                                    name: item.name.trim().to_string(),
-                                                    quantity: item.quantity.max(1),
+                                                    name: trimmed.to_string(),
+                                                    quantity: item.quantity,
                                                     weight: item.weight,
                                                     equipped: false,
                                                     attuned: false,
@@ -4502,77 +4829,108 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                             }
                                         }
                                     }
-                                    updated_tokens.push(tok.clone());
+                                    updated.push(tok.clone());
                                 }
                             }
+                            Ok(updated)
                         }
-                        let mut dm_names: Vec<String> = Vec::new();
-                        let mut player_names: Vec<String> = Vec::new();
-                        for tok in &updated_tokens {
-                            dm_names.push(tok.label.clone());
-                            if is_token_visible_to_players(tok, &layers_snapshot) {
-                                player_names.push(if tok.hide_name {
-                                    "Criatura desconocida".to_string()
+                    };
+                    let updated_tokens = match outcome {
+                        Err((code, msg)) => {
+                            send_auth_error(tx_direct_clone, code, msg);
+                            continue;
+                        }
+                        Ok(list) => list,
+                    };
+                    let mut dm_names: Vec<String> = Vec::new();
+                    let mut player_names: Vec<String> = Vec::new();
+                    for tok in &updated_tokens {
+                        dm_names.push(tok.label.clone());
+                        if is_token_visible_to_players(tok, &layers_snapshot) {
+                            player_names.push(if tok.hide_name {
+                                "Criatura desconocida".to_string()
+                            } else {
+                                tok.label.clone()
+                            });
+                        }
+                        state_clone.db.save_token(&room_clone.id, &scene_id, tok);
+                        send_room_broadcast(
+                            room_clone,
+                            RoomBroadcast::with_layers(
+                                ServerMessage::TokenUpdated { token: tok.clone() },
+                                layers_snapshot.clone(),
+                            ),
+                        );
+                    }
+                    let item_names: Vec<String> = items
+                        .iter()
+                        .map(|i| format!("{} ×{}", i.name.trim(), i.quantity))
+                        .collect();
+                    let src = if source_name.trim().is_empty() {
+                        "Botín".to_string()
+                    } else {
+                        source_name.trim().to_string()
+                    };
+                    let mut dm_parts: Vec<String> = Vec::new();
+                    let mut player_parts: Vec<String> = Vec::new();
+                    if gp != 0 || sp != 0 || cp != 0 {
+                        let coins_txt = format!("{} PO, {} PP, {} PC", gp, sp, cp);
+                        dm_parts.push(coins_txt.clone());
+                        player_parts.push(coins_txt);
+                    }
+                    if !item_names.is_empty() {
+                        if let Some(primary) = updated_tokens.first() {
+                            dm_parts.push(format!(
+                                "{} (para {})",
+                                item_names.join(", "),
+                                primary.label
+                            ));
+                            let primary_player_label =
+                                if is_token_visible_to_players(primary, &layers_snapshot) {
+                                    if primary.hide_name {
+                                        "Criatura desconocida".to_string()
+                                    } else {
+                                        primary.label.clone()
+                                    }
                                 } else {
-                                    tok.label.clone()
-                                });
-                            }
-                            state_clone.db.save_token(&room_clone.id, &scene_id, tok);
+                                    "destinatario reservado".to_string()
+                                };
+                            player_parts.push(format!(
+                                "{} (para {})",
+                                item_names.join(", "),
+                                primary_player_label
+                            ));
+                        }
+                    }
+                    if !dm_parts.is_empty() && !dm_names.is_empty() {
+                        send_room_broadcast(
+                            room_clone,
+                            RoomBroadcast::dm_only(ServerMessage::Chat {
+                                sender: "Botín".to_string(),
+                                text: format!(
+                                    "💰 {} entregado a {}: {}.",
+                                    src,
+                                    dm_names.join(", "),
+                                    dm_parts.join(" + ")
+                                ),
+                            }),
+                        );
+                        if !player_names.is_empty() {
                             send_room_broadcast(
                                 room_clone,
-                                RoomBroadcast::with_layers(
-                                    ServerMessage::TokenUpdated { token: tok.clone() },
-                                    layers_snapshot.clone(),
+                                RoomBroadcast::players_only(
+                                    ServerMessage::Chat {
+                                        sender: "Botín".to_string(),
+                                        text: format!(
+                                            "💰 {} entregado a {}: {}.",
+                                            src,
+                                            player_names.join(", "),
+                                            player_parts.join(" + ")
+                                        ),
+                                    },
+                                    HashMap::new(),
                                 ),
                             );
-                        }
-                        let item_names: Vec<String> = items
-                            .iter()
-                            .filter(|i| !i.name.trim().is_empty())
-                            .map(|i| format!("{} ×{}", i.name.trim(), i.quantity.max(1)))
-                            .collect();
-                        let src = if source_name.trim().is_empty() {
-                            "Botín".to_string()
-                        } else {
-                            source_name.trim().to_string()
-                        };
-                        let mut parts: Vec<String> = Vec::new();
-                        if gp != 0 || sp != 0 || cp != 0 {
-                            parts.push(format!("{} PO, {} PP, {} PC", gp, sp, cp));
-                        }
-                        if !item_names.is_empty() {
-                            parts.push(item_names.join(", "));
-                        }
-                        if !parts.is_empty() && !dm_names.is_empty() {
-                            send_room_broadcast(
-                                room_clone,
-                                RoomBroadcast::dm_only(ServerMessage::Chat {
-                                    sender: "Botín".to_string(),
-                                    text: format!(
-                                        "💰 {} entregado a {}: {}.",
-                                        src,
-                                        dm_names.join(", "),
-                                        parts.join(" + ")
-                                    ),
-                                }),
-                            );
-                            if !player_names.is_empty() {
-                                send_room_broadcast(
-                                    room_clone,
-                                    RoomBroadcast::players_only(
-                                        ServerMessage::Chat {
-                                            sender: "Botín".to_string(),
-                                            text: format!(
-                                                "💰 {} entregado a {}: {}.",
-                                                src,
-                                                player_names.join(", "),
-                                                parts.join(" + ")
-                                            ),
-                                        },
-                                        HashMap::new(),
-                                    ),
-                                );
-                            }
                         }
                     }
                 }
@@ -4584,7 +4942,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                 } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let layers_snapshot = room_clone.layers_state.read().await.clone();
-                    let outcome: Result<Result<Token, String>, (&'static str, &'static str)> = {
+                    let outcome: Result<Result<(Token, String, i32), String>, (&'static str, &'static str)> = {
                         let mut tokens = room_clone.tokens.write().await;
                         match tokens.get_mut(&token_id) {
                             None => Err(("not_found", "Ficha no encontrada.")),
@@ -4594,34 +4952,63 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                     "No tenés permiso para comprar objetos con esta ficha.",
                                 ))
                             }
-                            Some(tok) => {
-                                if tok.sheet.currency.gp < price_gp {
-                                    Ok(Err(format!(
-                                        "{} no tiene suficiente oro (necesita {} PO, tiene {} PO).",
-                                        tok.label, price_gp, tok.sheet.currency.gp
-                                    )))
-                                } else {
-                                    tok.sheet.currency.gp -= price_gp;
-                                    if let Some(existing) = tok
-                                        .sheet
-                                        .inventory
-                                        .iter_mut()
-                                        .find(|i| i.name.eq_ignore_ascii_case(name.trim()))
-                                    {
-                                        existing.quantity += 1;
-                                    } else {
-                                        tok.sheet.inventory.push(InventoryItem {
-                                            id: Uuid::new_v4().to_string(),
-                                            name: name.trim().to_string(),
-                                            quantity: 1,
-                                            weight,
-                                            equipped: false,
-                                            attuned: false,
-                                        });
+                            Some(tok) => match validate_buy_shop_item(&name, price_gp, weight) {
+                                Err(msg) => Err(("invalid_input", msg)),
+                                Ok(validated) => {
+                                    match tok.sheet.currency.gp.checked_sub(validated.price_gp) {
+                                        None => Ok(Err(format!(
+                                            "{} no tiene suficiente oro (necesita {} PO, tiene {} PO).",
+                                            tok.label, validated.price_gp, tok.sheet.currency.gp
+                                        ))),
+                                        Some(next_gp) if next_gp < 0 => Ok(Err(format!(
+                                            "{} no tiene suficiente oro (necesita {} PO, tiene {} PO).",
+                                            tok.label, validated.price_gp, tok.sheet.currency.gp
+                                        ))),
+                                        Some(next_gp) => {
+                                            if let Some(existing) = tok
+                                                .sheet
+                                                .inventory
+                                                .iter_mut()
+                                                .find(|i| i.name.eq_ignore_ascii_case(&validated.canonical_name))
+                                            {
+                                                if let Some(next_qty) = existing
+                                                    .quantity
+                                                    .checked_add(1)
+                                                    .filter(|&q| q <= ITEM_QTY_MAX)
+                                                {
+                                                    tok.sheet.currency.gp = next_gp;
+                                                    existing.quantity = next_qty;
+                                                    Ok(Ok((
+                                                        tok.clone(),
+                                                        validated.canonical_name,
+                                                        validated.price_gp,
+                                                    )))
+                                                } else {
+                                                    Err((
+                                                        "invalid_input",
+                                                        "El inventario alcanzó la cantidad máxima para este artículo.",
+                                                    ))
+                                                }
+                                            } else {
+                                                tok.sheet.currency.gp = next_gp;
+                                                tok.sheet.inventory.push(InventoryItem {
+                                                    id: Uuid::new_v4().to_string(),
+                                                    name: validated.canonical_name.clone(),
+                                                    quantity: 1,
+                                                    weight: validated.weight,
+                                                    equipped: false,
+                                                    attuned: false,
+                                                });
+                                                Ok(Ok((
+                                                    tok.clone(),
+                                                    validated.canonical_name,
+                                                    validated.price_gp,
+                                                )))
+                                            }
+                                        }
                                     }
-                                    Ok(Ok(tok.clone()))
                                 }
-                            }
+                            },
                         }
                     };
                     match outcome {
@@ -4629,7 +5016,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             send_auth_error(tx_direct_clone, code, msg);
                             continue;
                         }
-                        Ok(Ok(tok)) => {
+                        Ok(Ok((tok, effective_name, effective_price))) => {
                             state_clone.db.save_token(&room_clone.id, &scene_id, &tok);
                             let dm_label = tok.label.clone();
                             let player_visible = is_token_visible_to_players(&tok, &layers_snapshot);
@@ -4651,9 +5038,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                     sender: "Tienda".to_string(),
                                     text: format!(
                                         "🛒 {} compró {} por {} PO.",
-                                        dm_label,
-                                        name.trim(),
-                                        price_gp
+                                        dm_label, effective_name, effective_price
                                     ),
                                 }),
                             );
@@ -4665,9 +5050,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                             sender: "Tienda".to_string(),
                                             text: format!(
                                                 "🛒 {} compró {} por {} PO.",
-                                                player_label,
-                                                name.trim(),
-                                                price_gp
+                                                player_label, effective_name, effective_price
                                             ),
                                         },
                                         HashMap::new(),

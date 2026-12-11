@@ -5,6 +5,7 @@ pub mod db;
 pub mod dice;
 pub mod protocol;
 pub mod state;
+pub mod validation;
 pub mod ws;
 
 use axum::{
