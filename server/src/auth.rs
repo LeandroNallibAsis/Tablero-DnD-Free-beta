@@ -405,24 +405,22 @@ impl AuthRateLimiter {
 
         if let Some(queue) = state.attempts.get_mut(&hashed_key) {
             Self::prune_queue(queue, now, window);
-            if queue.is_empty() {
-                state.attempts.remove(&hashed_key);
-                return false;
+            if !queue.is_empty() {
+                return queue.len() >= self.max_failures;
             }
-            return queue.len() >= self.max_failures;
+            state.attempts.remove(&hashed_key);
         }
 
         if state.attempts.len() >= self.max_entries {
             self.prune_expired(&mut state, now);
-            if state.attempts.len() >= self.max_entries {
-                let idx = Self::overflow_bucket_index(&hashed_key, state.overflow.len());
-                let bucket = &mut state.overflow[idx];
-                Self::prune_overflow_queue(bucket, now, window);
-                return bucket.len() >= self.max_failures;
-            }
         }
 
-        false
+        // Consultar siempre el cubo de desbordamiento aunque exista espacio libre en `attempts`,
+        // para que una clave bloqueada en overflow no recupere intentos al liberarse otra ranura.
+        let idx = Self::overflow_bucket_index(&hashed_key, state.overflow.len());
+        let bucket = &mut state.overflow[idx];
+        Self::prune_overflow_queue(bucket, now, window);
+        bucket.len() >= self.max_failures
     }
 
     pub fn record_failure(&self, key: &str) {
@@ -449,14 +447,29 @@ impl AuthRateLimiter {
             self.prune_expired(&mut state, now);
         }
 
+        let idx = Self::overflow_bucket_index(&hashed_key, state.overflow.len());
         if state.attempts.len() < self.max_entries {
+            // Al incorporar una clave al mapa principal, transferir su historial vigente en overflow
+            // en orden cronológico sin duplicar ni perder fallos previos.
+            let bucket = &mut state.overflow[idx];
+            Self::prune_overflow_queue(bucket, now, window);
+
             let mut queue = VecDeque::with_capacity(1);
+            for &(entry_hash, ts) in bucket.iter() {
+                if entry_hash == hashed_key {
+                    queue.push_back(ts);
+                }
+            }
+            bucket.retain(|(entry_hash, _)| *entry_hash != hashed_key);
+
             queue.push_back(now);
+            while queue.len() > self.max_failures {
+                queue.pop_front();
+            }
             state.attempts.insert(hashed_key, queue);
         } else {
             // Bajo saturación de claves activas, nunca expulsamos entradas protegidas ni ampliamos el mapa:
             // enrutamos al cubo determinista particionado por hash y acotado a `max_failures`.
-            let idx = Self::overflow_bucket_index(&hashed_key, state.overflow.len());
             let bucket = &mut state.overflow[idx];
             Self::prune_overflow_queue(bucket, now, window);
             bucket.push_back((hashed_key, now));
@@ -739,5 +752,77 @@ mod tests {
         }
         assert!(limiter.entry_count() <= limiter.max_entries());
         assert!(limiter.overflow_count() <= limiter.overflow_buckets() * max_failures);
+    }
+
+    #[test]
+    fn rate_limiter_preserves_overflow_block_after_active_slot_is_freed() {
+        let limiter = AuthRateLimiter::with_capacity_and_overflow_buckets(60, 3, 2, 64);
+        let base = Instant::now();
+
+        // 1. Saturar el mapa principal (max_entries = 2)
+        limiter.record_failure_at("ip:room-active-1", base);
+        limiter.record_failure_at("ip:room-active-2", base);
+        assert_eq!(limiter.entry_count(), 2);
+
+        // 2. Registrar suficientes fallos para una clave desconocida hasta bloquearla en overflow
+        for _ in 0..3 {
+            limiter.record_failure_at("ip:room-overflow", base);
+        }
+        assert_eq!(limiter.entry_count(), 2);
+        assert!(limiter.is_limited_at("ip:room-overflow", base));
+
+        // 3. Liberar una entrada del mapa principal mediante reset() de otra clave
+        limiter.reset_at("ip:room-active-2", base);
+        assert_eq!(limiter.entry_count(), 1);
+
+        // 4. La clave bloqueada en overflow DEBE seguir bloqueada aunque haya espacio libre en attempts
+        assert!(limiter.is_limited_at("ip:room-overflow", base));
+
+        // 5. reset() de la propia clave sí permite recuperar el acceso
+        limiter.reset_at("ip:room-overflow", base);
+        assert!(!limiter.is_limited_at("ip:room-overflow", base));
+        assert_eq!(limiter.overflow_bucket_count_for("ip:room-overflow"), 0);
+
+        // 6. Repetir bloqueo en overflow + liberación de ranura y verificar recuperación al expirar la ventana
+        limiter.record_failure_at("ip:room-active-2", base);
+        assert_eq!(limiter.entry_count(), 2);
+        for _ in 0..3 {
+            limiter.record_failure_at("ip:room-overflow", base);
+        }
+        assert!(limiter.is_limited_at("ip:room-overflow", base));
+        limiter.reset_at("ip:room-active-2", base);
+        assert!(limiter.is_limited_at("ip:room-overflow", base));
+
+        let after_window = base + Duration::from_secs(61);
+        assert!(!limiter.is_limited_at("ip:room-overflow", after_window));
+        assert_eq!(limiter.entry_count(), 0);
+        assert_eq!(limiter.overflow_count(), 0);
+    }
+
+    #[test]
+    fn rate_limiter_transfers_overflow_history_on_promotion_without_duplication() {
+        let limiter = AuthRateLimiter::with_capacity_and_overflow_buckets(60, 3, 2, 64);
+        let base = Instant::now();
+
+        // Saturar mapa principal y registrar 2 fallos en overflow (aún < max_failures = 3)
+        limiter.record_failure_at("ip:slot-1", base);
+        limiter.record_failure_at("ip:slot-2", base);
+        limiter.record_failure_at("ip:room-partial", base);
+        limiter.record_failure_at("ip:room-partial", base);
+        assert!(!limiter.is_limited_at("ip:room-partial", base));
+        assert_eq!(limiter.overflow_bucket_count_for("ip:room-partial"), 2);
+
+        // Liberar slot-2 y registrar el tercer fallo de room-partial: debe promoverse transfiriendo los 2 previos
+        limiter.reset_at("ip:slot-2", base);
+        limiter.record_failure_at("ip:room-partial", base);
+
+        assert_eq!(limiter.entry_count(), 2);
+        assert_eq!(limiter.overflow_bucket_count_for("ip:room-partial"), 0);
+        assert!(limiter.is_limited_at("ip:room-partial", base));
+
+        // Resetear room-partial limpia sus intentos promovidos y vuelve a permitir
+        limiter.reset_at("ip:room-partial", base);
+        assert!(!limiter.is_limited_at("ip:room-partial", base));
+        assert_eq!(limiter.entry_count(), 1);
     }
 }
