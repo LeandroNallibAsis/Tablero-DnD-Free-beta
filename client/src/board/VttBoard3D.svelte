@@ -28,6 +28,7 @@
     layersState?: Record<string, LayerConfig>;
     isGm: boolean;
     userName: string;
+    playerId?: string | null;
     selectedTokenId: string | null;
     activeTurnId: string | null;
     latestPing: MapPing | null;
@@ -63,6 +64,7 @@
     layersState = {},
     isGm,
     userName,
+    playerId = null,
     selectedTokenId,
     activeTurnId,
     latestPing,
@@ -163,8 +165,12 @@
   function canControlToken(tok: Token): boolean {
     if (!isGm && layersState[tok.layer]?.locked) return false;
     if (isGm) return true;
-    if (!tok.owner) return true;
+    if (!tok.owner) return false;
     if (tok.owner === '__GM__') return false;
+    const pid = (playerId ?? '').trim();
+    if (pid) {
+      return tok.owner.trim().toLowerCase() === pid.toLowerCase();
+    }
     return tok.owner.trim().toLowerCase() === userName.trim().toLowerCase();
   }
 

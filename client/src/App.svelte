@@ -1684,7 +1684,7 @@
     socket.send({
       type: 'add_token',
       ...payload,
-      owner: isGm ? undefined : userName.trim(),
+      owner: isGm ? undefined : playerId ?? undefined,
       x: sx,
       y: sy,
     });
@@ -2043,6 +2043,7 @@
     const deletableIds = getDeletableTokenIds(selectedTokenIds, selectedTokenId, tokens, {
       effectiveIsGm,
       userName,
+      playerId,
       layersState,
     });
     if (deletableIds.length === 0) return;
@@ -3190,10 +3191,10 @@
                           });
                         }}
                       >
-                        <option value="">Todos (libre)</option>
+                        <option value="">Sin propietario (solo DM)</option>
                         <option value="__GM__">Solo DM</option>
                         {#each roomUsers.filter((u) => !u.is_gm) as u (u.user_id)}
-                          <option value={u.user_name}>{u.user_name}</option>
+                          <option value={u.user_id}>{u.user_name}</option>
                         {/each}
                       </select>
                     </label>
@@ -3659,6 +3660,7 @@
           {layersState}
           isGm={effectiveIsGm}
           {userName}
+          {playerId}
           {selectedTokenId}
           {activeTurnId}
           {latestPing}
@@ -3702,6 +3704,7 @@
         {layersState}
         isGm={effectiveIsGm}
         {userName}
+        {playerId}
         {selectedTokenId}
         {selectedTokenIds}
         {activeTurnId}
@@ -4402,7 +4405,7 @@
         max_hp: spec.defaultHp,
         ac: spec.defaultAc,
         avatar: thumbUrl,
-        owner: !effectiveIsGm ? userName.trim() : null,
+        owner: !effectiveIsGm ? playerId ?? null : null,
         team: isPlayer ? 'players' : 'rivals',
         display_3d: 'model3d',
         model_id: spec.id,

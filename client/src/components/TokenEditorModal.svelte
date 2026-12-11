@@ -457,7 +457,7 @@
           {#if owner === '__GM__'}
             <span class="preview-badge gm">Solo DM</span>
           {:else if owner}
-            <span class="preview-badge owner">👤 {owner}</span>
+            <span class="preview-badge owner">👤 {roomUsers.find((u) => u.user_id === owner)?.user_name ?? owner}</span>
           {/if}
         </div>
         <div class="preview-pills">
@@ -586,7 +586,7 @@
                 <option value="">Todos (libre)</option>
                 <option value="__GM__">Solo DM</option>
                 {#each roomUsers.filter((u) => !u.is_gm) as u (u.user_id)}
-                  <option value={u.user_name}>{u.user_name}</option>
+                  <option value={u.user_id}>{u.user_name}</option>
                 {/each}
               </select>
               {#if !isGm}

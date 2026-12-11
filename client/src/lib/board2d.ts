@@ -32,6 +32,7 @@ export interface WorldBounds {
 export interface BoardDeleteContext {
   effectiveIsGm: boolean;
   userName: string;
+  playerId?: string | null;
   layersState: Record<string, LayerConfig>;
 }
 
@@ -126,8 +127,12 @@ export function canDeleteTokenInClient(
   if (ctx.effectiveIsGm) return true;
   if (layer === 'gm') return false;
   const owner = (token.owner ?? '').trim();
-  if (!owner) return true;
+  const pid = (ctx.playerId ?? '').trim();
+  if (!owner) return !pid;
   if (owner === '__GM__') return false;
+  if (pid) {
+    return owner.toLowerCase() === pid.toLowerCase();
+  }
   return owner.toLowerCase() === ctx.userName.trim().toLowerCase();
 }
 

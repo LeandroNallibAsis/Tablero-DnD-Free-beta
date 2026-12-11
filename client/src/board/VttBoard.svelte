@@ -65,6 +65,7 @@
     layersState?: Record<string, LayerConfig>;
     isGm: boolean;
     userName: string;
+    playerId?: string | null;
     selectedTokenId: string | null;
     selectedTokenIds?: string[];
     activeTurnId: string | null;
@@ -141,6 +142,7 @@
     layersState = {},
     isGm,
     userName,
+    playerId = null,
     selectedTokenId,
     selectedTokenIds = [],
     activeTurnId,
@@ -1787,8 +1789,12 @@
     if (isLayerLocked(tok.layer, layersState)) return false;
     if (isGm) return true;
     const owner = (tok.owner ?? '').trim();
-    if (!owner) return true;
+    if (!owner) return false;
     if (owner === '__GM__') return false;
+    const pid = (playerId ?? '').trim();
+    if (pid) {
+      return owner.toLowerCase() === pid.toLowerCase();
+    }
     return owner.toLowerCase() === userName.trim().toLowerCase();
   }
 
@@ -1811,16 +1817,18 @@
     const cw = fogCanvas.width;
     const ch = fogCanvas.height;
 
+    const normalizedPid = (playerId ?? '').trim().toLowerCase();
     const normalizedPlayer = playerName.trim().toLowerCase();
     const visibleLayerTokens = tokenList.filter((t) => {
       const l = normalizeLayer(t.layer);
       return l !== 'gm' && !layersState[l]?.hidden;
     });
     const ownedTokens =
-      !gmMode && normalizedPlayer
-        ? visibleLayerTokens.filter(
-            (t) => (t.owner ?? '').trim().toLowerCase() === normalizedPlayer
-          )
+      !gmMode && (normalizedPid || normalizedPlayer)
+        ? visibleLayerTokens.filter((t) => {
+            const owner = (t.owner ?? '').trim().toLowerCase();
+            return normalizedPid ? owner === normalizedPid : owner === normalizedPlayer;
+          })
         : [];
     const playerTeams = new Set(
       ownedTokens.length > 0 ? ownedTokens.map(resolveTokenTeam) : ['players']
