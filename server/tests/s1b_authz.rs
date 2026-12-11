@@ -371,8 +371,11 @@ async fn rest_authorization_rejects_unauth_player_expired_revoked_cross_room_and
         .any(|m| m["id"] == "manual-hack"));
     let (_, assets_after) = http_json(&app, Method::GET, "/api/assets", None, None).await;
     assert_eq!(assets_after.as_array().unwrap().len(), 1);
-    let (_, folders_after) = http_json(&app, Method::GET, "/api/asset-folders", None, None).await;
-    assert_eq!(folders_after.as_array().unwrap().len(), 1);
+    let (_, folders_public) = http_json(&app, Method::GET, "/api/asset-folders", None, None).await;
+    assert_eq!(folders_public.as_array().unwrap().len(), 0);
+    let (_, folders_dm) =
+        http_json(&app, Method::GET, "/api/asset-folders", Some(&dm_alfa), None).await;
+    assert_eq!(folders_dm.as_array().unwrap().len(), 1);
 
     // DM de sala-beta no puede borrar sala-alfa (401 por expected_room mismatch)
     let (cross_del, _) = http_json(

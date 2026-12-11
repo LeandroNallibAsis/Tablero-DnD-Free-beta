@@ -113,7 +113,7 @@
 
     try {
       const [foldersRes, assets] = await Promise.all([
-        fetch(`${getApiBase()}/api/asset-folders`),
+        fetch(`${getApiBase()}/api/asset-folders`, { headers: buildAuthHeaders(sessionToken) }),
         fetchTokenAssets(),
       ]);
       if (foldersRes.ok) folders = (await foldersRes.json()) as AssetFolder[];
@@ -140,7 +140,9 @@
   }
 
   async function fetchTokenAssets(): Promise<AssetItem[]> {
-    const res = await fetch(`${getApiBase()}/api/assets`);
+    const res = await fetch(`${getApiBase()}/api/assets`, {
+      headers: buildAuthHeaders(sessionToken),
+    });
     if (!res.ok) return knownTokenAssets;
     const assets = (await res.json()) as AssetItem[];
     knownTokenAssets = assets.filter((a) => a.category === 'token');

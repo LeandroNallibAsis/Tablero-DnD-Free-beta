@@ -338,7 +338,7 @@ impl Db {
         let (active_scene_id, round, active_turn_id) = existing?;
         Self::ensure_campaign_inner(&conn, room_id);
         let scenes = Self::list_scenes_inner(&conn, room_id);
-        let active_scene = Self::load_scene_inner(&conn, &active_scene_id)?;
+        let active_scene = Self::load_scene_inner_for_room(&conn, room_id, &active_scene_id)?;
         Some(LoadedRoom {
             active_scene_id,
             scenes,
@@ -362,7 +362,7 @@ impl Db {
         if let Some((active_scene_id, round, active_turn_id)) = existing {
             Self::ensure_campaign_inner(&conn, room_id);
             let scenes = Self::list_scenes_inner(&conn, room_id);
-            if let Some(active_scene) = Self::load_scene_inner(&conn, &active_scene_id) {
+            if let Some(active_scene) = Self::load_scene_inner_for_room(&conn, room_id, &active_scene_id) {
                 return LoadedRoom {
                     active_scene_id,
                     scenes,
@@ -539,7 +539,7 @@ impl Db {
         new_name: &str,
     ) -> Option<LoadedScene> {
         let mut conn = self.conn.lock().unwrap();
-        let src = Self::load_scene_inner(&conn, source_scene_id)?;
+        let src = Self::load_scene_inner_for_room(&conn, room_id, source_scene_id)?;
         let new_id = Uuid::new_v4().to_string();
         let clean_name = if new_name.trim().is_empty() {
             "Escena (Copia)"
@@ -647,9 +647,9 @@ impl Db {
         })
     }
 
-    pub fn load_scene(&self, scene_id: &str) -> Option<LoadedScene> {
+    pub fn load_scene_for_room(&self, room_id: &str, scene_id: &str) -> Option<LoadedScene> {
         let conn = self.conn.lock().unwrap();
-        Self::load_scene_inner(&conn, scene_id)
+        Self::load_scene_inner_for_room(&conn, room_id, scene_id)
     }
 
     pub fn list_scenes(&self, room_id: &str) -> Vec<SceneInfo> {
@@ -657,27 +657,41 @@ impl Db {
         Self::list_scenes_inner(&conn, room_id)
     }
 
-    pub fn set_active_scene(&self, room_id: &str, scene_id: &str) {
+    pub fn set_active_scene(&self, room_id: &str, scene_id: &str) -> bool {
         let conn = self.conn.lock().unwrap();
-        let _ = conn.execute(
-            "UPDATE rooms SET active_scene_id = ?1 WHERE id = ?2",
+        conn.execute(
+            "UPDATE rooms
+             SET active_scene_id = ?1
+             WHERE id = ?2
+               AND EXISTS (SELECT 1 FROM scenes WHERE id = ?1 AND room_id = ?2)",
             params![scene_id, room_id],
-        );
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
     }
 
     pub fn delete_scene(&self, room_id: &str, scene_id: &str) -> Option<String> {
-        let conn = self.conn.lock().unwrap();
-        let scenes = Self::list_scenes_inner(&conn, room_id);
-        if scenes.len() <= 1 {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().ok()?;
+        let scenes = Self::list_scenes_inner(&tx, room_id);
+        if scenes.len() <= 1 || !scenes.iter().any(|s| s.id == scene_id) {
             return None;
         }
-        let _ = conn.execute("DELETE FROM tokens WHERE scene_id = ?1", params![scene_id]);
-        let _ = conn.execute(
-            "DELETE FROM scenes WHERE id = ?1 AND room_id = ?2",
-            params![scene_id, room_id],
-        );
-        let remaining = Self::list_scenes_inner(&conn, room_id);
-        remaining.first().map(|s| s.id.clone())
+        let deleted_scene = tx
+            .execute(
+                "DELETE FROM scenes WHERE id = ?1 AND room_id = ?2",
+                params![scene_id, room_id],
+            )
+            .ok()?;
+        if deleted_scene == 0 {
+            return None;
+        }
+        tx.execute("DELETE FROM tokens WHERE scene_id = ?1", params![scene_id])
+            .ok()?;
+        let remaining = Self::list_scenes_inner(&tx, room_id);
+        let fallback_id = remaining.first().map(|s| s.id.clone())?;
+        tx.commit().ok()?;
+        Some(fallback_id)
     }
 
     pub fn save_combat(&self, room_id: &str, round: u32, active_turn_id: Option<&str>) {
@@ -688,31 +702,75 @@ impl Db {
         );
     }
 
-    pub fn save_token(&self, scene_id: &str, token: &Token) {
-        let conn = self.conn.lock().unwrap();
-        if let Ok(json) = serde_json::to_string(token) {
-            let _ = conn.execute(
+    pub fn save_token(&self, room_id: &str, scene_id: &str, token: &Token) -> bool {
+        let mut conn = self.conn.lock().unwrap();
+        let json = match serde_json::to_string(token) {
+            Ok(j) => j,
+            Err(_) => return false,
+        };
+        let Ok(tx) = conn.transaction() else {
+            return false;
+        };
+        let scene_in_room: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM scenes WHERE id = ?1 AND room_id = ?2)",
+                params![scene_id, room_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !scene_in_room {
+            return false;
+        }
+        let existing_token_room: Option<String> = tx
+            .query_row(
+                "SELECT s.room_id FROM tokens t JOIN scenes s ON t.scene_id = s.id WHERE t.id = ?1",
+                params![&token.id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        if let Some(existing_room) = existing_token_room {
+            if existing_room != room_id {
+                return false;
+            }
+        }
+        let updated = tx
+            .execute(
                 "INSERT OR REPLACE INTO tokens (id, scene_id, data_json) VALUES (?1, ?2, ?3)",
                 params![&token.id, scene_id, json],
-            );
+            )
+            .is_ok();
+        if !updated {
+            return false;
         }
+        tx.commit().is_ok()
     }
 
-    pub fn delete_token(&self, token_id: &str) {
+    pub fn delete_token(&self, room_id: &str, token_id: &str) -> bool {
         let conn = self.conn.lock().unwrap();
-        let _ = conn.execute("DELETE FROM tokens WHERE id = ?1", params![token_id]);
+        conn.execute(
+            "DELETE FROM tokens
+             WHERE id = ?1
+               AND scene_id IN (SELECT id FROM scenes WHERE room_id = ?2)",
+            params![token_id, room_id],
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
     }
 
-    pub fn save_map(&self, scene_id: &str, map_url: Option<&str>) {
+    pub fn save_map(&self, room_id: &str, scene_id: &str, map_url: Option<&str>) -> bool {
         let conn = self.conn.lock().unwrap();
-        let _ = conn.execute(
-            "UPDATE scenes SET map_url = ?1 WHERE id = ?2",
-            params![map_url, scene_id],
-        );
+        conn.execute(
+            "UPDATE scenes SET map_url = ?1 WHERE id = ?2 AND room_id = ?3",
+            params![map_url, scene_id, room_id],
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
     }
 
     pub fn save_fog(
         &self,
+        room_id: &str,
         scene_id: &str,
         enabled: bool,
         explorer_mode: bool,
@@ -721,109 +779,130 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         let json = serde_json::to_string(reveals).unwrap_or_else(|_| "[]".to_string());
         let _ = conn.execute(
-            "UPDATE scenes SET fog_enabled = ?1, fog_explorer = ?2, fog_reveals_json = ?3 WHERE id = ?4",
+            "UPDATE scenes SET fog_enabled = ?1, fog_explorer = ?2, fog_reveals_json = ?3 WHERE id = ?4 AND room_id = ?5",
             params![
                 if enabled { 1 } else { 0 },
                 if explorer_mode { 1 } else { 0 },
                 json,
-                scene_id
+                scene_id,
+                room_id
             ],
         );
     }
 
-    pub fn save_weather(&self, scene_id: &str, weather: &str) {
+    pub fn save_weather(&self, room_id: &str, scene_id: &str, weather: &str) {
         let conn = self.conn.lock().unwrap();
         let _ = conn.execute(
-            "UPDATE scenes SET weather = ?1 WHERE id = ?2",
-            params![weather, scene_id],
+            "UPDATE scenes SET weather = ?1 WHERE id = ?2 AND room_id = ?3",
+            params![weather, scene_id, room_id],
         );
     }
 
-    pub fn save_ambient_light(&self, scene_id: &str, ambient: &str) {
+    pub fn save_ambient_light(&self, room_id: &str, scene_id: &str, ambient: &str) {
         let conn = self.conn.lock().unwrap();
         let _ = conn.execute(
-            "UPDATE scenes SET ambient_light = ?1 WHERE id = ?2",
-            params![ambient, scene_id],
+            "UPDATE scenes SET ambient_light = ?1 WHERE id = ?2 AND room_id = ?3",
+            params![ambient, scene_id, room_id],
         );
     }
 
-    pub fn save_walls(&self, scene_id: &str, walls: &[Wall]) {
+    pub fn save_walls(&self, room_id: &str, scene_id: &str, walls: &[Wall]) {
         let conn = self.conn.lock().unwrap();
         let json = serde_json::to_string(walls).unwrap_or_else(|_| "[]".to_string());
         let _ = conn.execute(
-            "UPDATE scenes SET walls_json = ?1 WHERE id = ?2",
-            params![json, scene_id],
+            "UPDATE scenes SET walls_json = ?1 WHERE id = ?2 AND room_id = ?3",
+            params![json, scene_id, room_id],
         );
     }
 
-    pub fn save_templates(&self, scene_id: &str, templates: &[PinnedTemplate]) {
+    pub fn save_templates(&self, room_id: &str, scene_id: &str, templates: &[PinnedTemplate]) {
         let conn = self.conn.lock().unwrap();
         let json = serde_json::to_string(templates).unwrap_or_else(|_| "[]".to_string());
         let _ = conn.execute(
-            "UPDATE scenes SET templates_json = ?1 WHERE id = ?2",
-            params![json, scene_id],
+            "UPDATE scenes SET templates_json = ?1 WHERE id = ?2 AND room_id = ?3",
+            params![json, scene_id, room_id],
         );
     }
 
-    pub fn save_drawings(&self, scene_id: &str, drawings: &[MapDrawing]) {
+    pub fn save_drawings(&self, room_id: &str, scene_id: &str, drawings: &[MapDrawing]) {
         let conn = self.conn.lock().unwrap();
         let json = serde_json::to_string(drawings).unwrap_or_else(|_| "[]".to_string());
         let _ = conn.execute(
-            "UPDATE scenes SET drawings_json = ?1 WHERE id = ?2",
-            params![json, scene_id],
+            "UPDATE scenes SET drawings_json = ?1 WHERE id = ?2 AND room_id = ?3",
+            params![json, scene_id, room_id],
         );
     }
 
-    pub fn save_props(&self, scene_id: &str, props: &[MapProp]) {
+    pub fn save_props(&self, room_id: &str, scene_id: &str, props: &[MapProp]) {
         let conn = self.conn.lock().unwrap();
         let json = serde_json::to_string(props).unwrap_or_else(|_| "[]".to_string());
         let _ = conn.execute(
-            "UPDATE scenes SET props_json = ?1 WHERE id = ?2",
-            params![json, scene_id],
+            "UPDATE scenes SET props_json = ?1 WHERE id = ?2 AND room_id = ?3",
+            params![json, scene_id, room_id],
         );
     }
 
-    pub fn save_pins(&self, scene_id: &str, pins: &[MapPin]) {
+    pub fn save_pins(&self, room_id: &str, scene_id: &str, pins: &[MapPin]) {
         let conn = self.conn.lock().unwrap();
         let json = serde_json::to_string(pins).unwrap_or_else(|_| "[]".to_string());
         let _ = conn.execute(
-            "UPDATE scenes SET pins_json = ?1 WHERE id = ?2",
-            params![json, scene_id],
+            "UPDATE scenes SET pins_json = ?1 WHERE id = ?2 AND room_id = ?3",
+            params![json, scene_id, room_id],
         );
     }
 
-    pub fn save_layers_state(&self, scene_id: &str, layers: &HashMap<String, LayerConfig>) {
+    pub fn save_layers_state(
+        &self,
+        room_id: &str,
+        scene_id: &str,
+        layers: &HashMap<String, LayerConfig>,
+    ) {
         let conn = self.conn.lock().unwrap();
         let json = serde_json::to_string(layers).unwrap_or_else(|_| "{}".to_string());
         let _ = conn.execute(
-            "UPDATE scenes SET layers_json = ?1 WHERE id = ?2",
-            params![json, scene_id],
+            "UPDATE scenes SET layers_json = ?1 WHERE id = ?2 AND room_id = ?3",
+            params![json, scene_id, room_id],
         );
     }
 
-    pub fn save_spawn_zone(&self, scene_id: &str, spawn_zone: Option<&SpawnZone>) {
+    pub fn save_spawn_zone(&self, room_id: &str, scene_id: &str, spawn_zone: Option<&SpawnZone>) {
         let conn = self.conn.lock().unwrap();
         let json: Option<String> = spawn_zone.and_then(|sz| serde_json::to_string(sz).ok());
         let _ = conn.execute(
-            "UPDATE scenes SET spawn_zone_json = ?1 WHERE id = ?2",
-            params![json, scene_id],
+            "UPDATE scenes SET spawn_zone_json = ?1 WHERE id = ?2 AND room_id = ?3",
+            params![json, scene_id, room_id],
         );
     }
 
-    pub fn save_ambience(&self, scene_id: &str, ambience: &AmbientSettings) {
+    pub fn save_ambience(&self, room_id: &str, scene_id: &str, ambience: &AmbientSettings) {
         let conn = self.conn.lock().unwrap();
         let json = serde_json::to_string(ambience).unwrap_or_else(|_| "{}".to_string());
         let _ = conn.execute(
-            "UPDATE scenes SET ambience_json = ?1 WHERE id = ?2",
-            params![json, scene_id],
+            "UPDATE scenes SET ambience_json = ?1 WHERE id = ?2 AND room_id = ?3",
+            params![json, scene_id, room_id],
         );
     }
 
     pub fn list_assets(&self) -> Vec<AssetItem> {
+        self.list_assets_filtered(false)
+    }
+
+    pub fn list_public_assets(&self) -> Vec<AssetItem> {
+        self.list_assets_filtered(true)
+    }
+
+    fn list_assets_filtered(&self, public_only: bool) -> Vec<AssetItem> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = match conn.prepare(
-            "SELECT id, name, category, url, folder, visibility, tags_json, created_at FROM assets ORDER BY created_at DESC, name ASC",
-        ) {
+        let sql = if public_only {
+            "SELECT id, name, category, url, folder, visibility, tags_json, created_at
+             FROM assets
+             WHERE visibility = 'public'
+               AND folder NOT IN (SELECT name FROM asset_folders WHERE visibility = 'private')
+             ORDER BY created_at DESC, name ASC"
+        } else {
+            "SELECT id, name, category, url, folder, visibility, tags_json, created_at FROM assets ORDER BY created_at DESC, name ASC"
+        };
+        let mut stmt = match conn.prepare(sql) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
@@ -883,10 +962,21 @@ impl Db {
     }
 
     pub fn list_asset_folders(&self) -> Vec<AssetFolder> {
+        self.list_asset_folders_filtered(false)
+    }
+
+    pub fn list_public_asset_folders(&self) -> Vec<AssetFolder> {
+        self.list_asset_folders_filtered(true)
+    }
+
+    fn list_asset_folders_filtered(&self, public_only: bool) -> Vec<AssetFolder> {
         let conn = self.conn.lock().unwrap();
-        let mut stmt = match conn.prepare(
-            "SELECT id, name, category, visibility FROM asset_folders ORDER BY name ASC",
-        ) {
+        let sql = if public_only {
+            "SELECT id, name, category, visibility FROM asset_folders WHERE visibility = 'public' ORDER BY name ASC"
+        } else {
+            "SELECT id, name, category, visibility FROM asset_folders ORDER BY name ASC"
+        };
+        let mut stmt = match conn.prepare(sql) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
@@ -959,12 +1049,12 @@ impl Db {
             .unwrap_or(false)
     }
 
-    pub fn save_grid(&self, scene_id: &str, grid: &GridConfig) {
+    pub fn save_grid(&self, room_id: &str, scene_id: &str, grid: &GridConfig) {
         let conn = self.conn.lock().unwrap();
         let json = serde_json::to_string(grid).unwrap_or_else(|_| "{}".to_string());
         let _ = conn.execute(
-            "UPDATE scenes SET grid_json = ?1 WHERE id = ?2",
-            params![json, scene_id],
+            "UPDATE scenes SET grid_json = ?1 WHERE id = ?2 AND room_id = ?3",
+            params![json, scene_id, room_id],
         );
     }
 
@@ -1649,22 +1739,44 @@ impl Db {
         }
     }
 
-    pub fn upsert_handout(&self, room_id: &str, handout: &Handout) {
-        let conn = self.conn.lock().unwrap();
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO handouts (id, room_id, folder, title, content, image_url, visible_to_players, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-            params![
-                &handout.id,
-                room_id,
-                &handout.folder,
-                &handout.title,
-                &handout.content,
-                &handout.image_url,
-                if handout.visible_to_players { 1 } else { 0 },
-                handout.updated_at,
-            ],
-        );
+    pub fn upsert_handout(&self, room_id: &str, handout: &Handout) -> bool {
+        let mut conn = self.conn.lock().unwrap();
+        let Ok(tx) = conn.transaction() else {
+            return false;
+        };
+        let existing_room: Option<String> = tx
+            .query_row(
+                "SELECT room_id FROM handouts WHERE id = ?1",
+                params![&handout.id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        if let Some(existing_room_id) = existing_room {
+            if existing_room_id != room_id {
+                return false;
+            }
+        }
+        let ok = tx
+            .execute(
+                "INSERT OR REPLACE INTO handouts (id, room_id, folder, title, content, image_url, visible_to_players, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![
+                    &handout.id,
+                    room_id,
+                    &handout.folder,
+                    &handout.title,
+                    &handout.content,
+                    &handout.image_url,
+                    if handout.visible_to_players { 1 } else { 0 },
+                    handout.updated_at,
+                ],
+            )
+            .is_ok();
+        if !ok {
+            return false;
+        }
+        tx.commit().is_ok()
     }
 
     pub fn delete_handout(&self, room_id: &str, id: &str) {
@@ -2007,7 +2119,11 @@ impl Db {
         }
     }
 
-    fn load_scene_inner(conn: &Connection, scene_id: &str) -> Option<LoadedScene> {
+    fn load_scene_inner_for_room(
+        conn: &Connection,
+        room_id: &str,
+        scene_id: &str,
+    ) -> Option<LoadedScene> {
         struct RawSceneRow {
             map_url: Option<String>,
             fog_int: i32,
@@ -2028,8 +2144,8 @@ impl Db {
 
         let row: RawSceneRow = conn
             .query_row(
-                "SELECT map_url, fog_enabled, fog_explorer, fog_reveals_json, walls_json, templates_json, drawings_json, grid_json, weather, ambient_light, props_json, pins_json, layers_json, spawn_zone_json, ambience_json FROM scenes WHERE id = ?1",
-                params![scene_id],
+                "SELECT map_url, fog_enabled, fog_explorer, fog_reveals_json, walls_json, templates_json, drawings_json, grid_json, weather, ambient_light, props_json, pins_json, layers_json, spawn_zone_json, ambience_json FROM scenes WHERE id = ?1 AND room_id = ?2",
+                params![scene_id, room_id],
                 |r| {
                     Ok(RawSceneRow {
                         map_url: r.get(0)?,
