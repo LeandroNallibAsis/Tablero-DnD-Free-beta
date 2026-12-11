@@ -62,6 +62,19 @@ impl RoomBroadcast {
         }
     }
 
+    pub fn players_only_with_visible_tokens(
+        message: ServerMessage,
+        layers_state: HashMap<String, LayerConfig>,
+        visible_token_ids: HashSet<String>,
+    ) -> Self {
+        Self {
+            message,
+            audience: RoomAudience::PlayersOnly,
+            layers_state,
+            visible_token_ids: Some(visible_token_ids),
+        }
+    }
+
     pub fn with_layers(
         message: ServerMessage,
         layers_state: HashMap<String, LayerConfig>,

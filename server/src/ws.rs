@@ -893,6 +893,16 @@ fn sanitize_campaign_for_player(campaign: &CampaignInfo) -> CampaignInfo {
     sanitized
 }
 
+fn sanitize_layers_state_for_player(
+    layers_state: &HashMap<String, LayerConfig>,
+) -> HashMap<String, LayerConfig> {
+    layers_state
+        .iter()
+        .filter(|(k, _)| !k.trim().eq_ignore_ascii_case("gm"))
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect()
+}
+
 fn project_token_for_player(
     token: &Token,
     identity: &SessionIdentity,
@@ -1036,7 +1046,7 @@ fn project_server_message_for_recipient(
                 ambient_light: ambient_light.clone(),
                 props: filtered_props,
                 pins: filtered_pins,
-                layers_state: eff_layers.clone(),
+                layers_state: sanitize_layers_state_for_player(eff_layers),
                 camera_locked: *camera_locked,
                 spawn_zone: None,
                 ambience: ambience.clone(),
@@ -1100,7 +1110,7 @@ fn project_server_message_for_recipient(
                     .filter(|p| p.visible_to_players)
                     .cloned()
                     .collect(),
-                layers_state: eff_layers.clone(),
+                layers_state: sanitize_layers_state_for_player(eff_layers),
                 spawn_zone: None,
                 ambience: ambience.clone(),
             })
@@ -1181,55 +1191,137 @@ fn project_server_message_for_recipient(
             x,
             y,
             last_trail,
-        } => {
-            if visible_token_ids.is_some_and(|vis| !vis.contains(id)) {
-                None
-            } else {
-                Some(ServerMessage::TokenMoved {
-                    id: id.clone(),
-                    x: *x,
-                    y: *y,
-                    last_trail: last_trail.clone(),
-                })
-            }
-        }
+        } => match visible_token_ids {
+            Some(vis) if vis.contains(id) => Some(ServerMessage::TokenMoved {
+                id: id.clone(),
+                x: *x,
+                y: *y,
+                last_trail: last_trail.clone(),
+            }),
+            _ => None,
+        },
         ServerMessage::TokensMoved { moves } => {
-            let filtered: Vec<_> = match visible_token_ids {
-                Some(vis) => moves
-                    .iter()
-                    .filter(|m| vis.contains(&m.id))
-                    .cloned()
-                    .collect(),
-                None => moves.clone(),
-            };
+            let vis = visible_token_ids?;
+            let filtered: Vec<_> = moves
+                .iter()
+                .filter(|m| vis.contains(&m.id))
+                .cloned()
+                .collect();
             if filtered.is_empty() {
                 None
             } else {
                 Some(ServerMessage::TokensMoved { moves: filtered })
             }
         }
-        ServerMessage::TokenRemoved { id } => {
-            if visible_token_ids.is_some_and(|vis| !vis.contains(id)) {
-                None
-            } else {
-                Some(ServerMessage::TokenRemoved { id: id.clone() })
-            }
-        }
+        ServerMessage::TokenRemoved { id } => match visible_token_ids {
+            Some(vis) if vis.contains(id) => Some(ServerMessage::TokenRemoved { id: id.clone() }),
+            _ => None,
+        },
         ServerMessage::TurnUpdated {
             round,
             active_turn_id,
         } => {
             let filtered_turn = match (active_turn_id, visible_token_ids) {
-                (Some(tid), Some(vis)) if !vis.contains(tid) => None,
-                (other, _) => other.clone(),
+                (Some(tid), Some(vis)) if vis.contains(tid) => Some(tid.clone()),
+                _ => None,
             };
             Some(ServerMessage::TurnUpdated {
                 round: *round,
                 active_turn_id: filtered_turn,
             })
         }
+        ServerMessage::LayerStateUpdated {
+            layers_state: updated_layers,
+        } => Some(ServerMessage::LayerStateUpdated {
+            layers_state: sanitize_layers_state_for_player(updated_layers),
+        }),
+        ServerMessage::DiceRolled { sender, result } => {
+            if result.secret {
+                None
+            } else {
+                Some(ServerMessage::DiceRolled {
+                    sender: sender.clone(),
+                    result: result.clone(),
+                })
+            }
+        }
+        // Variantes privadas del DM (nunca se envían a jugadores)
         ServerMessage::BestiaryUpdated { .. } | ServerMessage::SpawnZoneUpdated { .. } => None,
-        other => Some(other.clone()),
+        // Variantes directas de conexión/sesión (solo deben viajar por tx_direct)
+        ServerMessage::AuthResult { .. }
+        | ServerMessage::AuthError { .. }
+        | ServerMessage::JoinResult { .. }
+        | ServerMessage::Pong { .. }
+        | ServerMessage::DiceError { .. } => None,
+        // Variantes públicas explícitas (sin comodín)
+        ServerMessage::UsersUpdated { users } => Some(ServerMessage::UsersUpdated {
+            users: users.clone(),
+        }),
+        ServerMessage::UserJoined { user_id, user_name } => Some(ServerMessage::UserJoined {
+            user_id: user_id.clone(),
+            user_name: user_name.clone(),
+        }),
+        ServerMessage::UserLeft { user_id } => Some(ServerMessage::UserLeft {
+            user_id: user_id.clone(),
+        }),
+        ServerMessage::Chat { sender, text } => Some(ServerMessage::Chat {
+            sender: sender.clone(),
+            text: text.clone(),
+        }),
+        ServerMessage::CameraFocused { x, y, zoom } => Some(ServerMessage::CameraFocused {
+            x: *x,
+            y: *y,
+            zoom: *zoom,
+        }),
+        ServerMessage::CameraLockUpdated { locked } => {
+            Some(ServerMessage::CameraLockUpdated { locked: *locked })
+        }
+        ServerMessage::AmbientLightUpdated { ambient } => {
+            Some(ServerMessage::AmbientLightUpdated {
+                ambient: ambient.clone(),
+            })
+        }
+        ServerMessage::MapUpdated { url } => Some(ServerMessage::MapUpdated { url: url.clone() }),
+        ServerMessage::GridUpdated { grid } => Some(ServerMessage::GridUpdated { grid: grid.clone() }),
+        ServerMessage::FogUpdated {
+            enabled,
+            explorer_mode,
+            reveals,
+            reset_memory,
+        } => Some(ServerMessage::FogUpdated {
+            enabled: *enabled,
+            explorer_mode: *explorer_mode,
+            reveals: reveals.clone(),
+            reset_memory: *reset_memory,
+        }),
+        ServerMessage::WallsUpdated { walls } => Some(ServerMessage::WallsUpdated {
+            walls: walls.clone(),
+        }),
+        ServerMessage::TemplatesUpdated { templates } => Some(ServerMessage::TemplatesUpdated {
+            templates: templates.clone(),
+        }),
+        ServerMessage::WeatherUpdated { weather } => Some(ServerMessage::WeatherUpdated {
+            weather: weather.clone(),
+        }),
+        ServerMessage::AmbienceUpdated { ambience } => Some(ServerMessage::AmbienceUpdated {
+            ambience: ambience.clone(),
+        }),
+        ServerMessage::LightningTriggered => Some(ServerMessage::LightningTriggered),
+        ServerMessage::AudioUpdated { audio } => Some(ServerMessage::AudioUpdated {
+            audio: audio.clone(),
+        }),
+        ServerMessage::SfxPlayed { sfx } => Some(ServerMessage::SfxPlayed { sfx: sfx.clone() }),
+        ServerMessage::MapPinged {
+            sender,
+            x,
+            y,
+            color,
+        } => Some(ServerMessage::MapPinged {
+            sender: sender.clone(),
+            x: *x,
+            y: *y,
+            color: color.clone(),
+        }),
     }
 }
 
@@ -2628,15 +2720,18 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             match (was_visible, is_visible) {
                                 (true, false) => {
                                     let tok_id = token.id.clone();
+                                    let mut removed_vis = HashSet::new();
+                                    removed_vis.insert(tok_id.clone());
                                     send_room_broadcast(
                                         room_clone,
                                         RoomBroadcast::dm_only(ServerMessage::TokenUpdated { token }),
                                     );
                                     send_room_broadcast(
                                         room_clone,
-                                        RoomBroadcast::players_only(
+                                        RoomBroadcast::players_only_with_visible_tokens(
                                             ServerMessage::TokenRemoved { id: tok_id },
                                             layers_snapshot,
+                                            removed_vis,
                                         ),
                                     );
                                 }
@@ -2733,11 +2828,14 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         if !layer_tokens.is_empty() {
                             if now_hidden {
                                 for tok in layer_tokens {
+                                    let mut removed_vis = HashSet::new();
+                                    removed_vis.insert(tok.id.clone());
                                     send_room_broadcast(
                                         room_clone,
-                                        RoomBroadcast::players_only(
+                                        RoomBroadcast::players_only_with_visible_tokens(
                                             ServerMessage::TokenRemoved { id: tok.id },
                                             snapshot.clone(),
+                                            removed_vis,
                                         ),
                                     );
                                 }
@@ -4832,6 +4930,273 @@ fn handle_dice_roll(
             if let Ok(json) = serde_json::to_string(&ServerMessage::DiceError { message }) {
                 let _ = tx_direct.send(json);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::dice::DiceRollResult;
+    use crate::protocol::{AmbientSettings, FogReveal, GridConfig, PinnedTemplate, TokenMove, Wall};
+
+    fn dummy_identity(role: SessionRole, player_id: &str) -> SessionIdentity {
+        SessionIdentity {
+            session_id: "sess-1".to_string(),
+            room_id: "mesa-1".to_string(),
+            player_id: player_id.to_string(),
+            player_name: "Tester".to_string(),
+            role,
+            authenticated: true,
+            created_at: 1,
+            expires_at: i64::MAX,
+        }
+    }
+
+    #[test]
+    fn projection_denies_private_direct_and_secret_messages_for_players() {
+        let player = dummy_identity(SessionRole::Player, "p1");
+        let dm = dummy_identity(SessionRole::Dm, "dm1");
+        let layers = HashMap::new();
+
+        let private_and_direct = vec![
+            ServerMessage::BestiaryUpdated { bestiary: vec![] },
+            ServerMessage::SpawnZoneUpdated { spawn_zone: None },
+            ServerMessage::AuthResult {
+                session_id: "s".into(),
+                room_id: "r".into(),
+                player_id: "p2".into(),
+                user_name: "otro".into(),
+                role: "dm".into(),
+                is_gm: true,
+                expires_at: 99,
+                session_token: Some("tok-secreto".into()),
+            },
+            ServerMessage::AuthError {
+                code: "err".into(),
+                message: "msg".into(),
+            },
+            ServerMessage::JoinResult {
+                is_gm: true,
+                reason: None,
+            },
+            ServerMessage::Pong { timestamp: 42 },
+            ServerMessage::DiceError {
+                message: "bad".into(),
+            },
+            ServerMessage::DiceRolled {
+                sender: "DM".into(),
+                result: DiceRollResult {
+                    formula: "1d20".into(),
+                    groups: vec![],
+                    modifier: 0,
+                    total: 20,
+                    secret: true,
+                },
+            },
+        ];
+
+        for msg in &private_and_direct {
+            assert!(
+                project_server_message_for_recipient(msg, &player, &layers, None).is_none(),
+                "el mensaje no debe llegar a jugadores: {:?}",
+                msg
+            );
+            assert!(
+                project_server_message_for_recipient(msg, &dm, &layers, None).is_some(),
+                "el DM debe recibir el mensaje completo: {:?}",
+                msg
+            );
+        }
+    }
+
+    #[test]
+    fn projection_is_fail_closed_for_hidden_or_unscoped_token_events() {
+        let player = dummy_identity(SessionRole::Player, "p1");
+        let layers = HashMap::new();
+        let vis_p1 = HashSet::from(["tok-vis".to_string()]);
+
+        let moved = ServerMessage::TokenMoved {
+            id: "tok-gm".into(),
+            x: 10.0,
+            y: 20.0,
+            last_trail: vec![],
+        };
+        assert!(project_server_message_for_recipient(&moved, &player, &layers, None).is_none());
+        assert!(
+            project_server_message_for_recipient(&moved, &player, &layers, Some(&vis_p1)).is_none()
+        );
+
+        let moved_vis = ServerMessage::TokenMoved {
+            id: "tok-vis".into(),
+            x: 10.0,
+            y: 20.0,
+            last_trail: vec![],
+        };
+        assert!(
+            project_server_message_for_recipient(&moved_vis, &player, &layers, Some(&vis_p1))
+                .is_some()
+        );
+
+        let batch = ServerMessage::TokensMoved {
+            moves: vec![
+                TokenMove {
+                    id: "tok-gm".into(),
+                    x: 1.0,
+                    y: 2.0,
+                },
+                TokenMove {
+                    id: "tok-vis".into(),
+                    x: 3.0,
+                    y: 4.0,
+                },
+            ],
+        };
+        assert!(project_server_message_for_recipient(&batch, &player, &layers, None).is_none());
+        match project_server_message_for_recipient(&batch, &player, &layers, Some(&vis_p1)) {
+            Some(ServerMessage::TokensMoved { moves }) => {
+                assert_eq!(moves.len(), 1);
+                assert_eq!(moves[0].id, "tok-vis");
+            }
+            other => panic!("resultado inesperado para TokensMoved: {:?}", other),
+        }
+
+        let removed = ServerMessage::TokenRemoved {
+            id: "tok-gm".into(),
+        };
+        assert!(project_server_message_for_recipient(&removed, &player, &layers, None).is_none());
+        assert!(
+            project_server_message_for_recipient(&removed, &player, &layers, Some(&vis_p1))
+                .is_none()
+        );
+        let removed_vis = ServerMessage::TokenRemoved {
+            id: "tok-vis".into(),
+        };
+        assert!(
+            project_server_message_for_recipient(&removed_vis, &player, &layers, Some(&vis_p1))
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn projection_sanitizes_layer_state_and_allows_explicit_public_variants() {
+        let player = dummy_identity(SessionRole::Player, "p1");
+        let layers = HashMap::from([
+            ("gm".into(), LayerConfig { hidden: true, locked: true }),
+            ("tokens".into(), LayerConfig { hidden: false, locked: false }),
+        ]);
+
+        match project_server_message_for_recipient(
+            &ServerMessage::LayerStateUpdated {
+                layers_state: layers.clone(),
+            },
+            &player,
+            &layers,
+            None,
+        ) {
+            Some(ServerMessage::LayerStateUpdated { layers_state }) => {
+                assert!(!layers_state.contains_key("gm"));
+                assert!(layers_state.contains_key("tokens"));
+            }
+            other => panic!("resultado inesperado en LayerStateUpdated: {:?}", other),
+        }
+
+        let public_msgs = vec![
+            ServerMessage::UsersUpdated { users: vec![] },
+            ServerMessage::UserJoined {
+                user_id: "p2".into(),
+                user_name: "Ana".into(),
+            },
+            ServerMessage::UserLeft {
+                user_id: "p2".into(),
+            },
+            ServerMessage::Chat {
+                sender: "Ana".into(),
+                text: "Hola".into(),
+            },
+            ServerMessage::DiceRolled {
+                sender: "Ana".into(),
+                result: DiceRollResult {
+                    formula: "1d20".into(),
+                    groups: vec![],
+                    modifier: 0,
+                    total: 14,
+                    secret: false,
+                },
+            },
+            ServerMessage::CameraFocused {
+                x: 1.0,
+                y: 2.0,
+                zoom: Some(1.0),
+            },
+            ServerMessage::CameraLockUpdated { locked: true },
+            ServerMessage::AmbientLightUpdated {
+                ambient: "dusk".into(),
+            },
+            ServerMessage::MapUpdated { url: None },
+            ServerMessage::GridUpdated {
+                grid: GridConfig::default(),
+            },
+            ServerMessage::FogUpdated {
+                enabled: true,
+                explorer_mode: true,
+                reveals: vec![FogReveal {
+                    x: 10.0,
+                    y: 20.0,
+                    r: 30.0,
+                }],
+                reset_memory: false,
+            },
+            ServerMessage::WallsUpdated {
+                walls: vec![Wall {
+                    id: "w1".into(),
+                    x1: 0.0,
+                    y1: 0.0,
+                    x2: 10.0,
+                    y2: 0.0,
+                    kind: "wall".into(),
+                    open: false,
+                }],
+            },
+            ServerMessage::TemplatesUpdated {
+                templates: vec![PinnedTemplate {
+                    id: "t1".into(),
+                    kind: "circle".into(),
+                    x1: 0.0,
+                    y1: 0.0,
+                    x2: 50.0,
+                    y2: 0.0,
+                    color: "#fff".into(),
+                    label: "20ft".into(),
+                }],
+            },
+            ServerMessage::WeatherUpdated {
+                weather: "rain".into(),
+            },
+            ServerMessage::AmbienceUpdated {
+                ambience: AmbientSettings::default(),
+            },
+            ServerMessage::LightningTriggered,
+            ServerMessage::AudioUpdated {
+                audio: AudioState::default(),
+            },
+            ServerMessage::SfxPlayed {
+                sfx: "boom".into(),
+            },
+            ServerMessage::MapPinged {
+                sender: "Ana".into(),
+                x: 50.0,
+                y: 60.0,
+                color: "#f00".into(),
+            },
+        ];
+
+        for msg in &public_msgs {
+            assert!(
+                project_server_message_for_recipient(msg, &player, &layers, None).is_some(),
+                "el mensaje público legítimo debe llegar al jugador: {:?}",
+                msg
+            );
         }
     }
 }

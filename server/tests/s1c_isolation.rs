@@ -705,8 +705,13 @@ async fn dm_private_data_never_reaches_players_over_ws_or_rest() {
         ))
         .await
         .unwrap();
-    let p1_rem = recv_json_of_type(&mut p1_ws, "token_removed").await;
-    assert_eq!(p1_rem["id"], "tok-mystery");
+    let p1_rem_1 = recv_json_of_type(&mut p1_ws, "token_removed").await;
+    let p1_rem_2 = recv_json_of_type(&mut p1_ws, "token_removed").await;
+    let removed_ids = [
+        p1_rem_1["id"].as_str().unwrap(),
+        p1_rem_2["id"].as_str().unwrap(),
+    ];
+    assert!(removed_ids.contains(&"tok-mystery"));
 
     dm_ws
         .send(Message::Text(
@@ -717,8 +722,13 @@ async fn dm_private_data_never_reaches_players_over_ws_or_rest() {
         .await
         .unwrap();
     let p1_rev = recv_json_of_type(&mut p1_ws, "tokens_added").await;
-    assert_eq!(p1_rev["tokens"][0]["id"], "tok-mystery");
-    assert_eq!(p1_rev["tokens"][0]["label"], "Criatura desconocida");
+    let rev_mystery = p1_rev["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["id"] == "tok-mystery")
+        .expect("tok-mystery debe reaparecer al revelar rivals");
+    assert_eq!(rev_mystery["label"], "Criatura desconocida");
 
     // AddPin privado y AddPin público -> P1 solo recibe público
     dm_ws
@@ -783,6 +793,65 @@ async fn dm_private_data_never_reaches_players_over_ws_or_rest() {
     let dm_sz = recv_json_of_type(&mut dm_ws, "spawn_zone_updated").await;
     assert_eq!(dm_sz["spawn_zone"]["x"], 120.0);
     assert_no_broadcast_of_type(&mut p1_ws, &["spawn_zone_updated", "bestiary_updated"]).await;
+
+    // LayerStateUpdated sobre capa "gm" no debe exponer la clave "gm" al jugador
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "set_layer_state", "layer": "gm", "hidden": false, "locked": true })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let dm_ls = recv_json_of_type(&mut dm_ws, "layer_state_updated").await;
+    let p1_ls = recv_json_of_type(&mut p1_ws, "layer_state_updated").await;
+    assert!(dm_ls["layers_state"].get("gm").is_some());
+    assert!(p1_ls["layers_state"].get("gm").is_none());
+
+    // Mensajes públicos legítimos (RollDice público, MapPinged, WallsUpdated, FogUpdated) siguen llegando al jugador
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "roll_dice", "sender": "DMPriv", "formula": "1d20", "secret": false })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let p1_roll = recv_json_of_type(&mut p1_ws, "dice_rolled").await;
+    assert_eq!(p1_roll["result"]["secret"], false);
+
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "ping_map", "sender": "DMPriv", "x": 220.0, "y": 240.0, "color": "#38bdf8" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let p1_ping = recv_json_of_type(&mut p1_ws, "map_pinged").await;
+    assert_eq!(p1_ping["x"], 220.0);
+
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "add_wall", "x1": 0.0, "y1": 0.0, "x2": 100.0, "y2": 0.0, "kind": "wall" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let p1_walls = recv_json_of_type(&mut p1_ws, "walls_updated").await;
+    assert_eq!(p1_walls["walls"].as_array().unwrap().len(), 1);
+
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "set_fog", "enabled": true, "explorer_mode": true })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let p1_fog = recv_json_of_type(&mut p1_ws, "fog_updated").await;
+    assert_eq!(p1_fog["enabled"], true);
 
     server_handle.abort();
 }
