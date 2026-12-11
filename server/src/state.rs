@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -12,9 +12,81 @@ use crate::{
     db::{Db, LoadedRoom},
     protocol::{
         AmbientSettings, AudioState, FogReveal, GridConfig, LayerConfig, MapDrawing, MapPin,
-        MapProp, PinnedTemplate, RoomUser, SceneInfo, SpawnZone, Token, Wall,
+        MapProp, PinnedTemplate, RoomUser, SceneInfo, ServerMessage, SpawnZone, Token, Wall,
     },
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoomAudience {
+    All,
+    DmOnly,
+    PlayersOnly,
+}
+
+#[derive(Debug, Clone)]
+pub struct RoomBroadcast {
+    pub message: ServerMessage,
+    pub audience: RoomAudience,
+    pub layers_state: HashMap<String, LayerConfig>,
+    pub visible_token_ids: Option<HashSet<String>>,
+}
+
+impl RoomBroadcast {
+    pub fn public(message: ServerMessage) -> Self {
+        Self {
+            message,
+            audience: RoomAudience::All,
+            layers_state: HashMap::new(),
+            visible_token_ids: None,
+        }
+    }
+
+    pub fn dm_only(message: ServerMessage) -> Self {
+        Self {
+            message,
+            audience: RoomAudience::DmOnly,
+            layers_state: HashMap::new(),
+            visible_token_ids: None,
+        }
+    }
+
+    pub fn players_only(
+        message: ServerMessage,
+        layers_state: HashMap<String, LayerConfig>,
+    ) -> Self {
+        Self {
+            message,
+            audience: RoomAudience::PlayersOnly,
+            layers_state,
+            visible_token_ids: None,
+        }
+    }
+
+    pub fn with_layers(
+        message: ServerMessage,
+        layers_state: HashMap<String, LayerConfig>,
+    ) -> Self {
+        Self {
+            message,
+            audience: RoomAudience::All,
+            layers_state,
+            visible_token_ids: None,
+        }
+    }
+
+    pub fn with_visible_tokens(
+        message: ServerMessage,
+        layers_state: HashMap<String, LayerConfig>,
+        visible_token_ids: HashSet<String>,
+    ) -> Self {
+        Self {
+            message,
+            audience: RoomAudience::All,
+            layers_state,
+            visible_token_ids: Some(visible_token_ids),
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum SessionControl {
@@ -39,7 +111,7 @@ pub struct FogState {
 #[derive(Clone)]
 pub struct Room {
     pub id: String,
-    pub tx: broadcast::Sender<String>,
+    pub tx: broadcast::Sender<RoomBroadcast>,
     pub active_scene_id: Arc<RwLock<String>>,
     pub scenes: Arc<RwLock<Vec<SceneInfo>>>,
     pub tokens: Arc<RwLock<HashMap<String, Token>>>,

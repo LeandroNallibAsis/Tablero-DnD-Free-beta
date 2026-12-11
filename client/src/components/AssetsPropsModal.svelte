@@ -128,8 +128,8 @@
     loading = true;
     try {
       const [resAssets, resFolders] = await Promise.all([
-        fetch(`${getApiBase()}/api/assets`),
-        fetch(`${getApiBase()}/api/asset-folders`),
+        fetch(`${getApiBase()}/api/assets`, { headers: buildAuthHeaders(sessionToken) }),
+        fetch(`${getApiBase()}/api/asset-folders`, { headers: buildAuthHeaders(sessionToken) }),
       ]);
       if (resAssets.ok) assets = (await resAssets.json()) as AssetItem[];
       if (resFolders.ok) folders = (await resFolders.json()) as AssetFolder[];
