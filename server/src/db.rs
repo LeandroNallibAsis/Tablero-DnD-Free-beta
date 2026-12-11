@@ -17,6 +17,12 @@ use crate::{
     },
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DbWriteError {
+    ProtectedBuiltin,
+    NotFound,
+}
+
 pub struct LoadedScene {
     pub id: String,
     pub map_url: Option<String>,
@@ -856,9 +862,11 @@ impl Db {
         );
     }
 
-    pub fn delete_asset(&self, id: &str) {
+    pub fn delete_asset(&self, id: &str) -> bool {
         let conn = self.conn.lock().unwrap();
-        let _ = conn.execute("DELETE FROM assets WHERE id = ?1", params![id]);
+        conn.execute("DELETE FROM assets WHERE id = ?1", params![id])
+            .map(|n| n > 0)
+            .unwrap_or(false)
     }
 
     pub fn list_asset_folders(&self) -> Vec<AssetFolder> {
@@ -917,7 +925,7 @@ impl Db {
         }
     }
 
-    pub fn delete_asset_folder(&self, id: &str) {
+    pub fn delete_asset_folder(&self, id: &str) -> bool {
         let conn = self.conn.lock().unwrap();
         let name: Option<String> = conn
             .query_row(
@@ -933,7 +941,9 @@ impl Db {
                 params![fname],
             );
         }
-        let _ = conn.execute("DELETE FROM asset_folders WHERE id = ?1", params![id]);
+        conn.execute("DELETE FROM asset_folders WHERE id = ?1", params![id])
+            .map(|n| n > 0)
+            .unwrap_or(false)
     }
 
     pub fn save_grid(&self, scene_id: &str, grid: &GridConfig) {
@@ -1710,32 +1720,37 @@ impl Db {
         }
     }
 
-    pub fn toggle_manual(&self, id: &str, enabled: bool) {
+    pub fn toggle_manual(&self, id: &str, enabled: bool) -> bool {
         let conn = self.conn.lock().unwrap();
-        let _ = conn.execute(
+        conn.execute(
             "UPDATE manuals SET enabled = ?1 WHERE id = ?2",
             params![if enabled { 1 } else { 0 }, id],
-        );
+        )
+        .map(|n| n > 0)
+        .unwrap_or(false)
     }
 
-    pub fn delete_manual(&self, id: &str) -> bool {
+    pub fn delete_manual(&self, id: &str) -> Result<(), DbWriteError> {
         let conn = self.conn.lock().unwrap();
-        let is_builtin: i32 = conn
+        let is_builtin: Option<i32> = conn
             .query_row(
                 "SELECT is_builtin FROM manuals WHERE id = ?1",
                 params![id],
                 |r| r.get(0),
             )
-            .unwrap_or(1);
-        if is_builtin != 0 {
-            return false;
+            .optional()
+            .unwrap_or(None);
+        match is_builtin {
+            None => return Err(DbWriteError::NotFound),
+            Some(b) if b != 0 => return Err(DbWriteError::ProtectedBuiltin),
+            Some(_) => {}
         }
         let _ = conn.execute(
             "DELETE FROM compendium_entries WHERE manual_id = ?1",
             params![id],
         );
         let _ = conn.execute("DELETE FROM manuals WHERE id = ?1", params![id]);
-        true
+        Ok(())
     }
 
     pub fn import_manual(
@@ -1743,9 +1758,41 @@ impl Db {
         manual: &ManualInfo,
         entries: &[CompendiumEntry],
         monsters: &[MonsterTemplate],
-    ) {
-        let conn = self.conn.lock().unwrap();
-        let _ = conn.execute(
+    ) -> Result<(), DbWriteError> {
+        let mut conn = self.conn.lock().unwrap();
+        let manual_is_builtin: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM manuals WHERE id = ?1 AND is_builtin != 0)",
+                params![&manual.id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if manual_is_builtin {
+            return Err(DbWriteError::ProtectedBuiltin);
+        }
+        for entry in entries {
+            let trimmed_id = entry.id.trim();
+            if !trimmed_id.is_empty() {
+                let entry_is_builtin: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(
+                            SELECT 1 FROM compendium_entries e
+                            INNER JOIN manuals m ON m.id = e.manual_id
+                            WHERE e.id = ?1 AND m.is_builtin != 0
+                        )",
+                        params![trimmed_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false);
+                if entry_is_builtin {
+                    return Err(DbWriteError::ProtectedBuiltin);
+                }
+            }
+        }
+        let Ok(tx) = conn.transaction() else {
+            return Ok(());
+        };
+        let _ = tx.execute(
             "INSERT OR REPLACE INTO manuals (id, title, version, author, description, is_builtin, enabled)
              VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
             params![
@@ -1763,7 +1810,7 @@ impl Db {
             } else {
                 entry.id.clone()
             };
-            let _ = conn.execute(
+            let _ = tx.execute(
                 "INSERT OR REPLACE INTO compendium_entries (id, manual_id, category, name, data_json, mechanics_json)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
@@ -1778,12 +1825,14 @@ impl Db {
         }
         for monster in monsters {
             if let Ok(json) = serde_json::to_string(monster) {
-                let _ = conn.execute(
+                let _ = tx.execute(
                     "INSERT OR REPLACE INTO bestiary (id, data_json) VALUES (?1, ?2)",
                     params![&monster.id, json],
                 );
             }
         }
+        let _ = tx.commit();
+        Ok(())
     }
 
     pub fn list_compendium(&self, only_enabled: bool) -> Vec<CompendiumEntry> {
@@ -1818,8 +1867,32 @@ impl Db {
         }
     }
 
-    pub fn upsert_compendium_entry(&self, entry: &CompendiumEntry) {
+    pub fn upsert_compendium_entry(&self, entry: &CompendiumEntry) -> Result<(), DbWriteError> {
         let conn = self.conn.lock().unwrap();
+        let target_manual_builtin: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM manuals WHERE id = ?1 AND is_builtin != 0)",
+                params![&entry.manual_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if target_manual_builtin {
+            return Err(DbWriteError::ProtectedBuiltin);
+        }
+        let existing_entry_builtin: bool = conn
+            .query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM compendium_entries e
+                    INNER JOIN manuals m ON m.id = e.manual_id
+                    WHERE e.id = ?1 AND m.is_builtin != 0
+                )",
+                params![&entry.id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if existing_entry_builtin {
+            return Err(DbWriteError::ProtectedBuiltin);
+        }
         // Asegurar que exista un manual destino si es custom
         let exists: i64 = conn
             .query_row(
@@ -1847,11 +1920,28 @@ impl Db {
                 &entry.mechanics_json
             ],
         );
+        Ok(())
     }
 
-    pub fn delete_compendium_entry(&self, id: &str) {
+    pub fn delete_compendium_entry(&self, id: &str) -> Result<(), DbWriteError> {
         let conn = self.conn.lock().unwrap();
+        let info: Option<Option<i32>> = conn
+            .query_row(
+                "SELECT m.is_builtin FROM compendium_entries e
+                 LEFT JOIN manuals m ON m.id = e.manual_id
+                 WHERE e.id = ?1",
+                params![id],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        match info {
+            None => return Err(DbWriteError::NotFound),
+            Some(Some(b)) if b != 0 => return Err(DbWriteError::ProtectedBuiltin),
+            Some(_) => {}
+        }
         let _ = conn.execute("DELETE FROM compendium_entries WHERE id = ?1", params![id]);
+        Ok(())
     }
 
     fn list_scenes_inner(conn: &Connection, room_id: &str) -> Vec<SceneInfo> {
