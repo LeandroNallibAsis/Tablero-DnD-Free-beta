@@ -785,7 +785,22 @@ pub enum ClientMessage {
         is_gm: bool,
         #[serde(default)]
         gm_secret: Option<String>,
+        #[serde(default)]
+        session_token: Option<String>,
+        #[serde(default)]
+        invite_code: Option<String>,
     },
+    Authenticate {
+        #[serde(default)]
+        session_token: Option<String>,
+        #[serde(default)]
+        host_credential: Option<String>,
+        #[serde(default)]
+        invite_code: Option<String>,
+        #[serde(default)]
+        user_name: Option<String>,
+    },
+    Logout,
     Chat { sender: String, text: String },
     RollDice {
         sender: String,
@@ -1123,6 +1138,21 @@ pub enum ServerMessage {
         is_gm: bool,
         reason: Option<String>,
     },
+    AuthResult {
+        session_id: String,
+        room_id: String,
+        player_id: String,
+        user_name: String,
+        role: String,
+        is_gm: bool,
+        expires_at: i64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        session_token: Option<String>,
+    },
+    AuthError {
+        code: String,
+        message: String,
+    },
     CampaignUpdated {
         campaign: CampaignInfo,
     },
@@ -1283,4 +1313,62 @@ pub enum ServerMessage {
         y: f64,
         color: String,
     },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateCampaignResponse {
+    #[serde(flatten)]
+    pub campaign: CampaignInfo,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_credential: Option<String>,
+    pub session_token: String,
+    pub session_id: String,
+    pub player_id: String,
+    pub role: String,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuthSessionResponse {
+    pub session_id: String,
+    pub room_id: String,
+    pub player_id: String,
+    pub user_name: String,
+    pub role: String,
+    pub is_gm: bool,
+    pub created_at: i64,
+    pub expires_at: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InviteSummary {
+    pub id: String,
+    pub room_id: String,
+    pub created_by_player_id: String,
+    pub max_uses: u32,
+    pub uses_count: u32,
+    pub expires_at: i64,
+    pub created_at: i64,
+    pub revoked_at: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateInviteResponse {
+    pub invite: InviteSummary,
+    pub invite_code: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionSummary {
+    pub id: String,
+    pub room_id: String,
+    pub player_id: String,
+    pub player_name: String,
+    pub role: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub last_seen_at: i64,
+    pub revoked_at: Option<i64>,
 }

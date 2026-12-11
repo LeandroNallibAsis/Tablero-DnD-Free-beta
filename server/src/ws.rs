@@ -1,28 +1,116 @@
-use axum::{
+﻿use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
         Path, State,
     },
-    http::StatusCode,
+    http::{header::AUTHORIZATION, HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
 };
 use futures_util::{SinkExt, StreamExt};
 use rand::RngExt;
-use serde::Deserialize;
-use tokio::sync::mpsc;
+use serde::{Deserialize, Serialize};
+use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::{
+    auth::{
+        generate_host_credential, generate_invite_code, generate_session_token,
+        hash_host_credential, hash_token, now_unix_secs, sanitize_display_name, SessionIdentity,
+        SessionRole, DEFAULT_INVITE_TTL_SECS, DEFAULT_SESSION_TTL_SECS, MAX_INVITE_TTL_SECS,
+        MAX_INVITE_USES,
+    },
     dice::roll_expression,
     protocol::{
-        AssetFolder, AssetItem, AudioState, CampaignInfo, CharacterSheet, ClientMessage,
-        CompendiumEntry, DrawPoint, FogReveal, InventoryItem, ManualInfo, MapDrawing,
-        MonsterTemplate, PinnedTemplate, RoomUser, ServerMessage, Token, Wall,
+        AssetFolder, AssetItem, AudioState, AuthSessionResponse, CampaignInfo, CharacterSheet,
+        ClientMessage, CompendiumEntry, CreateCampaignResponse, CreateInviteResponse, DrawPoint,
+        FogReveal, InventoryItem, InviteSummary, ManualInfo, MapDrawing, MonsterTemplate,
+        PinnedTemplate, RoomUser, ServerMessage, SessionSummary, Token, Wall,
     },
-    state::AppState,
+    state::{AppState, Room, SessionControl},
 };
+
+#[derive(Serialize)]
+pub struct ApiErrorResponse {
+    pub error: String,
+    pub message: String,
+}
+
+fn api_error(status: StatusCode, code: &str, msg: impl Into<String>) -> (StatusCode, Json<ApiErrorResponse>) {
+    (
+        status,
+        Json(ApiErrorResponse {
+            error: code.to_string(),
+            message: msg.into(),
+        }),
+    )
+}
+
+fn extract_bearer_token(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(AUTHORIZATION)?.to_str().ok()?.trim();
+    let token = raw.strip_prefix("Bearer ")?.trim();
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
+    }
+}
+
+fn require_bearer_session(
+    headers: &HeaderMap,
+    state: &AppState,
+    expected_room: Option<&str>,
+) -> Result<SessionIdentity, (StatusCode, Json<ApiErrorResponse>)> {
+    let Some(token) = extract_bearer_token(headers) else {
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "unauthorized",
+            "Se requiere un token de sesión válido.",
+        ));
+    };
+    let token_hash = hash_token(&token);
+    state
+        .db
+        .validate_session_token(&token_hash, expected_room)
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_session",
+                "Sesión inválida, expirada o revocada.",
+            )
+        })
+}
+
+fn require_dm_session(
+    headers: &HeaderMap,
+    state: &AppState,
+    room_id: &str,
+) -> Result<SessionIdentity, (StatusCode, Json<ApiErrorResponse>)> {
+    let identity = require_bearer_session(headers, state, Some(room_id))?;
+    if !identity.role.is_dm() {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Solo el Director de Juego (DM) de esta sala puede realizar esta operación.",
+        ));
+    }
+    Ok(identity)
+}
+
+fn to_auth_session_response(identity: &SessionIdentity, token: Option<String>) -> AuthSessionResponse {
+    AuthSessionResponse {
+        session_id: identity.session_id.clone(),
+        room_id: identity.room_id.clone(),
+        player_id: identity.player_id.clone(),
+        user_name: identity.player_name.clone(),
+        role: identity.role.as_str().to_string(),
+        is_gm: identity.role.is_dm(),
+        created_at: identity.created_at,
+        expires_at: identity.expires_at,
+        session_token: token,
+    }
+}
 
 #[derive(Deserialize)]
 pub struct CreateCampaignRequest {
@@ -33,6 +121,40 @@ pub struct CreateCampaignRequest {
     pub gm_secret: String,
     #[serde(default)]
     pub room_id: Option<String>,
+    #[serde(default)]
+    pub host_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct DmLoginRequest {
+    pub room_id: String,
+    pub host_credential: String,
+    #[serde(default)]
+    pub user_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct JoinInviteRequest {
+    pub room_id: String,
+    pub invite_code: String,
+    #[serde(default)]
+    pub user_name: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub struct CreateInviteRequest {
+    #[serde(default = "default_invite_max_uses")]
+    pub max_uses: u32,
+    #[serde(default = "default_invite_ttl")]
+    pub ttl_secs: i64,
+}
+
+fn default_invite_max_uses() -> u32 {
+    5
+}
+
+fn default_invite_ttl() -> i64 {
+    DEFAULT_INVITE_TTL_SECS
 }
 
 pub async fn list_campaigns_handler(State(state): State<AppState>) -> Json<Vec<CampaignInfo>> {
@@ -42,7 +164,7 @@ pub async fn list_campaigns_handler(State(state): State<AppState>) -> Json<Vec<C
 pub async fn create_campaign_handler(
     State(state): State<AppState>,
     Json(payload): Json<CreateCampaignRequest>,
-) -> (StatusCode, Json<CampaignInfo>) {
+) -> Result<(StatusCode, Json<CreateCampaignResponse>), (StatusCode, Json<ApiErrorResponse>)> {
     let raw_id = payload
         .room_id
         .unwrap_or_default()
@@ -74,13 +196,274 @@ pub async fn create_campaign_handler(
     } else {
         payload.name.trim().to_string()
     };
-    let _ = state
+
+    let provided_secret = payload.gm_secret.trim().to_string();
+    let (raw_secret, generated_secret) = if provided_secret.is_empty() {
+        let generated = generate_host_credential()
+            .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "entropy_error", e))?;
+        (generated.clone(), Some(generated))
+    } else {
+        (provided_secret, None)
+    };
+
+    let cred_hash = hash_host_credential(&raw_secret)
+        .map_err(|e| api_error(StatusCode::BAD_REQUEST, "invalid_credential", e))?;
+
+    if let Err(err) = state
         .db
-        .create_campaign(&id, &name, payload.description.trim(), &payload.gm_secret);
+        .create_campaign(&id, &name, payload.description.trim(), &cred_hash)
+    {
+        return Err(api_error(StatusCode::CONFLICT, "room_exists", err));
+    }
+
     // Pre-crear la sala/escena inicial para que tenga al menos 1 escena
     let _ = state.get_or_create_room(&id).await;
     let info = state.db.get_campaign(&id);
-    (StatusCode::CREATED, Json(info))
+
+    let session_token = generate_session_token()
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "entropy_error", e))?;
+    let host_name = sanitize_display_name(payload.host_name.as_deref(), "DM");
+    let identity = state
+        .db
+        .create_player_and_session(
+            &id,
+            &host_name,
+            SessionRole::Dm,
+            &hash_token(&session_token),
+            DEFAULT_SESSION_TTL_SECS,
+        )
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "session_error", e))?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateCampaignResponse {
+            campaign: info,
+            host_credential: generated_secret,
+            session_token,
+            session_id: identity.session_id,
+            player_id: identity.player_id,
+            role: identity.role.as_str().to_string(),
+            expires_at: identity.expires_at,
+        }),
+    ))
+}
+
+pub async fn dm_login_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<DmLoginRequest>,
+) -> Result<Json<AuthSessionResponse>, (StatusCode, Json<ApiErrorResponse>)> {
+    let room_id = payload.room_id.trim();
+    if room_id.is_empty() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_room",
+            "Debes indicar una sala válida.",
+        ));
+    }
+    let limiter_key = format!("dm:{}", room_id);
+    if state.auth_limiter.is_limited(&limiter_key) {
+        return Err(api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Demasiados intentos fallidos. Espera un momento antes de volver a intentar.",
+        ));
+    }
+
+    let valid = state.db.room_exists(room_id)
+        && state
+            .db
+            .verify_host_credential(room_id, Some(&payload.host_credential));
+    if !valid {
+        state.auth_limiter.record_failure(&limiter_key);
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_credentials",
+            "Credenciales inválidas o sala no disponible.",
+        ));
+    }
+
+    state.auth_limiter.reset(&limiter_key);
+    let session_token = generate_session_token()
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "entropy_error", e))?;
+    let display_name = sanitize_display_name(payload.user_name.as_deref(), "DM");
+    let identity = state
+        .db
+        .create_player_and_session(
+            room_id,
+            &display_name,
+            SessionRole::Dm,
+            &hash_token(&session_token),
+            DEFAULT_SESSION_TTL_SECS,
+        )
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "session_error", e))?;
+
+    Ok(Json(to_auth_session_response(&identity, Some(session_token))))
+}
+
+pub async fn join_invite_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<JoinInviteRequest>,
+) -> Result<Json<AuthSessionResponse>, (StatusCode, Json<ApiErrorResponse>)> {
+    let room_id = payload.room_id.trim();
+    let code = payload.invite_code.trim();
+    if room_id.is_empty() || code.is_empty() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Debes indicar sala y código de invitación.",
+        ));
+    }
+    let limiter_key = format!("inv:{}", room_id);
+    if state.auth_limiter.is_limited(&limiter_key) {
+        return Err(api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Demasiados intentos fallidos. Espera un momento antes de volver a intentar.",
+        ));
+    }
+    if !state.db.room_exists(room_id) {
+        state.auth_limiter.record_failure(&limiter_key);
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid_invite",
+            "Invitación inválida o expirada.",
+        ));
+    }
+
+    let session_token = generate_session_token()
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "entropy_error", e))?;
+    let display_name = sanitize_display_name(payload.user_name.as_deref(), "Aventurero");
+    let identity = match state.db.consume_invite_and_create_session(
+        room_id,
+        &hash_token(code),
+        &display_name,
+        &hash_token(&session_token),
+        DEFAULT_SESSION_TTL_SECS,
+    ) {
+        Ok(id) => id,
+        Err(_) => {
+            state.auth_limiter.record_failure(&limiter_key);
+            return Err(api_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid_invite",
+                "Invitación inválida o expirada.",
+            ));
+        }
+    };
+
+    state.auth_limiter.reset(&limiter_key);
+    Ok(Json(to_auth_session_response(&identity, Some(session_token))))
+}
+
+pub async fn get_session_handler(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+) -> Result<Json<AuthSessionResponse>, (StatusCode, Json<ApiErrorResponse>)> {
+    let identity = require_bearer_session(&headers, &state, None)?;
+    Ok(Json(to_auth_session_response(&identity, None)))
+}
+
+pub async fn logout_handler(
+    headers: HeaderMap,
+    State(state): State<AppState>,
+) -> StatusCode {
+    if let Some(token) = extract_bearer_token(&headers) {
+        if let Some(session_id) = state.db.revoke_session_by_token_hash(&hash_token(&token)) {
+            state
+                .notify_session_control(&session_id, SessionControl::Logout)
+                .await;
+        }
+    }
+    StatusCode::NO_CONTENT
+}
+
+pub async fn create_invite_handler(
+    Path(room_id): Path<String>,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+    Json(payload): Json<CreateInviteRequest>,
+) -> Result<(StatusCode, Json<CreateInviteResponse>), (StatusCode, Json<ApiErrorResponse>)> {
+    let identity = require_dm_session(&headers, &state, &room_id)?;
+    let invite_code = generate_invite_code()
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "entropy_error", e))?;
+    let max_uses = payload.max_uses.clamp(1, MAX_INVITE_USES);
+    let ttl_secs = payload.ttl_secs.clamp(60, MAX_INVITE_TTL_SECS);
+    let invite = state
+        .db
+        .create_invite(
+            &room_id,
+            &identity.player_id,
+            &hash_token(&invite_code),
+            max_uses,
+            ttl_secs,
+        )
+        .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "invite_error", e))?;
+
+    Ok((
+        StatusCode::CREATED,
+        Json(CreateInviteResponse {
+            invite,
+            invite_code,
+        }),
+    ))
+}
+
+pub async fn list_invites_handler(
+    Path(room_id): Path<String>,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<InviteSummary>>, (StatusCode, Json<ApiErrorResponse>)> {
+    let _ = require_dm_session(&headers, &state, &room_id)?;
+    Ok(Json(state.db.list_room_invites(&room_id)))
+}
+
+pub async fn revoke_invite_handler(
+    Path((room_id, invite_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+) -> Result<StatusCode, (StatusCode, Json<ApiErrorResponse>)> {
+    let _ = require_dm_session(&headers, &state, &room_id)?;
+    if state.db.revoke_invite(&room_id, &invite_id) {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(api_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Invitación no encontrada.",
+        ))
+    }
+}
+
+pub async fn list_sessions_handler(
+    Path(room_id): Path<String>,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<SessionSummary>>, (StatusCode, Json<ApiErrorResponse>)> {
+    let _ = require_dm_session(&headers, &state, &room_id)?;
+    Ok(Json(state.db.list_room_sessions(&room_id)))
+}
+
+pub async fn revoke_session_handler(
+    Path((room_id, session_id)): Path<(String, String)>,
+    headers: HeaderMap,
+    State(state): State<AppState>,
+) -> Result<StatusCode, (StatusCode, Json<ApiErrorResponse>)> {
+    let _ = require_dm_session(&headers, &state, &room_id)?;
+    if state.db.revoke_session_by_id(&room_id, &session_id) {
+        state
+            .notify_session_control(
+                &session_id,
+                SessionControl::Revoked("Tu sesión fue revocada por el DM.".to_string()),
+            )
+            .await;
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(api_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Sesión no encontrada.",
+        ))
+    }
 }
 
 pub async fn delete_campaign_handler(
@@ -299,14 +682,34 @@ pub async fn ws_handler(
     ws.on_upgrade(move |socket| handle_socket(socket, room_id, state))
 }
 
-async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
-    let user_id = Uuid::new_v4().to_string();
-    let room = state.get_or_create_room(&room_id).await;
-    let mut rx_room = room.tx.subscribe();
+async fn recv_room_msg(rx: &mut Option<broadcast::Receiver<String>>) -> Option<String> {
+    match rx {
+        Some(r) => loop {
+            match r.recv().await {
+                Ok(msg) => return Some(msg),
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        },
+        None => std::future::pending().await,
+    }
+}
 
-    let (mut ws_sender, mut ws_receiver) = socket.split();
-    let (tx_direct, mut rx_direct) = mpsc::unbounded_channel::<String>();
+fn send_auth_error(tx_direct: &mpsc::UnboundedSender<String>, code: &str, message: &str) {
+    if let Ok(json) = serde_json::to_string(&ServerMessage::AuthError {
+        code: code.to_string(),
+        message: message.to_string(),
+    }) {
+        let _ = tx_direct.send(json);
+    }
+}
 
+async fn build_welcome_snapshot(
+    room: &Room,
+    player_id: &str,
+    is_gm: bool,
+    state: &AppState,
+) -> ServerMessage {
     let initial_tokens = {
         let tokens = room.tokens.read().await;
         tokens.values().cloned().collect()
@@ -330,21 +733,21 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
     let scenes_snapshot = room.scenes.read().await.clone();
     let active_scene_id = room.active_scene_id.read().await.clone();
     let bestiary_snapshot = state.db.list_bestiary();
-    let campaign_snapshot = state.db.get_campaign(&room_id);
+    let campaign_snapshot = state.db.get_campaign(&room.id);
     let users_snapshot: Vec<RoomUser> = {
         let users = room.users.read().await;
         users.values().cloned().collect()
     };
     let visible_handouts: Vec<_> = state
         .db
-        .list_handouts(&room_id)
+        .list_handouts(&room.id)
         .into_iter()
-        .filter(|h| h.visible_to_players)
+        .filter(|h| is_gm || h.visible_to_players)
         .collect();
 
-    let welcome = ServerMessage::Welcome {
-        user_id: user_id.clone(),
-        room_id: room_id.clone(),
+    ServerMessage::Welcome {
+        user_id: player_id.to_string(),
+        room_id: room.id.clone(),
         tokens: initial_tokens,
         map_url: initial_map,
         grid: grid_snapshot,
@@ -371,135 +774,414 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
         campaign: campaign_snapshot,
         users: users_snapshot,
         handouts: visible_handouts,
-    };
-    if let Ok(json) = serde_json::to_string(&welcome) {
-        let _ = tx_direct.send(json);
     }
+}
 
-    info!("Usuario {} conectado a la sala '{}'", user_id, room_id);
+async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
+    let conn_id = state.allocate_conn_id();
+    let (mut ws_sender, mut ws_receiver) = socket.split();
+    let (tx_direct, mut rx_direct) = mpsc::unbounded_channel::<String>();
+    let (tx_ctrl, mut rx_ctrl) = mpsc::unbounded_channel::<SessionControl>();
 
-    let mut send_task = tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                Some(msg) = rx_direct.recv() => {
-                    if ws_sender.send(Message::Text(msg.into())).await.is_err() {
-                        break;
-                    }
+    let mut auth_identity: Option<SessionIdentity> = None;
+    let mut room_opt: Option<Room> = None;
+    let mut rx_room: Option<broadcast::Receiver<String>> = None;
+
+    info!(
+        "Conexión WebSocket entrante en sala '{}' (conn={})",
+        room_id, conn_id
+    );
+
+    loop {
+        tokio::select! {
+            biased;
+            Some(ctrl) = rx_ctrl.recv() => {
+                let (code, message) = match ctrl {
+                    SessionControl::Revoked(msg) => ("session_revoked", msg),
+                    SessionControl::Replaced => (
+                        "session_replaced",
+                        "Tu sesión se abrió en otra conexión.".to_string(),
+                    ),
+                    SessionControl::Logout => ("logged_out", "Sesión cerrada.".to_string()),
+                };
+                if let Ok(json) = serde_json::to_string(&ServerMessage::AuthError {
+                    code: code.to_string(),
+                    message,
+                }) {
+                    let _ = ws_sender.send(Message::Text(json.into())).await;
+                    let _ = ws_sender.close().await;
                 }
-                Ok(msg) = rx_room.recv() => {
-                    if ws_sender.send(Message::Text(msg.into())).await.is_err() {
-                        break;
-                    }
-                }
-                else => break,
+                break;
             }
-        }
-    });
-
-    let room_clone = room.clone();
-    let state_clone = state.clone();
-    let user_id_clone = user_id.clone();
-    let tx_direct_clone = tx_direct.clone();
-
-    let mut recv_task = tokio::spawn(async move {
-        while let Some(Ok(msg)) = ws_receiver.next().await {
-            let Message::Text(text) = msg else {
-                if matches!(msg, Message::Close(_)) {
+            Some(msg) = rx_direct.recv() => {
+                if ws_sender.send(Message::Text(msg.into())).await.is_err() {
                     break;
                 }
-                continue;
-            };
+            }
+            Some(msg) = recv_room_msg(&mut rx_room) => {
+                if ws_sender.send(Message::Text(msg.into())).await.is_err() {
+                    break;
+                }
+            }
+            maybe_ws = ws_receiver.next() => {
+                let Some(Ok(msg)) = maybe_ws else {
+                    break;
+                };
+                let Message::Text(text) = msg else {
+                    if matches!(msg, Message::Close(_)) {
+                        break;
+                    }
+                    continue;
+                };
 
-            match serde_json::from_str::<ClientMessage>(&text) {
-                Ok(ClientMessage::Ping { timestamp }) => {
+                let parsed = match serde_json::from_str::<ClientMessage>(&text) {
+                    Ok(m) => m,
+                    Err(err) => {
+                        warn!("Mensaje inválido en conn {}: {}", conn_id, err);
+                        continue;
+                    }
+                };
+
+                if let ClientMessage::Ping { timestamp } = parsed {
                     if let Ok(pong) = serde_json::to_string(&ServerMessage::Pong { timestamp }) {
-                        let _ = tx_direct_clone.send(pong);
+                        let _ = tx_direct.send(pong);
                     }
+                    continue;
                 }
-                Ok(ClientMessage::Join {
-                    user_name,
-                    is_gm,
-                    gm_secret,
-                }) => {
-                    let allowed_gm = if is_gm {
-                        state_clone
+
+                if matches!(parsed, ClientMessage::Logout) {
+                    if let Some(ref identity) = auth_identity {
+                        state
                             .db
-                            .verify_gm_secret(&room_clone.id, gm_secret.as_deref())
-                    } else {
-                        false
-                    };
-                    let reason = if is_gm && !allowed_gm {
-                        Some("PIN de DM incorrecto. Conectado como Jugador.".to_string())
-                    } else {
-                        None
-                    };
-                    if let Ok(json) = serde_json::to_string(&ServerMessage::JoinResult {
-                        is_gm: allowed_gm,
-                        reason,
+                            .revoke_session_by_id(&identity.room_id, &identity.session_id);
+                        state
+                            .unregister_active_session(&identity.session_id, conn_id)
+                            .await;
+                    }
+                    if let Ok(json) = serde_json::to_string(&ServerMessage::AuthError {
+                        code: "logged_out".to_string(),
+                        message: "Sesión cerrada.".to_string(),
                     }) {
-                        let _ = tx_direct_clone.send(json);
+                        let _ = ws_sender.send(Message::Text(json.into())).await;
+                        let _ = ws_sender.close().await;
                     }
-
-                    let all_handouts = state_clone.db.list_handouts(&room_clone.id);
-                    let handouts_for_user = if allowed_gm {
-                        all_handouts
-                    } else {
-                        all_handouts
-                            .into_iter()
-                            .filter(|h| h.visible_to_players)
-                            .collect()
-                    };
-                    if let Ok(json) = serde_json::to_string(&ServerMessage::HandoutsUpdated {
-                        handouts: handouts_for_user,
-                    }) {
-                        let _ = tx_direct_clone.send(json);
-                    }
-
-                    let users_list: Vec<RoomUser> = {
-                        let mut users = room_clone.users.write().await;
-                        users.insert(
-                            user_id_clone.clone(),
-                            RoomUser {
-                                user_id: user_id_clone.clone(),
-                                user_name: user_name.clone(),
-                                is_gm: allowed_gm,
-                            },
-                        );
-                        users.values().cloned().collect()
-                    };
-
-                    let event = ServerMessage::UserJoined {
-                        user_id: user_id_clone.clone(),
-                        user_name,
-                    };
-                    if let Ok(json) = serde_json::to_string(&event) {
-                        let _ = room_clone.tx.send(json);
-                    }
-                    if let Ok(json) =
-                        serde_json::to_string(&ServerMessage::UsersUpdated { users: users_list })
-                    {
-                        let _ = room_clone.tx.send(json);
-                    }
+                    break;
                 }
-                Ok(ClientMessage::Chat { sender, text }) => {
-                    let trimmed = text.trim();
-                    if let Some((formula, secret)) = parse_chat_roll_command(trimmed) {
-                        handle_dice_roll(&sender, formula, secret, &room_clone, &tx_direct_clone);
-                    } else {
-                        let event = ServerMessage::Chat { sender, text };
-                        if let Ok(json) = serde_json::to_string(&event) {
-                            let _ = room_clone.tx.send(json);
+
+                let auth_attempt = match &parsed {
+                    ClientMessage::Authenticate {
+                        session_token,
+                        host_credential,
+                        invite_code,
+                        user_name,
+                    } => Some((
+                        session_token.clone(),
+                        host_credential.clone(),
+                        invite_code.clone(),
+                        user_name.clone(),
+                    )),
+                    ClientMessage::Join {
+                        user_name,
+                        is_gm: _,
+                        gm_secret,
+                        session_token,
+                        invite_code,
+                    } => Some((
+                        session_token.clone(),
+                        gm_secret.clone(),
+                        invite_code.clone(),
+                        Some(user_name.clone()),
+                    )),
+                    _ => None,
+                };
+
+                if let Some((session_token, host_credential, invite_code, user_name)) = auth_attempt {
+                    if auth_identity.is_some() {
+                        send_auth_error(
+                            &tx_direct,
+                            "already_authenticated",
+                            "La conexión ya está autenticada.",
+                        );
+                        continue;
+                    }
+
+                    let auth_res: Result<(SessionIdentity, Option<String>), (&str, String)> = async {
+                        if let Some(tok) = session_token
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let identity = state
+                                .db
+                                .validate_session_token(&hash_token(tok), Some(&room_id))
+                                .ok_or((
+                                    "invalid_session",
+                                    "Sesión inválida, expirada o perteneciente a otra sala."
+                                        .to_string(),
+                                ))?;
+                            return Ok((identity, None));
+                        }
+
+                        if let Some(code) = invite_code
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let key = format!("ws_inv:{}", room_id);
+                            if state.auth_limiter.is_limited(&key) {
+                                return Err((
+                                    "rate_limited",
+                                    "Demasiados intentos fallidos. Espera un momento.".to_string(),
+                                ));
+                            }
+                            if !state.db.room_exists(&room_id) {
+                                state.auth_limiter.record_failure(&key);
+                                return Err((
+                                    "invalid_invite",
+                                    "Invitación inválida o expirada.".to_string(),
+                                ));
+                            }
+                            let new_token = generate_session_token().map_err(|_| {
+                                ("internal_error", "No se pudo emitir la sesión.".to_string())
+                            })?;
+                            let display_name =
+                                sanitize_display_name(user_name.as_deref(), "Aventurero");
+                            match state.db.consume_invite_and_create_session(
+                                &room_id,
+                                &hash_token(code),
+                                &display_name,
+                                &hash_token(&new_token),
+                                DEFAULT_SESSION_TTL_SECS,
+                            ) {
+                                Ok(identity) => {
+                                    state.auth_limiter.reset(&key);
+                                    return Ok((identity, Some(new_token)));
+                                }
+                                Err(_) => {
+                                    state.auth_limiter.record_failure(&key);
+                                    return Err((
+                                        "invalid_invite",
+                                        "Invitación inválida o expirada.".to_string(),
+                                    ));
+                                }
+                            }
+                        }
+
+                        if let Some(cred) = host_credential
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let key = format!("ws_dm:{}", room_id);
+                            if state.auth_limiter.is_limited(&key) {
+                                return Err((
+                                    "rate_limited",
+                                    "Demasiados intentos fallidos. Espera un momento.".to_string(),
+                                ));
+                            }
+                            let ok = state.db.room_exists(&room_id)
+                                && state.db.verify_host_credential(&room_id, Some(cred));
+                            if !ok {
+                                state.auth_limiter.record_failure(&key);
+                                return Err((
+                                    "invalid_credentials",
+                                    "Credencial de anfitrión inválida o sala no disponible."
+                                        .to_string(),
+                                ));
+                            }
+                            state.auth_limiter.reset(&key);
+                            let new_token = generate_session_token().map_err(|_| {
+                                ("internal_error", "No se pudo emitir la sesión.".to_string())
+                            })?;
+                            let display_name = sanitize_display_name(user_name.as_deref(), "DM");
+                            let identity = state
+                                .db
+                                .create_player_and_session(
+                                    &room_id,
+                                    &display_name,
+                                    SessionRole::Dm,
+                                    &hash_token(&new_token),
+                                    DEFAULT_SESSION_TTL_SECS,
+                                )
+                                .map_err(|_| {
+                                    ("internal_error", "No se pudo crear la sesión.".to_string())
+                                })?;
+                            return Ok((identity, Some(new_token)));
+                        }
+
+                        Err((
+                            "auth_required",
+                            "Se requiere una sesión válida, código de invitación o credencial de DM."
+                                .to_string(),
+                        ))
+                    }
+                    .await;
+
+                    match auth_res {
+                        Ok((identity, issued_token)) => {
+                            let Some(room) = state.get_existing_room(&room_id).await else {
+                                send_auth_error(
+                                    &tx_direct,
+                                    "room_not_found",
+                                    "La sala solicitada no está disponible.",
+                                );
+                                continue;
+                            };
+
+                            state
+                                .register_active_session(&identity.session_id, conn_id, tx_ctrl.clone())
+                                .await;
+                            rx_room = Some(room.tx.subscribe());
+
+                            let is_gm = identity.role.is_dm();
+                            if let Ok(json) = serde_json::to_string(&ServerMessage::AuthResult {
+                                session_id: identity.session_id.clone(),
+                                room_id: identity.room_id.clone(),
+                                player_id: identity.player_id.clone(),
+                                user_name: identity.player_name.clone(),
+                                role: identity.role.as_str().to_string(),
+                                is_gm,
+                                expires_at: identity.expires_at,
+                                session_token: issued_token,
+                            }) {
+                                let _ = tx_direct.send(json);
+                            }
+
+                            let welcome =
+                                build_welcome_snapshot(&room, &identity.player_id, is_gm, &state)
+                                    .await;
+                            if let Ok(json) = serde_json::to_string(&welcome) {
+                                let _ = tx_direct.send(json);
+                            }
+
+                            if let Ok(json) = serde_json::to_string(&ServerMessage::JoinResult {
+                                is_gm,
+                                reason: None,
+                            }) {
+                                let _ = tx_direct.send(json);
+                            }
+
+                            let all_handouts = state.db.list_handouts(&room.id);
+                            let handouts_for_user = if is_gm {
+                                all_handouts
+                            } else {
+                                all_handouts
+                                    .into_iter()
+                                    .filter(|h| h.visible_to_players)
+                                    .collect()
+                            };
+                            if let Ok(json) = serde_json::to_string(&ServerMessage::HandoutsUpdated {
+                                handouts: handouts_for_user,
+                            }) {
+                                let _ = tx_direct.send(json);
+                            }
+
+                            let users_list: Vec<RoomUser> = {
+                                let mut users = room.users.write().await;
+                                users.insert(
+                                    identity.player_id.clone(),
+                                    RoomUser {
+                                        user_id: identity.player_id.clone(),
+                                        user_name: identity.player_name.clone(),
+                                        is_gm,
+                                    },
+                                );
+                                users.values().cloned().collect()
+                            };
+
+                            if let Ok(json) = serde_json::to_string(&ServerMessage::UserJoined {
+                                user_id: identity.player_id.clone(),
+                                user_name: identity.player_name.clone(),
+                            }) {
+                                let _ = room.tx.send(json);
+                            }
+                            if let Ok(json) = serde_json::to_string(&ServerMessage::UsersUpdated {
+                                users: users_list,
+                            }) {
+                                let _ = room.tx.send(json);
+                            }
+
+                            info!(
+                                "Sesión '{}' autenticada en sala '{}' con rol '{}'",
+                                identity.session_id,
+                                identity.room_id,
+                                identity.role.as_str()
+                            );
+                            auth_identity = Some(identity);
+                            room_opt = Some(room);
+                        }
+                        Err((code, reason)) => {
+                            send_auth_error(&tx_direct, code, &reason);
+                            if let Ok(json) = serde_json::to_string(&ServerMessage::JoinResult {
+                                is_gm: false,
+                                reason: Some(reason),
+                            }) {
+                                let _ = tx_direct.send(json);
+                            }
                         }
                     }
+                    continue;
                 }
-                Ok(ClientMessage::RollDice {
-                    sender,
-                    formula,
-                    secret,
-                }) => {
-                    handle_dice_roll(&sender, &formula, secret, &room_clone, &tx_direct_clone);
+
+                let Some(ref identity) = auth_identity else {
+                    send_auth_error(
+                        &tx_direct,
+                        "unauthenticated",
+                        "Debes autenticarte antes de ejecutar acciones en la sala.",
+                    );
+                    continue;
+                };
+
+                if now_unix_secs() >= identity.expires_at
+                    || !state.db.is_session_active(&identity.session_id)
+                {
+                    if let Ok(json) = serde_json::to_string(&ServerMessage::AuthError {
+                        code: "session_expired".to_string(),
+                        message: "Tu sesión expiró o fue revocada.".to_string(),
+                    }) {
+                        let _ = ws_sender.send(Message::Text(json.into())).await;
+                        let _ = ws_sender.close().await;
+                    }
+                    break;
                 }
-                Ok(ClientMessage::MoveToken { id, x, y }) => {
+
+                let room_clone = room_opt
+                    .as_ref()
+                    .expect("room debe estar presente tras autenticar");
+                let state_clone = &state;
+                let tx_direct_clone = &tx_direct;
+
+                match parsed {
+                    ClientMessage::Ping { .. }
+                    | ClientMessage::Join { .. }
+                    | ClientMessage::Authenticate { .. }
+                    | ClientMessage::Logout => {}
+                    ClientMessage::Chat { sender: _, text } => {
+                        let sender = identity.player_name.clone();
+                        let trimmed = text.trim();
+                        if let Some((formula, secret)) = parse_chat_roll_command(trimmed) {
+                            handle_dice_roll(&sender, formula, secret, room_clone, tx_direct_clone);
+                        } else {
+                            let event = ServerMessage::Chat { sender, text };
+                            if let Ok(json) = serde_json::to_string(&event) {
+                                let _ = room_clone.tx.send(json);
+                            }
+                        }
+                    }
+                    ClientMessage::RollDice {
+                        sender: _,
+                        formula,
+                        secret,
+                    } => {
+                        handle_dice_roll(
+                            &identity.player_name,
+                            &formula,
+                            secret,
+                            room_clone,
+                            tx_direct_clone,
+                        );
+                    }
+                ClientMessage::MoveToken { id, x, y } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let (updated, trail) = {
                         let mut tokens = room_clone.tokens.write().await;
@@ -532,7 +1214,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::MoveTokens { moves }) => {
+                ClientMessage::MoveTokens { moves } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let mut to_save: Vec<Token> = Vec::new();
                     {
@@ -561,7 +1243,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::DuplicateToken { id }) => {
+                ClientMessage::DuplicateToken { id } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let gs = room_clone.grid.read().await.size.max(20.0);
                     let duplicated = {
@@ -606,14 +1288,14 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         }
                     }
                 }
-                Ok(ClientMessage::FocusCamera { x, y, zoom }) => {
+                ClientMessage::FocusCamera { x, y, zoom } => {
                     if let Ok(json) =
                         serde_json::to_string(&ServerMessage::CameraFocused { x, y, zoom })
                     {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::SetAmbientLight { ambient }) => {
+                ClientMessage::SetAmbientLight { ambient } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     {
                         let mut a = room_clone.ambient_light.write().await;
@@ -626,11 +1308,11 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::ImportUvtt {
+                ClientMessage::ImportUvtt {
                     map_url,
                     grid,
                     walls,
-                }) => {
+                } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     {
                         let mut m = room_clone.map_url.write().await;
@@ -662,11 +1344,11 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::AwardXp {
+                ClientMessage::AwardXp {
                     token_ids,
                     xp_each,
                     reason,
-                }) => {
+                } => {
                     if xp_each > 0 && !token_ids.is_empty() {
                         let scene_id = room_clone.active_scene_id.read().await.clone();
                         let mut updated_list: Vec<Token> = Vec::new();
@@ -726,7 +1408,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         }
                     }
                 }
-                Ok(ClientMessage::AddToken {
+                ClientMessage::AddToken {
                     label,
                     color,
                     size,
@@ -747,7 +1429,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     display_3d,
                     model_id,
                     sheet,
-                }) => {
+                } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let resolved_team = team.unwrap_or_else(|| {
                         if layer == "rivals" || layer == "gm" {
@@ -799,7 +1481,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::UpdateToken {
+                ClientMessage::UpdateToken {
                     id,
                     label,
                     color,
@@ -827,7 +1509,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     vision_angle,
                     timed_effects,
                     sheet,
-                }) => {
+                } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let updated = {
                         let mut tokens = room_clone.tokens.write().await;
@@ -923,11 +1605,11 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         }
                     }
                 }
-                Ok(ClientMessage::SetLayerState {
+                ClientMessage::SetLayerState {
                     layer,
                     hidden,
                     locked,
-                }) => {
+                } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let snapshot = {
                         let mut ls = room_clone.layers_state.write().await;
@@ -944,7 +1626,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::SetCameraLock { locked }) => {
+                ClientMessage::SetCameraLock { locked } => {
                     {
                         let mut cl = room_clone.camera_locked.write().await;
                         *cl = locked;
@@ -955,7 +1637,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::SetSpawnZone { spawn_zone }) => {
+                ClientMessage::SetSpawnZone { spawn_zone } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     {
                         let mut sz = room_clone.spawn_zone.write().await;
@@ -968,7 +1650,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::GroupHpAdjust { token_ids, delta }) => {
+                ClientMessage::GroupHpAdjust { token_ids, delta } => {
                     if delta != 0 && !token_ids.is_empty() {
                         let scene_id = room_clone.active_scene_id.read().await.clone();
                         let updated_list: Vec<Token> = {
@@ -1019,7 +1701,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         }
                     }
                 }
-                Ok(ClientMessage::GroupRest { kind, token_ids }) => {
+                ClientMessage::GroupRest { kind, token_ids } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let is_long = kind == "long";
                     let updated_list: Vec<Token> = {
@@ -1101,7 +1783,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         }
                     }
                 }
-                Ok(ClientMessage::RemoveToken { id }) => {
+                ClientMessage::RemoveToken { id } => {
                     let removed = {
                         let mut tokens = room_clone.tokens.write().await;
                         tokens.remove(&id).is_some()
@@ -1127,7 +1809,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         }
                     }
                 }
-                Ok(ClientMessage::NextTurn) => {
+                ClientMessage::NextTurn => {
                     let ordered: Vec<String> = {
                         let tokens = room_clone.tokens.read().await;
                         let mut list: Vec<&Token> = tokens
@@ -1252,7 +1934,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         }
                     }
                 }
-                Ok(ClientMessage::ResetCombat) => {
+                ClientMessage::ResetCombat => {
                     let mut combat = room_clone.combat.write().await;
                     combat.round = 1;
                     combat.active_turn_id = None;
@@ -1264,7 +1946,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::SetMap { url }) => {
+                ClientMessage::SetMap { url } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     {
                         let mut map_url = room_clone.map_url.write().await;
@@ -1276,7 +1958,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::SetGrid { mut grid }) => {
+                ClientMessage::SetGrid { mut grid } => {
                     grid.size = grid.size.clamp(20.0, 150.0);
                     grid.alpha = grid.alpha.clamp(0.0, 1.0);
                     grid.map_cols = grid.map_cols.clamp(0.0, 500.0).round();
@@ -1291,10 +1973,10 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::SetFog {
+                ClientMessage::SetFog {
                     enabled,
                     explorer_mode,
-                }) => {
+                } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let snapshot = {
                         let mut fog = room_clone.fog.write().await;
@@ -1317,7 +1999,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::RevealFog { x, y, r }) => {
+                ClientMessage::RevealFog { x, y, r } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let snapshot = {
                         let mut fog = room_clone.fog.write().await;
@@ -1339,7 +2021,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::ResetFog) => {
+                ClientMessage::ResetFog => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let snapshot = {
                         let mut fog = room_clone.fog.write().await;
@@ -1361,13 +2043,13 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::AddWall {
+                ClientMessage::AddWall {
                     x1,
                     y1,
                     x2,
                     y2,
                     kind,
-                }) => {
+                } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let walls_snapshot = {
                         let mut walls = room_clone.walls.write().await;
@@ -1389,7 +2071,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::ToggleDoor { id }) => {
+                ClientMessage::ToggleDoor { id } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let walls_snapshot = {
                         let mut walls = room_clone.walls.write().await;
@@ -1407,7 +2089,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::RemoveWall { id }) => {
+                ClientMessage::RemoveWall { id } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let walls_snapshot = {
                         let mut walls = room_clone.walls.write().await;
@@ -1421,7 +2103,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::ClearWalls) => {
+                ClientMessage::ClearWalls => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     {
                         let mut walls = room_clone.walls.write().await;
@@ -1434,7 +2116,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::AddTemplate {
+                ClientMessage::AddTemplate {
                     kind,
                     x1,
                     y1,
@@ -1442,7 +2124,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     y2,
                     color,
                     label,
-                }) => {
+                } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let list = {
                         let mut tpls = room_clone.templates.write().await;
@@ -1465,7 +2147,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::RemoveTemplate { id }) => {
+                ClientMessage::RemoveTemplate { id } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let list = {
                         let mut tpls = room_clone.templates.write().await;
@@ -1479,7 +2161,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::ClearTemplates) => {
+                ClientMessage::ClearTemplates => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     {
                         let mut tpls = room_clone.templates.write().await;
@@ -1492,7 +2174,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::AddDrawing {
+                ClientMessage::AddDrawing {
                     kind,
                     points,
                     x,
@@ -1500,7 +2182,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     text,
                     color,
                     layer,
-                }) => {
+                } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let list = {
                         let mut drw = room_clone.drawings.write().await;
@@ -1523,7 +2205,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::RemoveDrawing { id }) => {
+                ClientMessage::RemoveDrawing { id } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let list = {
                         let mut drw = room_clone.drawings.write().await;
@@ -1537,7 +2219,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::ClearDrawings) => {
+                ClientMessage::ClearDrawings => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     {
                         let mut drw = room_clone.drawings.write().await;
@@ -1550,7 +2232,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::SetWeather { weather }) => {
+                ClientMessage::SetWeather { weather } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     {
                         let mut w = room_clone.weather.write().await;
@@ -1562,7 +2244,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::SetAmbience { ambience }) => {
+                ClientMessage::SetAmbience { ambience } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     {
                         let mut am = room_clone.ambience.write().await;
@@ -1624,17 +2306,17 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::TriggerLightning) => {
+                ClientMessage::TriggerLightning => {
                     if let Ok(json) = serde_json::to_string(&ServerMessage::LightningTriggered) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::CreateScene { name }) => {
+                ClientMessage::CreateScene { name } => {
                     let loaded = state_clone.db.create_scene(&room_clone.id, &name);
                     let scenes = state_clone.db.list_scenes(&room_clone.id);
                     apply_loaded_scene(&room_clone, loaded, scenes).await;
                 }
-                Ok(ClientMessage::CloneScene { name }) => {
+                ClientMessage::CloneScene { name } => {
                     let src_id = room_clone.active_scene_id.read().await.clone();
                     if let Some(loaded) = state_clone.db.clone_scene(&room_clone.id, &src_id, &name)
                     {
@@ -1642,14 +2324,14 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         apply_loaded_scene(&room_clone, loaded, scenes).await;
                     }
                 }
-                Ok(ClientMessage::SwitchScene { scene_id }) => {
+                ClientMessage::SwitchScene { scene_id } => {
                     if let Some(loaded) = state_clone.db.load_scene(&scene_id) {
                         state_clone.db.set_active_scene(&room_clone.id, &scene_id);
                         let scenes = state_clone.db.list_scenes(&room_clone.id);
                         apply_loaded_scene(&room_clone, loaded, scenes).await;
                     }
                 }
-                Ok(ClientMessage::DeleteScene { scene_id }) => {
+                ClientMessage::DeleteScene { scene_id } => {
                     if let Some(fallback_id) =
                         state_clone.db.delete_scene(&room_clone.id, &scene_id)
                     {
@@ -1680,7 +2362,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         }
                     }
                 }
-                Ok(ClientMessage::SaveMonster { mut monster }) => {
+                ClientMessage::SaveMonster { mut monster } => {
                     if monster.id.trim().is_empty() {
                         monster.id = Uuid::new_v4().to_string();
                     }
@@ -1695,7 +2377,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         }
                     }
                 }
-                Ok(ClientMessage::DeleteMonster { id }) => {
+                ClientMessage::DeleteMonster { id } => {
                     state_clone.db.delete_monster(&id);
                     let list = state_clone.db.list_bestiary();
                     if let Ok(json) =
@@ -1707,14 +2389,14 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         }
                     }
                 }
-                Ok(ClientMessage::SpawnEncounter {
+                ClientMessage::SpawnEncounter {
                     entries,
                     roll_hp,
                     patrol_initiative,
                     layer,
                     origin_x,
                     origin_y,
-                }) => {
+                } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let grid_cfg = room_clone.grid.read().await.clone();
                     let gs = grid_cfg.size.max(20.0);
@@ -1885,46 +2567,75 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         }
                     }
                 }
-                Ok(ClientMessage::PingMap {
-                    sender,
-                    x,
-                    y,
-                    color,
-                }) => {
-                    let event = ServerMessage::MapPinged {
-                        sender,
+                    ClientMessage::PingMap {
+                        sender: _,
                         x,
                         y,
                         color,
-                    };
-                    if let Ok(json) = serde_json::to_string(&event) {
-                        let _ = room_clone.tx.send(json);
+                    } => {
+                        let event = ServerMessage::MapPinged {
+                            sender: identity.player_name.clone(),
+                            x,
+                            y,
+                            color,
+                        };
+                        if let Ok(json) = serde_json::to_string(&event) {
+                            let _ = room_clone.tx.send(json);
+                        }
                     }
-                }
-                Ok(ClientMessage::UpdateCampaign {
-                    name,
-                    description,
-                    gm_secret,
-                    private_notes,
-                    allow_guest,
-                    disabled_manuals,
-                }) => {
-                    let updated = state_clone.db.update_campaign(
-                        &room_clone.id,
-                        name.trim(),
-                        description.trim(),
-                        gm_secret.as_deref(),
-                        private_notes.as_deref(),
+                    ClientMessage::UpdateCampaign {
+                        name,
+                        description,
+                        gm_secret,
+                        private_notes,
                         allow_guest,
-                        disabled_manuals.as_deref(),
-                    );
-                    if let Ok(json) =
-                        serde_json::to_string(&ServerMessage::CampaignUpdated { campaign: updated })
-                    {
-                        let _ = room_clone.tx.send(json);
+                        disabled_manuals,
+                    } => {
+                        let next_cred_hash: Option<String> = match gm_secret
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            Some(raw_secret) => {
+                                if !identity.role.is_dm() {
+                                    send_auth_error(
+                                        tx_direct_clone,
+                                        "forbidden",
+                                        "Solo el Director de Juego puede rotar la credencial de anfitrión.",
+                                    );
+                                    None
+                                } else {
+                                    match hash_host_credential(raw_secret) {
+                                        Ok(h) => Some(h),
+                                        Err(msg) => {
+                                            send_auth_error(
+                                                tx_direct_clone,
+                                                "invalid_credential",
+                                                &msg,
+                                            );
+                                            None
+                                        }
+                                    }
+                                }
+                            }
+                            None => None,
+                        };
+                        let updated = state_clone.db.update_campaign(
+                            &room_clone.id,
+                            name.trim(),
+                            description.trim(),
+                            next_cred_hash.as_deref(),
+                            private_notes.as_deref(),
+                            allow_guest,
+                            disabled_manuals.as_deref(),
+                        );
+                        if let Ok(json) = serde_json::to_string(&ServerMessage::CampaignUpdated {
+                            campaign: updated,
+                        }) {
+                            let _ = room_clone.tx.send(json);
+                        }
                     }
-                }
-                Ok(ClientMessage::UpsertHandout { mut handout }) => {
+                ClientMessage::UpsertHandout { mut handout } => {
                     if handout.id.trim().is_empty() {
                         handout.id = Uuid::new_v4().to_string();
                     }
@@ -1943,7 +2654,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::DeleteHandout { id }) => {
+                ClientMessage::DeleteHandout { id } => {
                     state_clone.db.delete_handout(&room_clone.id, &id);
                     let handouts = state_clone.db.list_handouts(&room_clone.id);
                     if let Ok(json) =
@@ -1952,7 +2663,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::ShowHandoutToPlayers { id }) => {
+                ClientMessage::ShowHandoutToPlayers { id } => {
                     if let Some(handout) = state_clone
                         .db
                         .show_handout_to_players(&room_clone.id, &id)
@@ -1970,7 +2681,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         }
                     }
                 }
-                Ok(ClientMessage::AddProp { mut prop }) => {
+                ClientMessage::AddProp { mut prop } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     if prop.id.trim().is_empty() {
                         prop.id = Uuid::new_v4().to_string();
@@ -1987,7 +2698,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::UpdateProp { prop }) => {
+                ClientMessage::UpdateProp { prop } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let list = {
                         let mut props = room_clone.props.write().await;
@@ -2003,7 +2714,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::RemoveProp { id }) => {
+                ClientMessage::RemoveProp { id } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let list = {
                         let mut props = room_clone.props.write().await;
@@ -2017,7 +2728,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::ClearProps) => {
+                ClientMessage::ClearProps => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     {
                         let mut props = room_clone.props.write().await;
@@ -2030,7 +2741,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::AddPin { mut pin }) => {
+                ClientMessage::AddPin { mut pin } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     if pin.id.trim().is_empty() {
                         pin.id = Uuid::new_v4().to_string();
@@ -2047,7 +2758,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::RemovePin { id }) => {
+                ClientMessage::RemovePin { id } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let list = {
                         let mut pins = room_clone.pins.write().await;
@@ -2061,7 +2772,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::GrantLoot {
+                ClientMessage::GrantLoot {
                     token_ids,
                     gp,
                     sp,
@@ -2069,7 +2780,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     split_coins,
                     items,
                     source_name,
-                }) => {
+                } => {
                     if !token_ids.is_empty() {
                         let scene_id = room_clone.active_scene_id.read().await.clone();
                         let count = token_ids.len() as i32;
@@ -2155,12 +2866,12 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         }
                     }
                 }
-                Ok(ClientMessage::BuyShopItem {
+                ClientMessage::BuyShopItem {
                     token_id,
                     name,
                     price_gp,
                     weight,
-                }) => {
+                } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let result = {
                         let mut tokens = room_clone.tokens.write().await;
@@ -2221,11 +2932,11 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         }
                     }
                 }
-                Ok(ClientMessage::SetAudio {
+                ClientMessage::SetAudio {
                     track,
                     custom_url,
                     playing,
-                }) => {
+                } => {
                     let next_audio = AudioState {
                         track,
                         custom_url,
@@ -2241,39 +2952,56 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
-                Ok(ClientMessage::PlaySfx { sfx }) => {
-                    if let Ok(json) = serde_json::to_string(&ServerMessage::SfxPlayed { sfx }) {
-                        let _ = room_clone.tx.send(json);
+                    ClientMessage::PlaySfx { sfx } => {
+                        if let Ok(json) = serde_json::to_string(&ServerMessage::SfxPlayed { sfx }) {
+                            let _ = room_clone.tx.send(json);
+                        }
                     }
-                }
-                Err(err) => {
-                    warn!("Mensaje inválido de {}: {}", user_id_clone, err);
                 }
             }
         }
-    });
-
-    tokio::select! {
-        _ = &mut send_task => recv_task.abort(),
-        _ = &mut recv_task => send_task.abort(),
     }
 
-    let users_list: Vec<RoomUser> = {
-        let mut users = room.users.write().await;
-        users.remove(&user_id);
-        users.values().cloned().collect()
-    };
-    if let Ok(json) = serde_json::to_string(&ServerMessage::UsersUpdated { users: users_list }) {
-        let _ = room.tx.send(json);
-    }
+    if let (Some(identity), Some(room)) = (auth_identity, room_opt) {
+        state
+            .unregister_active_session(&identity.session_id, conn_id)
+            .await;
 
-    if let Ok(json) = serde_json::to_string(&ServerMessage::UserLeft {
-        user_id: user_id.clone(),
-    }) {
-        let _ = room.tx.send(json);
-    }
+        let replaced_by_newer_conn = state
+            .active_sessions
+            .read()
+            .await
+            .contains_key(&identity.session_id);
 
-    info!("Usuario {} desconectado de la sala '{}'", user_id, room_id);
+        if !replaced_by_newer_conn {
+            let users_list: Vec<RoomUser> = {
+                let mut users = room.users.write().await;
+                users.remove(&identity.player_id);
+                users.values().cloned().collect()
+            };
+            if let Ok(json) =
+                serde_json::to_string(&ServerMessage::UsersUpdated { users: users_list })
+            {
+                let _ = room.tx.send(json);
+            }
+
+            if let Ok(json) = serde_json::to_string(&ServerMessage::UserLeft {
+                user_id: identity.player_id.clone(),
+            }) {
+                let _ = room.tx.send(json);
+            }
+        }
+
+        info!(
+            "Sesión '{}' desconectada de la sala '{}' (conn={})",
+            identity.session_id, room_id, conn_id
+        );
+    } else {
+        info!(
+            "Conexión no autenticada desconectada de la sala '{}' (conn={})",
+            room_id, conn_id
+        );
+    }
 }
 
 async fn apply_loaded_scene(
