@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   DEFAULT_AUDIO_STATE,
   DEFAULT_GRID_CONFIG,
+  buildAuthHeaders,
   createCleanCampaignSessionState,
   isCampaignLoading,
 } from '../src/lib/campaignSession.ts';
@@ -725,4 +726,18 @@ test('S1-A auth_result and auth_error update sessionToken, clear stale secrets, 
   } finally {
     env.restore();
   }
+});
+
+test('S1-B buildAuthHeaders attaches Bearer token only when non-empty and preserves extra headers', () => {
+  assert.deepEqual(buildAuthHeaders(null), {});
+  assert.deepEqual(buildAuthHeaders('   ', { 'Content-Type': 'application/json' }), {
+    'Content-Type': 'application/json',
+  });
+  assert.deepEqual(
+    buildAuthHeaders('  vtt_secret_123  ', { 'Content-Type': 'application/json' }),
+    {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer vtt_secret_123',
+    }
+  );
 });
