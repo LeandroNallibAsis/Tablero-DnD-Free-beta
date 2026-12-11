@@ -1283,6 +1283,7 @@ fn project_server_message_for_recipient(
         }
         ServerMessage::MapUpdated { url } => Some(ServerMessage::MapUpdated { url: url.clone() }),
         ServerMessage::GridUpdated { grid } => Some(ServerMessage::GridUpdated { grid: grid.clone() }),
+        // Niebla compartida de escena por diseño (FogReveal = {x,y,r}, reset_memory = orden DM-only de limpiar lienzo local)
         ServerMessage::FogUpdated {
             enabled,
             explorer_mode,
@@ -1294,6 +1295,7 @@ fn project_server_message_for_recipient(
             reveals: reveals.clone(),
             reset_memory: *reset_memory,
         }),
+        // Muros/puertas/ventanas públicos de escena por diseño para LoS y colisiones 2D/3D (proyectar si en el futuro se añaden muros o puertas secretas)
         ServerMessage::WallsUpdated { walls } => Some(ServerMessage::WallsUpdated {
             walls: walls.clone(),
         }),

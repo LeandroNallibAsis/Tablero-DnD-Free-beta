@@ -855,3 +855,255 @@ async fn dm_private_data_never_reaches_players_over_ws_or_rest() {
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn ws_walls_and_fog_public_design_and_privacy_boundaries() {
+    let tmp = TempDbFile::new("s1c_walls_fog");
+    let db = Db::open(tmp.path_str()).unwrap();
+    let state = AppState::new(db);
+    let app = build_router(state.clone());
+
+    let (st_c, camp) = http_json(
+        &app,
+        Method::POST,
+        "/api/campaigns",
+        None,
+        Some(json!({
+            "name": "Mesa Muros y Niebla",
+            "room_id": "mesa-wf",
+            "gm_secret": "ClaveWallsFog2026!",
+            "host_name": "DMWF"
+        })),
+    )
+    .await;
+    assert_eq!(st_c, StatusCode::CREATED);
+    let dm_tok = camp["session_token"].as_str().unwrap().to_string();
+
+    let (_, inv) = http_json(
+        &app,
+        Method::POST,
+        "/api/rooms/mesa-wf/invites",
+        Some(&dm_tok),
+        Some(json!({ "max_uses": 3, "ttl_secs": 3600 })),
+    )
+    .await;
+    let inv_code = inv["invite_code"].as_str().unwrap().to_string();
+
+    let (_, p_join) = http_json(
+        &app,
+        Method::POST,
+        "/api/auth/join-invite",
+        None,
+        Some(json!({ "room_id": "mesa-wf", "invite_code": inv_code, "user_name": "Explorador" })),
+    )
+    .await;
+    let p_tok = p_join["session_token"].as_str().unwrap().to_string();
+
+    let (ws_base, server_handle) = spawn_ws_server(state.clone()).await;
+
+    let (mut dm_ws, _) = connect_async(format!("{}/mesa-wf", ws_base)).await.unwrap();
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "authenticate", "session_token": dm_tok })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = recv_json_of_type(&mut dm_ws, "welcome").await;
+
+    let (mut p_ws, _) = connect_async(format!("{}/mesa-wf", ws_base)).await.unwrap();
+    p_ws
+        .send(Message::Text(
+            json!({ "type": "authenticate", "session_token": p_tok })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = recv_json_of_type(&mut p_ws, "welcome").await;
+
+    // 1. Jugador NO puede crear/modificar muros ni manipular niebla ni reset_memory
+    for illegal_msg in [
+        json!({ "type": "add_wall", "x1": 0.0, "y1": 0.0, "x2": 50.0, "y2": 0.0, "kind": "wall" }),
+        json!({ "type": "toggle_door", "id": "any" }),
+        json!({ "type": "set_fog", "enabled": false, "explorer_mode": false }),
+        json!({ "type": "reveal_fog", "x": 100.0, "y": 100.0, "r": 200.0 }),
+        json!({ "type": "reset_fog" }),
+    ] {
+        p_ws.send(Message::Text(illegal_msg.to_string().into()))
+            .await
+            .unwrap();
+        let err = recv_json_of_type(&mut p_ws, "auth_error").await;
+        assert_eq!(err["code"], "forbidden");
+    }
+    assert_no_broadcast_of_type(&mut dm_ws, &["walls_updated", "fog_updated"]).await;
+
+    // 2. DM crea muro, puerta y ventana -> ambos roles reciben exactamente la geometría pública esperada
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "add_wall", "x1": 0.0, "y1": 0.0, "x2": 100.0, "y2": 0.0, "kind": "wall" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let dm_w1 = recv_json_of_type(&mut dm_ws, "walls_updated").await;
+    let p_w1 = recv_json_of_type(&mut p_ws, "walls_updated").await;
+    assert_eq!(dm_w1["walls"], p_w1["walls"]);
+
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "add_wall", "x1": 100.0, "y1": 0.0, "x2": 150.0, "y2": 0.0, "kind": "door" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let dm_w2 = recv_json_of_type(&mut dm_ws, "walls_updated").await;
+    let p_w2 = recv_json_of_type(&mut p_ws, "walls_updated").await;
+    assert_eq!(dm_w2["walls"], p_w2["walls"]);
+    let door_id = p_w2["walls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["kind"] == "door")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "add_wall", "x1": 150.0, "y1": 0.0, "x2": 200.0, "y2": 0.0, "kind": "window" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let dm_w3 = recv_json_of_type(&mut dm_ws, "walls_updated").await;
+    let p_w3 = recv_json_of_type(&mut p_ws, "walls_updated").await;
+    assert_eq!(dm_w3["walls"].as_array().unwrap().len(), 3);
+    assert_eq!(dm_w3["walls"], p_w3["walls"]);
+
+    // Toggle puerta y remove/clear muros mantienen paridad pública para LoS
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "toggle_door", "id": door_id })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let dm_td = recv_json_of_type(&mut dm_ws, "walls_updated").await;
+    let p_td = recv_json_of_type(&mut p_ws, "walls_updated").await;
+    assert_eq!(dm_td["walls"], p_td["walls"]);
+    assert!(p_td["walls"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| w["id"] == door_id && w["open"] == true));
+
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "remove_wall", "id": door_id })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let p_rw = recv_json_of_type(&mut p_ws, "walls_updated").await;
+    assert_eq!(p_rw["walls"].as_array().unwrap().len(), 2);
+
+    dm_ws
+        .send(Message::Text(json!({ "type": "clear_walls" }).to_string().into()))
+        .await
+        .unwrap();
+    let p_cw = recv_json_of_type(&mut p_ws, "walls_updated").await;
+    assert_eq!(p_cw["walls"].as_array().unwrap().len(), 0);
+
+    // 3. DM activa niebla, agrega revelación y ejecuta reset_fog -> FogUpdated llega limpio con reset_memory correcto
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "set_fog", "enabled": true, "explorer_mode": true })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let dm_f1 = recv_json_of_type(&mut dm_ws, "fog_updated").await;
+    let p_f1 = recv_json_of_type(&mut p_ws, "fog_updated").await;
+    assert_eq!(dm_f1, p_f1);
+    assert_eq!(p_f1["enabled"], true);
+    assert_eq!(p_f1["explorer_mode"], true);
+    assert_eq!(p_f1["reset_memory"], false);
+
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "reveal_fog", "x": 120.0, "y": 140.0, "r": 80.0 })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let dm_f2 = recv_json_of_type(&mut dm_ws, "fog_updated").await;
+    let p_f2 = recv_json_of_type(&mut p_ws, "fog_updated").await;
+    assert_eq!(dm_f2, p_f2);
+    assert_eq!(p_f2["reveals"].as_array().unwrap().len(), 1);
+    assert_eq!(p_f2["reveals"][0]["x"], 120.0);
+    assert_eq!(p_f2["reset_memory"], false);
+
+    dm_ws
+        .send(Message::Text(json!({ "type": "reset_fog" }).to_string().into()))
+        .await
+        .unwrap();
+    let dm_f3 = recv_json_of_type(&mut dm_ws, "fog_updated").await;
+    let p_f3 = recv_json_of_type(&mut p_ws, "fog_updated").await;
+    assert_eq!(dm_f3, p_f3);
+    assert_eq!(p_f3["reveals"], json!([]));
+    assert_eq!(p_f3["reset_memory"], true);
+
+    // 4. Token en capa "gm" añadido en la misma escena sigue oculto al jugador y tras reconectar
+    dm_ws
+        .send(Message::Text(
+            json!({
+                "type": "add_token",
+                "label": "Emboscada GM",
+                "color": "#ef4444",
+                "size": 1,
+                "layer": "gm",
+                "x": 120.0,
+                "y": 140.0,
+                "hp": 40,
+                "max_hp": 40,
+                "ac": 16
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let dm_gm_tok = recv_json_of_type(&mut dm_ws, "token_added").await;
+    assert_eq!(dm_gm_tok["token"]["label"], "Emboscada GM");
+    assert_no_broadcast_of_type(&mut p_ws, &["token_added"]).await;
+
+    let (mut p_reconn, _) = connect_async(format!("{}/mesa-wf", ws_base)).await.unwrap();
+    p_reconn
+        .send(Message::Text(
+            json!({ "type": "authenticate", "session_token": p_tok })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let p_welcome = recv_json_of_type(&mut p_reconn, "welcome").await;
+    assert_eq!(p_welcome["fog_enabled"], true);
+    assert_eq!(p_welcome["fog_reveals"], json!([]));
+    assert!(!p_welcome["tokens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["label"] == "Emboscada GM"));
+
+    server_handle.abort();
+}
