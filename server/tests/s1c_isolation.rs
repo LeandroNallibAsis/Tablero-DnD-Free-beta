@@ -614,11 +614,29 @@ async fn dm_private_data_never_reaches_players_over_ws_or_rest() {
         ))
         .await
         .unwrap();
+    let _dm_auth = recv_json_of_type(&mut dm_ws, "auth_result").await;
     let dm_welcome = recv_json_of_type(&mut dm_ws, "welcome").await;
     assert_eq!(dm_welcome["campaign"]["private_notes"], "El traidor es el alcalde");
     assert_eq!(dm_welcome["handouts"].as_array().unwrap().len(), 2);
+    assert!(dm_welcome["handouts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|h| h["id"] == "ho-priv"
+            && h["title"] == "Plan del Villano"
+            && h["content"] == "Secreto exclusivo DM"));
     assert_eq!(dm_welcome["scenes"].as_array().unwrap().len(), 2);
     assert!(!dm_welcome["bestiary"].as_array().unwrap().is_empty());
+    let _dm_join = recv_json_of_type(&mut dm_ws, "join_result").await;
+    let dm_init_handouts = recv_json_of_type(&mut dm_ws, "handouts_updated").await;
+    assert_eq!(dm_init_handouts["handouts"].as_array().unwrap().len(), 2);
+    assert!(dm_init_handouts["handouts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|h| h["id"] == "ho-priv"
+            && h["title"] == "Plan del Villano"
+            && h["content"] == "Secreto exclusivo DM"));
 
     let (mut p1_ws, _) = connect_async(format!("{}/mesa-priv", ws_base)).await.unwrap();
     p1_ws
@@ -629,9 +647,24 @@ async fn dm_private_data_never_reaches_players_over_ws_or_rest() {
         ))
         .await
         .unwrap();
-    let p1_welcome = recv_json_of_type(&mut p1_ws, "welcome").await;
+    let p1_auth = recv_json(&mut p1_ws).await;
+    assert_eq!(p1_auth["type"], "auth_result");
+    let p1_welcome = recv_json(&mut p1_ws).await;
+    assert_eq!(p1_welcome["type"], "welcome");
+    let p1_join = recv_json(&mut p1_ws).await;
+    assert_eq!(p1_join["type"], "join_result");
+    let p1_init_handouts = recv_json(&mut p1_ws).await;
+    assert_eq!(p1_init_handouts["type"], "handouts_updated");
 
-    // Verificar snapshot Welcome recibido por P1
+    // Ningún mensaje de inicialización recibido por el jugador puede filtrar el handout privado
+    for init_msg in [&p1_auth, &p1_welcome, &p1_join, &p1_init_handouts] {
+        let serialized = init_msg.to_string();
+        assert!(!serialized.contains("ho-priv"));
+        assert!(!serialized.contains("Plan del Villano"));
+        assert!(!serialized.contains("Secreto exclusivo DM"));
+    }
+
+    // Verificar snapshot Welcome y HandoutsUpdated inicial recibidos por P1
     assert_eq!(p1_welcome["campaign"]["private_notes"], "");
     assert_eq!(p1_welcome["bestiary"], json!([]));
     assert_eq!(p1_welcome["spawn_zone"], Value::Null);
@@ -641,6 +674,9 @@ async fn dm_private_data_never_reaches_players_over_ws_or_rest() {
     let p1_handouts = p1_welcome["handouts"].as_array().unwrap();
     assert_eq!(p1_handouts.len(), 1);
     assert_eq!(p1_handouts[0]["id"], "ho-pub");
+    let p1_upd_handouts = p1_init_handouts["handouts"].as_array().unwrap();
+    assert_eq!(p1_upd_handouts.len(), 1);
+    assert_eq!(p1_upd_handouts[0]["id"], "ho-pub");
 
     let p1_tokens = p1_welcome["tokens"].as_array().unwrap();
     assert!(!p1_tokens.iter().any(|t| t["id"] == "tok-gm"));

@@ -1460,12 +1460,7 @@ fn can_control_token(
     is_token_owned_by(token, identity)
 }
 
-async fn build_welcome_snapshot(
-    room: &Room,
-    player_id: &str,
-    is_gm: bool,
-    state: &AppState,
-) -> ServerMessage {
+async fn build_welcome_snapshot(room: &Room, player_id: &str, state: &AppState) -> ServerMessage {
     let initial_tokens = {
         let tokens = room.tokens.read().await;
         tokens.values().cloned().collect()
@@ -1490,12 +1485,7 @@ async fn build_welcome_snapshot(
     let active_scene_id = room.active_scene_id.read().await.clone();
     let bestiary_snapshot = state.db.list_bestiary();
     let campaign_snapshot = state.db.get_campaign(&room.id);
-    let visible_handouts: Vec<_> = state
-        .db
-        .list_handouts(&room.id)
-        .into_iter()
-        .filter(|h| is_gm || h.visible_to_players)
-        .collect();
+    let all_handouts = state.db.list_handouts(&room.id);
 
     ServerMessage::Welcome {
         user_id: player_id.to_string(),
@@ -1525,7 +1515,7 @@ async fn build_welcome_snapshot(
         bestiary: bestiary_snapshot,
         campaign: campaign_snapshot,
         users: Vec::new(),
-        handouts: visible_handouts,
+        handouts: all_handouts,
     }
 }
 
@@ -1832,7 +1822,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                     .await;
                                     break;
                                 }
-                                w = build_welcome_snapshot(&room, &identity.player_id, is_gm, &state) => w,
+                                w = build_welcome_snapshot(&room, &identity.player_id, &state) => w,
                             };
 
                             if let Ok(ctrl) = rx_ctrl.try_recv() {
@@ -1920,26 +1910,41 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             let users_list: Vec<RoomUser> = users_guard.values().cloned().collect();
                             drop(users_guard);
 
-                            let (welcome_layers, handouts_for_user) = match &mut welcome {
+                            let welcome_layers = match &mut welcome {
                                 ServerMessage::Welcome {
                                     users,
-                                    handouts,
                                     layers_state,
                                     ..
                                 } => {
                                     *users = users_list.clone();
-                                    (layers_state.clone(), handouts.clone())
+                                    layers_state.clone()
                                 }
-                                _ => (HashMap::new(), Vec::new()),
+                                _ => HashMap::new(),
                             };
 
-                            let projected_welcome = project_server_message_for_recipient(
+                            let Some(projected_welcome) = project_server_message_for_recipient(
                                 &welcome,
                                 &identity,
                                 &welcome_layers,
                                 None,
-                            )
-                            .unwrap_or(welcome);
+                            ) else {
+                                let mut users = room.users.write().await;
+                                users.remove(&identity.player_id);
+                                drop(users);
+                                close_ws_with_auth_error(
+                                    &mut ws_sender,
+                                    "internal_error",
+                                    "No se pudo inicializar el estado de la sala.".to_string(),
+                                    Some((&state, &identity.session_id, conn_id)),
+                                )
+                                .await;
+                                break;
+                            };
+
+                            let handouts_for_user = match &projected_welcome {
+                                ServerMessage::Welcome { handouts, .. } => handouts.clone(),
+                                _ => Vec::new(),
+                            };
 
                             rx_room = Some(room.tx.subscribe());
 
