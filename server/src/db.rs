@@ -17,10 +17,15 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DbWriteError {
     ProtectedBuiltin,
     NotFound,
+    DbError(String),
+}
+
+fn db_err(e: impl std::fmt::Display) -> DbWriteError {
+    DbWriteError::DbError(e.to_string())
 }
 
 pub struct LoadedScene {
@@ -261,6 +266,14 @@ impl Db {
         // Migración segura S1-A: convertir secretos DM heredados en texto plano a Argon2id de forma atómica
         if let Err(err) = migrate_legacy_host_credentials(&mut conn) {
             eprintln!("[db] Error en migración de credenciales heredadas: {}", err);
+            return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                std::io::Error::new(std::io::ErrorKind::Other, err),
+            )));
+        }
+
+        // Migración segura S1-B: resolver propietarios heredados por nombre a player_id estable cuando no hay ambigüedad
+        if let Err(err) = migrate_legacy_token_owners(&mut conn) {
+            eprintln!("[db] Error en migración de propietarios de tokens: {}", err);
             return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
                 std::io::Error::new(std::io::ErrorKind::Other, err),
             )));
@@ -1731,25 +1744,33 @@ impl Db {
     }
 
     pub fn delete_manual(&self, id: &str) -> Result<(), DbWriteError> {
-        let conn = self.conn.lock().unwrap();
-        let is_builtin: Option<i32> = conn
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(db_err)?;
+        let is_builtin: Option<i32> = tx
             .query_row(
                 "SELECT is_builtin FROM manuals WHERE id = ?1",
                 params![id],
                 |r| r.get(0),
             )
             .optional()
-            .unwrap_or(None);
+            .map_err(db_err)?;
         match is_builtin {
             None => return Err(DbWriteError::NotFound),
             Some(b) if b != 0 => return Err(DbWriteError::ProtectedBuiltin),
             Some(_) => {}
         }
-        let _ = conn.execute(
+        tx.execute(
             "DELETE FROM compendium_entries WHERE manual_id = ?1",
             params![id],
-        );
-        let _ = conn.execute("DELETE FROM manuals WHERE id = ?1", params![id]);
+        )
+        .map_err(db_err)?;
+        let affected = tx
+            .execute("DELETE FROM manuals WHERE id = ?1", params![id])
+            .map_err(db_err)?;
+        if affected == 0 {
+            return Err(DbWriteError::NotFound);
+        }
+        tx.commit().map_err(db_err)?;
         Ok(())
     }
 
@@ -1759,21 +1780,35 @@ impl Db {
         entries: &[CompendiumEntry],
         monsters: &[MonsterTemplate],
     ) -> Result<(), DbWriteError> {
+        self.import_manual_with_hook(manual, entries, monsters, |_| Ok(()))
+    }
+
+    fn import_manual_with_hook<F>(
+        &self,
+        manual: &ManualInfo,
+        entries: &[CompendiumEntry],
+        monsters: &[MonsterTemplate],
+        mut before_commit: F,
+    ) -> Result<(), DbWriteError>
+    where
+        F: FnMut(&rusqlite::Transaction<'_>) -> Result<(), DbWriteError>,
+    {
         let mut conn = self.conn.lock().unwrap();
-        let manual_is_builtin: bool = conn
+        let tx = conn.transaction().map_err(db_err)?;
+        let manual_is_builtin: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM manuals WHERE id = ?1 AND is_builtin != 0)",
                 params![&manual.id],
                 |r| r.get(0),
             )
-            .unwrap_or(false);
+            .map_err(db_err)?;
         if manual_is_builtin {
             return Err(DbWriteError::ProtectedBuiltin);
         }
         for entry in entries {
             let trimmed_id = entry.id.trim();
             if !trimmed_id.is_empty() {
-                let entry_is_builtin: bool = conn
+                let entry_is_builtin: bool = tx
                     .query_row(
                         "SELECT EXISTS(
                             SELECT 1 FROM compendium_entries e
@@ -1783,16 +1818,13 @@ impl Db {
                         params![trimmed_id],
                         |r| r.get(0),
                     )
-                    .unwrap_or(false);
+                    .map_err(db_err)?;
                 if entry_is_builtin {
                     return Err(DbWriteError::ProtectedBuiltin);
                 }
             }
         }
-        let Ok(tx) = conn.transaction() else {
-            return Ok(());
-        };
-        let _ = tx.execute(
+        tx.execute(
             "INSERT OR REPLACE INTO manuals (id, title, version, author, description, is_builtin, enabled)
              VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6)",
             params![
@@ -1803,14 +1835,15 @@ impl Db {
                 &manual.description,
                 if manual.enabled { 1 } else { 0 }
             ],
-        );
+        )
+        .map_err(db_err)?;
         for entry in entries {
             let eid = if entry.id.trim().is_empty() {
                 Uuid::new_v4().to_string()
             } else {
                 entry.id.clone()
             };
-            let _ = tx.execute(
+            tx.execute(
                 "INSERT OR REPLACE INTO compendium_entries (id, manual_id, category, name, data_json, mechanics_json)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![
@@ -1821,17 +1854,19 @@ impl Db {
                     &entry.data_json,
                     &entry.mechanics_json
                 ],
-            );
+            )
+            .map_err(db_err)?;
         }
         for monster in monsters {
-            if let Ok(json) = serde_json::to_string(monster) {
-                let _ = tx.execute(
-                    "INSERT OR REPLACE INTO bestiary (id, data_json) VALUES (?1, ?2)",
-                    params![&monster.id, json],
-                );
-            }
+            let json = serde_json::to_string(monster).map_err(db_err)?;
+            tx.execute(
+                "INSERT OR REPLACE INTO bestiary (id, data_json) VALUES (?1, ?2)",
+                params![&monster.id, json],
+            )
+            .map_err(db_err)?;
         }
-        let _ = tx.commit();
+        before_commit(&tx)?;
+        tx.commit().map_err(db_err)?;
         Ok(())
     }
 
@@ -1868,18 +1903,19 @@ impl Db {
     }
 
     pub fn upsert_compendium_entry(&self, entry: &CompendiumEntry) -> Result<(), DbWriteError> {
-        let conn = self.conn.lock().unwrap();
-        let target_manual_builtin: bool = conn
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(db_err)?;
+        let target_manual_builtin: bool = tx
             .query_row(
                 "SELECT EXISTS(SELECT 1 FROM manuals WHERE id = ?1 AND is_builtin != 0)",
                 params![&entry.manual_id],
                 |r| r.get(0),
             )
-            .unwrap_or(false);
+            .map_err(db_err)?;
         if target_manual_builtin {
             return Err(DbWriteError::ProtectedBuiltin);
         }
-        let existing_entry_builtin: bool = conn
+        let existing_entry_builtin: bool = tx
             .query_row(
                 "SELECT EXISTS(
                     SELECT 1 FROM compendium_entries e
@@ -1889,26 +1925,27 @@ impl Db {
                 params![&entry.id],
                 |r| r.get(0),
             )
-            .unwrap_or(false);
+            .map_err(db_err)?;
         if existing_entry_builtin {
             return Err(DbWriteError::ProtectedBuiltin);
         }
         // Asegurar que exista un manual destino si es custom
-        let exists: i64 = conn
+        let exists: i64 = tx
             .query_row(
                 "SELECT COUNT(*) FROM manuals WHERE id = ?1",
                 params![&entry.manual_id],
                 |r| r.get(0),
             )
-            .unwrap_or(0);
+            .map_err(db_err)?;
         if exists == 0 {
-            let _ = conn.execute(
+            tx.execute(
                 "INSERT INTO manuals (id, title, version, author, description, is_builtin, enabled)
                  VALUES (?1, 'Manual Personalizado', '1.0', 'Usuario', 'Entradas creadas desde el tablero', 0, 1)",
                 params![&entry.manual_id],
-            );
+            )
+            .map_err(db_err)?;
         }
-        let _ = conn.execute(
+        tx.execute(
             "INSERT OR REPLACE INTO compendium_entries (id, manual_id, category, name, data_json, mechanics_json)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
@@ -1919,13 +1956,16 @@ impl Db {
                 &entry.data_json,
                 &entry.mechanics_json
             ],
-        );
+        )
+        .map_err(db_err)?;
+        tx.commit().map_err(db_err)?;
         Ok(())
     }
 
     pub fn delete_compendium_entry(&self, id: &str) -> Result<(), DbWriteError> {
-        let conn = self.conn.lock().unwrap();
-        let info: Option<Option<i32>> = conn
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(db_err)?;
+        let info: Option<Option<i32>> = tx
             .query_row(
                 "SELECT m.is_builtin FROM compendium_entries e
                  LEFT JOIN manuals m ON m.id = e.manual_id
@@ -1934,13 +1974,19 @@ impl Db {
                 |r| r.get(0),
             )
             .optional()
-            .unwrap_or(None);
+            .map_err(db_err)?;
         match info {
             None => return Err(DbWriteError::NotFound),
             Some(Some(b)) if b != 0 => return Err(DbWriteError::ProtectedBuiltin),
             Some(_) => {}
         }
-        let _ = conn.execute("DELETE FROM compendium_entries WHERE id = ?1", params![id]);
+        let affected = tx
+            .execute("DELETE FROM compendium_entries WHERE id = ?1", params![id])
+            .map_err(db_err)?;
+        if affected == 0 {
+            return Err(DbWriteError::NotFound);
+        }
+        tx.commit().map_err(db_err)?;
         Ok(())
     }
 
@@ -2156,4 +2202,152 @@ where
     }
 
     Ok(migrated_count)
+}
+
+/// Migra de forma segura e idempotente `token.owner` heredado (nombre visible) al `player_id` estable
+/// cuando existe exactamente un jugador inequívoco en la sala. Si es ambiguo o no existe, se conserva sin asignar.
+pub fn migrate_legacy_token_owners(conn: &mut Connection) -> Result<usize, String> {
+    let rows: Vec<(String, String, String)> = {
+        let mut stmt = conn
+            .prepare(
+                "SELECT t.id, s.room_id, t.data_json
+                 FROM tokens t
+                 INNER JOIN scenes s ON s.id = t.scene_id",
+            )
+            .map_err(|e| format!("Error consultando tokens para migración de propietarios: {}", e))?;
+        let iter = stmt
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .map_err(|e| format!("Error leyendo tokens para migración de propietarios: {}", e))?;
+        let mut out = Vec::new();
+        for item in iter {
+            out.push(item.map_err(|e| format!("Error decodificando token heredado: {}", e))?);
+        }
+        out
+    };
+
+    let tx = conn
+        .transaction()
+        .map_err(|e| format!("Error iniciando transacción de propietarios de tokens: {}", e))?;
+    let mut updated_count = 0usize;
+
+    for (token_id, room_id, data_json) in rows {
+        let Ok(mut tok) = serde_json::from_str::<Token>(&data_json) else {
+            continue;
+        };
+        let Some(raw_owner) = tok
+            .owner
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "__GM__")
+        else {
+            continue;
+        };
+
+        // Si ya es un player_id válido en esta sala, no modificar.
+        let already_player_id: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM room_players WHERE id = ?1 AND room_id = ?2)",
+                params![raw_owner, &room_id],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("Error verificando player_id de token {}: {}", token_id, e))?;
+        if already_player_id {
+            continue;
+        }
+
+        // Buscar coincidencias por nombre visible dentro de la misma sala.
+        let matched_ids: Vec<String> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT id FROM room_players
+                     WHERE room_id = ?1 AND LOWER(TRIM(display_name)) = LOWER(TRIM(?2))",
+                )
+                .map_err(|e| {
+                    format!(
+                        "Error consultando jugadores por nombre para token {}: {}",
+                        token_id, e
+                    )
+                })?;
+            let iter = stmt
+                .query_map(params![&room_id, raw_owner], |r| r.get::<_, String>(0))
+                .map_err(|e| format!("Error leyendo coincidencias de propietario: {}", e))?;
+            let mut ids = Vec::new();
+            for item in iter {
+                ids.push(item.map_err(|e| format!("Error leyendo id de jugador: {}", e))?);
+            }
+            ids
+        };
+
+        // Solo migrar cuando la resolución es 100% inequívoca (exactamente 1 jugador en la sala).
+        if matched_ids.len() == 1 {
+            tok.owner = Some(matched_ids[0].clone());
+            let new_json = serde_json::to_string(&tok)
+                .map_err(|e| format!("Error serializando token migrado {}: {}", token_id, e))?;
+            tx.execute(
+                "UPDATE tokens SET data_json = ?1 WHERE id = ?2",
+                params![new_json, &token_id],
+            )
+            .map_err(|e| format!("Error actualizando propietario migrado {}: {}", token_id, e))?;
+            updated_count += 1;
+        }
+    }
+
+    tx.commit()
+        .map_err(|e| format!("Error confirmando migración de propietarios de tokens: {}", e))?;
+    Ok(updated_count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_manual_rolls_back_when_commit_or_hook_fails() {
+        let mut p = std::env::temp_dir();
+        p.push(format!("s1b_db_commit_fail_{}.db", Uuid::new_v4()));
+        let path_str = p.to_str().unwrap();
+        let db = Db::open(path_str).unwrap();
+
+        let manual = ManualInfo {
+            id: "manual-commit-fail".to_string(),
+            title: "Manual Fallido".to_string(),
+            version: "1.0".to_string(),
+            author: "Test".to_string(),
+            description: "No debe persistir".to_string(),
+            is_builtin: false,
+            enabled: true,
+            entry_count: 1,
+        };
+        let entry = CompendiumEntry {
+            id: "entry-commit-fail".to_string(),
+            manual_id: "manual-commit-fail".to_string(),
+            category: "feat".to_string(),
+            name: "Dote Efímera".to_string(),
+            data_json: "{}".to_string(),
+            mechanics_json: "{}".to_string(),
+        };
+
+        let err = db
+            .import_manual_with_hook(&manual, &[entry], &[], |_| {
+                Err(DbWriteError::DbError("fallo simulado antes de commit".to_string()))
+            })
+            .unwrap_err();
+        assert!(matches!(err, DbWriteError::DbError(_)));
+        assert!(!db.list_manuals().iter().any(|m| m.id == "manual-commit-fail"));
+        assert!(!db
+            .list_compendium(false)
+            .iter()
+            .any(|e| e.id == "entry-commit-fail"));
+
+        drop(db);
+        let _ = std::fs::remove_file(&p);
+        let _ = std::fs::remove_file(p.with_extension("db-shm"));
+        let _ = std::fs::remove_file(p.with_extension("db-wal"));
+    }
 }

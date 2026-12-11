@@ -1,16 +1,20 @@
 ﻿use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Path, State,
+        FromRequestParts, Path, State,
     },
-    http::{header::AUTHORIZATION, HeaderMap, StatusCode},
+    http::{header::AUTHORIZATION, request::Parts, HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
 };
 use futures_util::{SinkExt, StreamExt};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    pin::Pin,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -115,6 +119,56 @@ fn require_any_dm_session(
     Ok(identity)
 }
 
+pub struct AuthenticatedSession(pub SessionIdentity);
+
+impl FromRequestParts<AppState> for AuthenticatedSession {
+    type Rejection = (StatusCode, Json<ApiErrorResponse>);
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let identity = require_bearer_session(&parts.headers, state, None)?;
+        Ok(Self(identity))
+    }
+}
+
+pub struct AuthenticatedAnyDm(pub SessionIdentity);
+
+impl FromRequestParts<AppState> for AuthenticatedAnyDm {
+    type Rejection = (StatusCode, Json<ApiErrorResponse>);
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let identity = require_any_dm_session(&parts.headers, state)?;
+        Ok(Self(identity))
+    }
+}
+
+pub struct AuthenticatedRoomDm(pub SessionIdentity);
+
+impl FromRequestParts<AppState> for AuthenticatedRoomDm {
+    type Rejection = (StatusCode, Json<ApiErrorResponse>);
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let params = Path::<HashMap<String, String>>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid_room", "Sala inválida."))?;
+        let room_id = params
+            .get("room_id")
+            .map(|s| s.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "invalid_room", "Sala inválida."))?;
+        let identity = require_dm_session(&parts.headers, state, room_id)?;
+        Ok(Self(identity))
+    }
+}
+
 fn map_db_write_error(err: DbWriteError) -> (StatusCode, Json<ApiErrorResponse>) {
     match err {
         DbWriteError::ProtectedBuiltin => api_error(
@@ -127,6 +181,14 @@ fn map_db_write_error(err: DbWriteError) -> (StatusCode, Json<ApiErrorResponse>)
             "not_found",
             "El recurso solicitado no existe.",
         ),
+        DbWriteError::DbError(detail) => {
+            warn!("Error interno de SQLite en operación REST: {}", detail);
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "No se pudo completar la operación en la base de datos.",
+            )
+        }
     }
 }
 
@@ -404,11 +466,9 @@ pub async fn join_invite_handler(
 }
 
 pub async fn get_session_handler(
-    headers: HeaderMap,
-    State(state): State<AppState>,
-) -> Result<Json<AuthSessionResponse>, (StatusCode, Json<ApiErrorResponse>)> {
-    let identity = require_bearer_session(&headers, &state, None)?;
-    Ok(Json(to_auth_session_response(&identity, None)))
+    AuthenticatedSession(identity): AuthenticatedSession,
+) -> Json<AuthSessionResponse> {
+    Json(to_auth_session_response(&identity, None))
 }
 
 pub async fn logout_handler(
@@ -426,12 +486,11 @@ pub async fn logout_handler(
 }
 
 pub async fn create_invite_handler(
+    AuthenticatedRoomDm(identity): AuthenticatedRoomDm,
     Path(room_id): Path<String>,
-    headers: HeaderMap,
     State(state): State<AppState>,
     Json(payload): Json<CreateInviteRequest>,
 ) -> Result<(StatusCode, Json<CreateInviteResponse>), (StatusCode, Json<ApiErrorResponse>)> {
-    let identity = require_dm_session(&headers, &state, &room_id)?;
     let invite_code = generate_invite_code()
         .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "entropy_error", e))?;
     let max_uses = payload.max_uses.clamp(1, MAX_INVITE_USES);
@@ -457,20 +516,18 @@ pub async fn create_invite_handler(
 }
 
 pub async fn list_invites_handler(
+    AuthenticatedRoomDm(_dm): AuthenticatedRoomDm,
     Path(room_id): Path<String>,
-    headers: HeaderMap,
     State(state): State<AppState>,
-) -> Result<Json<Vec<InviteSummary>>, (StatusCode, Json<ApiErrorResponse>)> {
-    let _ = require_dm_session(&headers, &state, &room_id)?;
-    Ok(Json(state.db.list_room_invites(&room_id)))
+) -> Json<Vec<InviteSummary>> {
+    Json(state.db.list_room_invites(&room_id))
 }
 
 pub async fn revoke_invite_handler(
+    AuthenticatedRoomDm(_dm): AuthenticatedRoomDm,
     Path((room_id, invite_id)): Path<(String, String)>,
-    headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Result<StatusCode, (StatusCode, Json<ApiErrorResponse>)> {
-    let _ = require_dm_session(&headers, &state, &room_id)?;
     if state.db.revoke_invite(&room_id, &invite_id) {
         Ok(StatusCode::NO_CONTENT)
     } else {
@@ -483,20 +540,18 @@ pub async fn revoke_invite_handler(
 }
 
 pub async fn list_sessions_handler(
+    AuthenticatedRoomDm(_dm): AuthenticatedRoomDm,
     Path(room_id): Path<String>,
-    headers: HeaderMap,
     State(state): State<AppState>,
-) -> Result<Json<Vec<SessionSummary>>, (StatusCode, Json<ApiErrorResponse>)> {
-    let _ = require_dm_session(&headers, &state, &room_id)?;
-    Ok(Json(state.db.list_room_sessions(&room_id)))
+) -> Json<Vec<SessionSummary>> {
+    Json(state.db.list_room_sessions(&room_id))
 }
 
 pub async fn revoke_session_handler(
+    AuthenticatedRoomDm(_dm): AuthenticatedRoomDm,
     Path((room_id, session_id)): Path<(String, String)>,
-    headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Result<StatusCode, (StatusCode, Json<ApiErrorResponse>)> {
-    let _ = require_dm_session(&headers, &state, &room_id)?;
     if state.db.revoke_session_by_id(&room_id, &session_id) {
         state
             .notify_session_control(
@@ -515,17 +570,16 @@ pub async fn revoke_session_handler(
 }
 
 pub async fn delete_campaign_handler(
+    AuthenticatedRoomDm(_dm): AuthenticatedRoomDm,
     Path(room_id): Path<String>,
-    headers: HeaderMap,
     State(state): State<AppState>,
-) -> Result<StatusCode, (StatusCode, Json<ApiErrorResponse>)> {
-    let _dm = require_dm_session(&headers, &state, &room_id)?;
+) -> StatusCode {
     {
         let mut rooms = state.rooms.write().await;
         rooms.remove(&room_id);
     }
     state.db.delete_campaign(&room_id);
-    Ok(StatusCode::NO_CONTENT)
+    StatusCode::NO_CONTENT
 }
 
 #[derive(Deserialize)]
@@ -570,11 +624,10 @@ pub async fn list_manuals_handler(State(state): State<AppState>) -> Json<Vec<Man
 }
 
 pub async fn import_manual_handler(
-    headers: HeaderMap,
+    AuthenticatedAnyDm(_dm): AuthenticatedAnyDm,
     State(state): State<AppState>,
     Json(payload): Json<ImportManualRequest>,
 ) -> Result<(StatusCode, Json<ManualInfo>), (StatusCode, Json<ApiErrorResponse>)> {
-    let _dm = require_any_dm_session(&headers, &state)?;
     let raw_id = payload.id.unwrap_or_default().trim().to_string();
     let manual_id = if raw_id.is_empty() {
         format!("manual-{}", &Uuid::new_v4().to_string()[..8])
@@ -627,12 +680,11 @@ pub async fn import_manual_handler(
 }
 
 pub async fn toggle_manual_handler(
+    AuthenticatedAnyDm(_dm): AuthenticatedAnyDm,
     Path(id): Path<String>,
-    headers: HeaderMap,
     State(state): State<AppState>,
     Json(payload): Json<ToggleManualRequest>,
 ) -> Result<StatusCode, (StatusCode, Json<ApiErrorResponse>)> {
-    let _dm = require_any_dm_session(&headers, &state)?;
     if state.db.toggle_manual(&id, payload.enabled) {
         Ok(StatusCode::NO_CONTENT)
     } else {
@@ -645,11 +697,10 @@ pub async fn toggle_manual_handler(
 }
 
 pub async fn delete_manual_handler(
+    AuthenticatedAnyDm(_dm): AuthenticatedAnyDm,
     Path(id): Path<String>,
-    headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Result<StatusCode, (StatusCode, Json<ApiErrorResponse>)> {
-    let _dm = require_any_dm_session(&headers, &state)?;
     state.db.delete_manual(&id).map_err(map_db_write_error)?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -659,11 +710,10 @@ pub async fn list_compendium_handler(State(state): State<AppState>) -> Json<Vec<
 }
 
 pub async fn upsert_compendium_handler(
-    headers: HeaderMap,
+    AuthenticatedAnyDm(_dm): AuthenticatedAnyDm,
     State(state): State<AppState>,
     Json(mut entry): Json<CompendiumEntry>,
 ) -> Result<Json<CompendiumEntry>, (StatusCode, Json<ApiErrorResponse>)> {
-    let _dm = require_any_dm_session(&headers, &state)?;
     if entry.id.trim().is_empty() {
         entry.id = Uuid::new_v4().to_string();
     }
@@ -678,11 +728,10 @@ pub async fn upsert_compendium_handler(
 }
 
 pub async fn delete_compendium_handler(
+    AuthenticatedAnyDm(_dm): AuthenticatedAnyDm,
     Path(id): Path<String>,
-    headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Result<StatusCode, (StatusCode, Json<ApiErrorResponse>)> {
-    let _dm = require_any_dm_session(&headers, &state)?;
     state
         .db
         .delete_compendium_entry(&id)
@@ -695,11 +744,10 @@ pub async fn list_assets_handler(State(state): State<AppState>) -> Json<Vec<Asse
 }
 
 pub async fn create_asset_handler(
-    headers: HeaderMap,
+    AuthenticatedAnyDm(_dm): AuthenticatedAnyDm,
     State(state): State<AppState>,
     Json(mut asset): Json<AssetItem>,
-) -> Result<(StatusCode, Json<AssetItem>), (StatusCode, Json<ApiErrorResponse>)> {
-    let _dm = require_any_dm_session(&headers, &state)?;
+) -> (StatusCode, Json<AssetItem>) {
     if asset.id.trim().is_empty() {
         asset.id = Uuid::new_v4().to_string();
     }
@@ -710,15 +758,14 @@ pub async fn create_asset_handler(
             .unwrap_or(0);
     }
     state.db.save_asset(&asset);
-    Ok((StatusCode::CREATED, Json(asset)))
+    (StatusCode::CREATED, Json(asset))
 }
 
 pub async fn delete_asset_handler(
+    AuthenticatedAnyDm(_dm): AuthenticatedAnyDm,
     Path(id): Path<String>,
-    headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Result<StatusCode, (StatusCode, Json<ApiErrorResponse>)> {
-    let _dm = require_any_dm_session(&headers, &state)?;
     if state.db.delete_asset(&id) {
         Ok(StatusCode::NO_CONTENT)
     } else {
@@ -735,11 +782,10 @@ pub async fn list_asset_folders_handler(State(state): State<AppState>) -> Json<V
 }
 
 pub async fn save_asset_folder_handler(
-    headers: HeaderMap,
+    AuthenticatedAnyDm(_dm): AuthenticatedAnyDm,
     State(state): State<AppState>,
     Json(mut folder): Json<AssetFolder>,
-) -> Result<(StatusCode, Json<AssetFolder>), (StatusCode, Json<ApiErrorResponse>)> {
-    let _dm = require_any_dm_session(&headers, &state)?;
+) -> (StatusCode, Json<AssetFolder>) {
     if folder.id.trim().is_empty() {
         folder.id = Uuid::new_v4().to_string();
     }
@@ -747,15 +793,14 @@ pub async fn save_asset_folder_handler(
         folder.name = "Nueva carpeta".to_string();
     }
     state.db.save_asset_folder(&folder);
-    Ok((StatusCode::CREATED, Json(folder)))
+    (StatusCode::CREATED, Json(folder))
 }
 
 pub async fn delete_asset_folder_handler(
+    AuthenticatedAnyDm(_dm): AuthenticatedAnyDm,
     Path(id): Path<String>,
-    headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Result<StatusCode, (StatusCode, Json<ApiErrorResponse>)> {
-    let _dm = require_any_dm_session(&headers, &state)?;
     if state.db.delete_asset_folder(&id) {
         Ok(StatusCode::NO_CONTENT)
     } else {
@@ -840,8 +885,25 @@ fn is_token_owned_by(token: &Token, identity: &SessionIdentity) -> bool {
     if owner == "__GM__" {
         return false;
     }
+    // Propiedad estricta por identificador único e inmutable del jugador (nunca por nombre visible)
     owner.eq_ignore_ascii_case(&identity.player_id)
-        || owner.eq_ignore_ascii_case(&identity.player_name)
+}
+
+fn duration_until_unix_ts(expires_at: i64) -> Duration {
+    if expires_at <= 0 {
+        return Duration::ZERO;
+    }
+    let target = UNIX_EPOCH + Duration::from_secs(expires_at as u64);
+    target
+        .duration_since(SystemTime::now())
+        .unwrap_or(Duration::ZERO)
+}
+
+async fn wait_for_session_expiry(sleep_opt: &mut Option<Pin<Box<tokio::time::Sleep>>>) {
+    match sleep_opt {
+        Some(sleep) => sleep.as_mut().await,
+        None => std::future::pending().await,
+    }
 }
 
 fn can_control_token(
@@ -940,6 +1002,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
     let mut auth_identity: Option<SessionIdentity> = None;
     let mut room_opt: Option<Room> = None;
     let mut rx_room: Option<broadcast::Receiver<String>> = None;
+    let mut expiry_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
 
     info!(
         "Conexión WebSocket entrante en sala '{}' (conn={})",
@@ -961,6 +1024,16 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                 if let Ok(json) = serde_json::to_string(&ServerMessage::AuthError {
                     code: code.to_string(),
                     message,
+                }) {
+                    let _ = ws_sender.send(Message::Text(json.into())).await;
+                    let _ = ws_sender.close().await;
+                }
+                break;
+            }
+            _ = wait_for_session_expiry(&mut expiry_sleep) => {
+                if let Ok(json) = serde_json::to_string(&ServerMessage::AuthError {
+                    code: "session_expired".to_string(),
+                    message: "Tu sesión expiró.".to_string(),
                 }) {
                     let _ = ws_sender.send(Message::Text(json.into())).await;
                     let _ = ws_sender.close().await;
@@ -1261,6 +1334,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 identity.room_id,
                                 identity.role.as_str()
                             );
+                            expiry_sleep = Some(Box::pin(tokio::time::sleep(
+                                duration_until_unix_ts(identity.expires_at),
+                            )));
                             auth_identity = Some(identity);
                             room_opt = Some(room);
                         }
@@ -1286,12 +1362,10 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     continue;
                 };
 
-                if now_unix_secs() >= identity.expires_at
-                    || !state.db.is_session_active(&identity.session_id)
-                {
+                if now_unix_secs() >= identity.expires_at {
                     if let Ok(json) = serde_json::to_string(&ServerMessage::AuthError {
                         code: "session_expired".to_string(),
-                        message: "Tu sesión expiró o fue revocada.".to_string(),
+                        message: "Tu sesión expiró.".to_string(),
                     }) {
                         let _ = ws_sender.send(Message::Text(json.into())).await;
                         let _ = ws_sender.close().await;
@@ -1709,7 +1783,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             }
                             (
                                 "tokens".to_string(),
-                                Some(identity.player_name.clone()),
+                                Some(identity.player_id.clone()),
                                 "players".to_string(),
                                 false,
                             )
