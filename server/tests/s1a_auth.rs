@@ -12,9 +12,13 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tower::ServiceExt;
 use uuid::Uuid;
 use vtt_server::{
-    auth::{generate_invite_code, generate_session_token, hash_token, DEFAULT_SESSION_TTL_SECS},
+    auth::{
+        generate_invite_code, generate_session_token, hash_host_credential,
+        hash_host_credential_for_migration, hash_token, verify_host_credential,
+        DEFAULT_SESSION_TTL_SECS,
+    },
     build_router,
-    db::Db,
+    db::{migrate_legacy_host_credentials, migrate_legacy_host_credentials_with, Db},
     state::AppState,
 };
 
@@ -898,4 +902,182 @@ async fn mesa_1_bootstraps_and_supports_dm_and_invite_flow() {
     assert_eq!(join_st, StatusCode::OK);
     assert_eq!(join_body["room_id"], "mesa-1");
     assert_eq!(join_body["role"], "player");
+}
+
+#[test]
+fn legacy_migration_never_loses_secret_on_hash_or_insert_failure_and_is_idempotent() {
+    let tmp = TempDbFile::new("s1a_migration_safety");
+
+    // Inicializar esquema mediante Db::open y luego preparar escenarios de migración
+    {
+        let _db = Db::open(tmp.path_str()).unwrap();
+    }
+
+    // Caso A: Ya existe una credencial Argon2id válida -> conserva el hash existente y limpia gm_secret
+    let existing_hash = hash_host_credential("CredencialExistente2026!").unwrap();
+    {
+        let mut conn = Connection::open(tmp.path_str()).unwrap();
+        conn.execute(
+            "INSERT INTO campaigns (id, name, description, gm_secret, created_at)
+             VALUES ('sala-con-hash', 'Con Hash', '', 'viejo-pin', 1000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO room_host_credentials (room_id, credential_hash, created_at, rotated_at)
+             VALUES ('sala-con-hash', ?1, 1000, 1000)",
+            params![&existing_hash],
+        )
+        .unwrap();
+
+        let migrated = migrate_legacy_host_credentials(&mut conn).unwrap();
+        assert_eq!(migrated, 1);
+
+        let cleared: String = conn
+            .query_row(
+                "SELECT gm_secret FROM campaigns WHERE id = 'sala-con-hash'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(cleared, "");
+
+        let stored_hash: String = conn
+            .query_row(
+                "SELECT credential_hash FROM room_host_credentials WHERE room_id = 'sala-con-hash'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_hash, existing_hash);
+        assert!(verify_host_credential("CredencialExistente2026!", &stored_hash));
+    }
+
+    // Caso B: Fallo al generar el hash -> conserva intacto gm_secret y no inserta nada
+    {
+        let mut conn = Connection::open(tmp.path_str()).unwrap();
+        conn.execute(
+            "INSERT INTO campaigns (id, name, description, gm_secret, created_at)
+             VALUES ('sala-hash-fail', 'Fallo Hash', '', 'secreto-intacto', 1000)",
+            [],
+        )
+        .unwrap();
+
+        let err = migrate_legacy_host_credentials_with(&mut conn, |_| {
+            Err("fallo simulado de Argon2".to_string())
+        })
+        .unwrap_err();
+        assert!(err.contains("fallo simulado de Argon2"));
+
+        let still_there: String = conn
+            .query_row(
+                "SELECT gm_secret FROM campaigns WHERE id = 'sala-hash-fail'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(still_there, "secreto-intacto");
+
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM room_host_credentials WHERE room_id = 'sala-hash-fail'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
+    // Caso C: Fallo de inserción en room_host_credentials -> rollback y conservación de gm_secret
+    {
+        let mut conn = Connection::open(tmp.path_str()).unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER block_cred_insert
+             BEFORE INSERT ON room_host_credentials
+             WHEN NEW.room_id = 'sala-hash-fail'
+             BEGIN
+                 SELECT RAISE(ABORT, 'insercion bloqueada');
+             END;",
+        )
+        .unwrap();
+
+        let err = migrate_legacy_host_credentials_with(
+            &mut conn,
+            hash_host_credential_for_migration,
+        )
+        .unwrap_err();
+        assert!(err.contains("insercion bloqueada"));
+
+        let still_there: String = conn
+            .query_row(
+                "SELECT gm_secret FROM campaigns WHERE id = 'sala-hash-fail'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(still_there, "secreto-intacto");
+
+        conn.execute_batch("DROP TRIGGER block_cred_insert;").unwrap();
+    }
+
+    // Caso D: Fallo al limpiar gm_secret tras insertar -> la transacción revierte también el INSERT
+    {
+        let mut conn = Connection::open(tmp.path_str()).unwrap();
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER block_campaign_clear
+             BEFORE UPDATE OF gm_secret ON campaigns
+             WHEN OLD.id = 'sala-hash-fail'
+             BEGIN
+                 SELECT RAISE(ABORT, 'limpieza bloqueada');
+             END;",
+        )
+        .unwrap();
+
+        let err = migrate_legacy_host_credentials(&mut conn).unwrap_err();
+        assert!(err.contains("limpieza bloqueada"));
+
+        let still_there: String = conn
+            .query_row(
+                "SELECT gm_secret FROM campaigns WHERE id = 'sala-hash-fail'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(still_there, "secreto-intacto");
+
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM room_host_credentials WHERE room_id = 'sala-hash-fail'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 0);
+
+        conn.execute_batch("DROP TRIGGER block_campaign_clear;").unwrap();
+    }
+
+    // Caso E: Reinicio / repetición tras resolver bloqueos -> migra exactamente una vez y luego es idempotente
+    {
+        let db1 = Db::open(tmp.path_str()).unwrap();
+        assert!(db1.verify_host_credential("sala-hash-fail", Some("secreto-intacto")));
+        drop(db1);
+
+        let db2 = Db::open(tmp.path_str()).unwrap();
+        assert!(db2.verify_host_credential("sala-hash-fail", Some("secreto-intacto")));
+        assert!(db2.verify_host_credential("sala-con-hash", Some("CredencialExistente2026!")));
+
+        let mut conn = Connection::open(tmp.path_str()).unwrap();
+        let repeated = migrate_legacy_host_credentials(&mut conn).unwrap();
+        assert_eq!(repeated, 0);
+
+        let rows: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM room_host_credentials WHERE room_id = 'sala-hash-fail'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rows, 1);
+    }
 }

@@ -23,6 +23,7 @@ pub const MAX_HOST_CREDENTIAL_LEN: usize = 128;
 pub const RATE_LIMIT_WINDOW_SECS: u64 = 60;
 pub const RATE_LIMIT_MAX_FAILURES: usize = 10;
 pub const RATE_LIMIT_MAX_ENTRIES: usize = 1_024;
+pub const RATE_LIMIT_OVERFLOW_BUCKETS: usize = 256;
 const RATE_LIMIT_SWEEP_EVERY_OPS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -200,6 +201,12 @@ fn hash_host_credential_raw(trimmed: &str) -> Result<String, String> {
     Ok(hash.to_string())
 }
 
+/// Verifica si una cadena corresponde a un hash Argon2id sintácticamente válido.
+pub fn is_valid_host_credential_hash(stored_hash: &str) -> bool {
+    let trimmed = stored_hash.trim();
+    trimmed.starts_with("$argon2id$") && PasswordHash::new(trimmed).is_ok()
+}
+
 /// Verifica una credencial contra su hash Argon2id almacenado.
 pub fn verify_host_credential(provided: &str, stored_hash: &str) -> bool {
     let trimmed = provided.trim();
@@ -232,25 +239,36 @@ pub fn sanitize_display_name(raw: Option<&str>, fallback: &str) -> String {
 
 struct RateLimitState {
     attempts: HashMap<[u8; 32], VecDeque<Instant>>,
-    overflow: VecDeque<Instant>,
+    /// Cubos deterministas de desbordamiento particionados por hash; cada cubo queda acotado a `max_failures`.
+    overflow: Vec<VecDeque<([u8; 32], Instant)>>,
     last_sweep: Instant,
     ops_since_sweep: usize,
 }
 
 /// Limitador acotado por ventana deslizante para frenar fuerza bruta y enumeración sin crecimiento ilimitado de memoria.
+///
+/// Capacidad y comportamiento ante saturación:
+/// - Mantiene hasta `max_entries` claves individuales exactas (por defecto `1_024`).
+/// - Cuando todas las ranuras activas están ocupadas con entradas vigentes, nunca expulsa claves protegidas ni amplía el mapa:
+///   enruta los fallos adicionales a `overflow_buckets` cubos deterministas (por defecto `256`) indexados por hash de clave.
+/// - Cada cubo de desbordamiento está acotado a `max_failures` marcas temporales, lo que limita la memoria total de desbordamiento
+///   a `overflow_buckets * max_failures` entradas y aplica bloqueo fail-closed por cubo sin provocar un bloqueo global inmediato
+///   sobre claves no relacionadas en otros cubos.
 pub struct AuthRateLimiter {
     window_secs: u64,
     max_failures: usize,
     max_entries: usize,
+    overflow_buckets: usize,
     state: Mutex<RateLimitState>,
 }
 
 impl Default for AuthRateLimiter {
     fn default() -> Self {
-        Self::with_capacity(
+        Self::with_capacity_and_overflow_buckets(
             RATE_LIMIT_WINDOW_SECS,
             RATE_LIMIT_MAX_FAILURES,
             RATE_LIMIT_MAX_ENTRIES,
+            RATE_LIMIT_OVERFLOW_BUCKETS,
         )
     }
 }
@@ -261,13 +279,29 @@ impl AuthRateLimiter {
     }
 
     pub fn with_capacity(window_secs: u64, max_failures: usize, max_entries: usize) -> Self {
+        Self::with_capacity_and_overflow_buckets(
+            window_secs,
+            max_failures,
+            max_entries,
+            RATE_LIMIT_OVERFLOW_BUCKETS,
+        )
+    }
+
+    pub fn with_capacity_and_overflow_buckets(
+        window_secs: u64,
+        max_failures: usize,
+        max_entries: usize,
+        overflow_buckets: usize,
+    ) -> Self {
+        let buckets = overflow_buckets.max(1);
         Self {
             window_secs: window_secs.max(1),
             max_failures: max_failures.max(1),
             max_entries: max_entries.max(1),
+            overflow_buckets: buckets,
             state: Mutex::new(RateLimitState {
                 attempts: HashMap::new(),
-                overflow: VecDeque::new(),
+                overflow: vec![VecDeque::new(); buckets],
                 last_sweep: Instant::now(),
                 ops_since_sweep: 0,
             }),
@@ -278,6 +312,10 @@ impl AuthRateLimiter {
         self.max_entries
     }
 
+    pub fn overflow_buckets(&self) -> usize {
+        self.overflow_buckets
+    }
+
     pub fn entry_count(&self) -> usize {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         state.attempts.len()
@@ -286,7 +324,15 @@ impl AuthRateLimiter {
     #[cfg(test)]
     pub(crate) fn overflow_count(&self) -> usize {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.overflow.len()
+        state.overflow.iter().map(|bucket| bucket.len()).sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn overflow_bucket_count_for(&self, key: &str) -> usize {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let hashed = Self::hash_key(key);
+        let idx = Self::overflow_bucket_index(&hashed, state.overflow.len());
+        state.overflow[idx].len()
     }
 
     fn hash_key(key: &str) -> [u8; 32] {
@@ -294,9 +340,28 @@ impl AuthRateLimiter {
         digest.into()
     }
 
+    fn overflow_bucket_index(hashed_key: &[u8; 32], bucket_count: usize) -> usize {
+        let raw = u16::from_be_bytes([hashed_key[0], hashed_key[1]]) as usize;
+        raw % bucket_count.max(1)
+    }
+
     fn prune_queue(queue: &mut VecDeque<Instant>, now: Instant, window: Duration) {
         while let Some(&front) = queue.front() {
             if now.saturating_duration_since(front) >= window {
+                queue.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn prune_overflow_queue(
+        queue: &mut VecDeque<([u8; 32], Instant)>,
+        now: Instant,
+        window: Duration,
+    ) {
+        while let Some(&(_, front_ts)) = queue.front() {
+            if now.saturating_duration_since(front_ts) >= window {
                 queue.pop_front();
             } else {
                 break;
@@ -310,7 +375,9 @@ impl AuthRateLimiter {
             Self::prune_queue(queue, now, window);
             !queue.is_empty()
         });
-        Self::prune_queue(&mut state.overflow, now, window);
+        for bucket in &mut state.overflow {
+            Self::prune_overflow_queue(bucket, now, window);
+        }
         state.last_sweep = now;
         state.ops_since_sweep = 0;
     }
@@ -348,8 +415,10 @@ impl AuthRateLimiter {
         if state.attempts.len() >= self.max_entries {
             self.prune_expired(&mut state, now);
             if state.attempts.len() >= self.max_entries {
-                Self::prune_queue(&mut state.overflow, now, window);
-                return state.overflow.len() >= self.max_failures;
+                let idx = Self::overflow_bucket_index(&hashed_key, state.overflow.len());
+                let bucket = &mut state.overflow[idx];
+                Self::prune_overflow_queue(bucket, now, window);
+                return bucket.len() >= self.max_failures;
             }
         }
 
@@ -386,11 +455,13 @@ impl AuthRateLimiter {
             state.attempts.insert(hashed_key, queue);
         } else {
             // Bajo saturación de claves activas, nunca expulsamos entradas protegidas ni ampliamos el mapa:
-            // registramos en el cubo acotado de desbordamiento.
-            Self::prune_queue(&mut state.overflow, now, window);
-            state.overflow.push_back(now);
-            while state.overflow.len() > self.max_failures {
-                state.overflow.pop_front();
+            // enrutamos al cubo determinista particionado por hash y acotado a `max_failures`.
+            let idx = Self::overflow_bucket_index(&hashed_key, state.overflow.len());
+            let bucket = &mut state.overflow[idx];
+            Self::prune_overflow_queue(bucket, now, window);
+            bucket.push_back((hashed_key, now));
+            while bucket.len() > self.max_failures {
+                bucket.pop_front();
             }
         }
     }
@@ -404,6 +475,8 @@ impl AuthRateLimiter {
         self.maybe_sweep(&mut state, now);
         let hashed_key = Self::hash_key(key);
         state.attempts.remove(&hashed_key);
+        let idx = Self::overflow_bucket_index(&hashed_key, state.overflow.len());
+        state.overflow[idx].retain(|(entry_hash, _)| *entry_hash != hashed_key);
     }
 }
 
@@ -527,7 +600,14 @@ mod tests {
     #[test]
     fn rate_limiter_bounds_memory_under_thousands_of_room_ids() {
         let max_entries = 128;
-        let limiter = AuthRateLimiter::with_capacity(60, 5, max_entries);
+        let overflow_buckets = 64;
+        let max_failures = 5;
+        let limiter = AuthRateLimiter::with_capacity_and_overflow_buckets(
+            60,
+            max_failures,
+            max_entries,
+            overflow_buckets,
+        );
         let base = Instant::now();
 
         for i in 0..5_000 {
@@ -539,18 +619,26 @@ mod tests {
                 limiter.entry_count(),
                 limiter.max_entries()
             );
+            assert!(
+                limiter.overflow_count() <= limiter.overflow_buckets() * max_failures,
+                "el overflow superó el máximo acotado ({} > {})",
+                limiter.overflow_count(),
+                limiter.overflow_buckets() * max_failures
+            );
         }
 
         assert_eq!(limiter.entry_count(), max_entries);
-        assert_eq!(limiter.overflow_count(), 5);
+        assert!(limiter.overflow_count() <= overflow_buckets * max_failures);
     }
 
     #[test]
-    fn rate_limiter_at_capacity_preserves_blocked_keys_and_limits_overflow() {
-        let limiter = AuthRateLimiter::with_capacity(60, 3, 2);
+    fn rate_limiter_at_capacity_preserves_blocked_keys_and_isolates_unknown_buckets() {
+        let overflow_buckets = 64;
+        let limiter =
+            AuthRateLimiter::with_capacity_and_overflow_buckets(60, 3, 2, overflow_buckets);
         let base = Instant::now();
 
-        // Ocupar las 2 ranuras permitidas, dejando room-a bloqueada
+        // Ocupar las 2 ranuras activas, dejando room-a bloqueada y room-b permitida
         for _ in 0..3 {
             limiter.record_failure_at("ip1:room-a", base);
         }
@@ -559,28 +647,75 @@ mod tests {
         assert!(limiter.is_limited_at("ip1:room-a", base));
         assert!(!limiter.is_limited_at("ip1:room-b", base));
 
-        // Claves nuevas más allá del máximo no expulsan room-a y van al cubo de desbordamiento
-        limiter.record_failure_at("ip1:room-fake-1", base);
-        limiter.record_failure_at("ip1:room-fake-2", base);
-        assert!(!limiter.is_limited_at("ip1:room-fake-3", base)); // 2 < max_failures(3)
-        limiter.record_failure_at("ip1:room-fake-3", base);
+        // Elegir dos claves desconocidas que caigan en cubos distintos
+        let target_key = "ip1:room-overflow-target";
+        let target_bucket = AuthRateLimiter::overflow_bucket_index(
+            &AuthRateLimiter::hash_key(target_key),
+            overflow_buckets,
+        );
+        let isolated_key = (0..1_000)
+            .map(|i| format!("ip1:room-isolated-{}", i))
+            .find(|cand| {
+                AuthRateLimiter::overflow_bucket_index(
+                    &AuthRateLimiter::hash_key(cand),
+                    overflow_buckets,
+                ) != target_bucket
+            })
+            .expect("debe existir otra clave en distinto cubo");
+
+        // Saturar únicamente el cubo de target_key: debe bloquear ese cubo, no room-b ni isolated_key
+        limiter.record_failure_at(target_key, base);
+        limiter.record_failure_at(target_key, base);
+        assert!(!limiter.is_limited_at(target_key, base));
+        limiter.record_failure_at(target_key, base);
 
         assert_eq!(limiter.entry_count(), 2);
         assert!(limiter.is_limited_at("ip1:room-a", base));
-        assert!(limiter.is_limited_at("ip1:room-fake-999", base));
+        assert!(!limiter.is_limited_at("ip1:room-b", base));
+        assert!(limiter.is_limited_at(target_key, base));
+        assert!(!limiter.is_limited_at(&isolated_key, base));
 
-        // Tras vencer la ventana, todas las entradas y overflow se purgan y vuelve la operación normal
+        // Tras vencer la ventana, todas las entradas activas y todos los cubos se purgan
         let after = base + Duration::from_secs(61);
         assert!(!limiter.is_limited_at("ip1:room-a", after));
-        assert!(!limiter.is_limited_at("ip1:room-fake-999", after));
+        assert!(!limiter.is_limited_at(target_key, after));
         assert_eq!(limiter.entry_count(), 0);
         assert_eq!(limiter.overflow_count(), 0);
     }
 
     #[test]
+    fn rate_limiter_reset_in_overflow_only_clears_matching_key() {
+        // 1 ranura activa y 1 único cubo compartido para forzar colisión en desbordamiento
+        let limiter = AuthRateLimiter::with_capacity_and_overflow_buckets(60, 4, 1, 1);
+        let base = Instant::now();
+
+        limiter.record_failure_at("active:room-0", base);
+        assert_eq!(limiter.entry_count(), 1);
+
+        limiter.record_failure_at("overflow:room-1", base);
+        limiter.record_failure_at("overflow:room-1", base);
+        limiter.record_failure_at("overflow:room-2", base);
+        limiter.record_failure_at("overflow:room-2", base);
+        assert_eq!(limiter.overflow_bucket_count_for("overflow:room-1"), 4);
+        assert!(limiter.is_limited_at("overflow:room-1", base));
+
+        // Resetear room-1 elimina solo sus 2 fallos y conserva los 2 de room-2
+        limiter.reset_at("overflow:room-1", base);
+        assert_eq!(limiter.overflow_bucket_count_for("overflow:room-2"), 2);
+        assert!(!limiter.is_limited_at("overflow:room-1", base));
+    }
+
+    #[test]
     fn rate_limiter_is_safe_under_concurrent_access() {
         let max_entries = 64;
-        let limiter = Arc::new(AuthRateLimiter::with_capacity(60, 4, max_entries));
+        let overflow_buckets = 32;
+        let max_failures = 4;
+        let limiter = Arc::new(AuthRateLimiter::with_capacity_and_overflow_buckets(
+            60,
+            max_failures,
+            max_entries,
+            overflow_buckets,
+        ));
         let mut handles = Vec::new();
 
         for t in 0..8 {
@@ -594,6 +729,7 @@ mod tests {
                         lim.reset(&key);
                     }
                     assert!(lim.entry_count() <= lim.max_entries());
+                    assert!(lim.overflow_count() <= lim.overflow_buckets() * max_failures);
                 }
             }));
         }
@@ -602,5 +738,6 @@ mod tests {
             h.join().expect("ningún hilo debe fallar por pánico o deadlock");
         }
         assert!(limiter.entry_count() <= limiter.max_entries());
+        assert!(limiter.overflow_count() <= limiter.overflow_buckets() * max_failures);
     }
 }

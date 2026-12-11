@@ -4,8 +4,8 @@ use uuid::Uuid;
 
 use crate::{
     auth::{
-        hash_host_credential_for_migration, now_unix_secs, sanitize_display_name,
-        verify_host_credential, SessionIdentity, SessionRole,
+        hash_host_credential_for_migration, is_valid_host_credential_hash, now_unix_secs,
+        sanitize_display_name, verify_host_credential, SessionIdentity, SessionRole,
     },
     bestiary::builtin_srd_monsters,
     compendium::{builtin_compendium_entries, builtin_srd_manual},
@@ -51,7 +51,7 @@ pub struct Db {
 
 impl Db {
     pub fn open(path: &str) -> Result<Self, rusqlite::Error> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -252,41 +252,12 @@ impl Db {
             [],
         );
 
-        // Migración segura S1-A: convertir secretos DM heredados en texto plano a Argon2id
-        {
-            let mut legacy_rows: Vec<(String, String)> = Vec::new();
-            if let Ok(mut stmt) =
-                conn.prepare("SELECT id, gm_secret FROM campaigns WHERE TRIM(gm_secret) != ''")
-            {
-                if let Ok(iter) = stmt.query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                }) {
-                    legacy_rows = iter.filter_map(Result::ok).collect();
-                }
-            }
-            let now = now_unix_secs();
-            for (cid, raw_secret) in legacy_rows {
-                let already_has_cred: bool = conn
-                    .query_row(
-                        "SELECT EXISTS(SELECT 1 FROM room_host_credentials WHERE room_id = ?1)",
-                        params![&cid],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or(false);
-                if !already_has_cred {
-                    if let Ok(cred_hash) = hash_host_credential_for_migration(&raw_secret) {
-                        let _ = conn.execute(
-                            "INSERT INTO room_host_credentials (room_id, credential_hash, created_at, rotated_at)
-                             VALUES (?1, ?2, ?3, ?3)",
-                            params![&cid, cred_hash, now],
-                        );
-                    }
-                }
-                let _ = conn.execute(
-                    "UPDATE campaigns SET gm_secret = '' WHERE id = ?1",
-                    params![&cid],
-                );
-            }
+        // Migración segura S1-A: convertir secretos DM heredados en texto plano a Argon2id de forma atómica
+        if let Err(err) = migrate_legacy_host_credentials(&mut conn) {
+            eprintln!("[db] Error en migración de credenciales heredadas: {}", err);
+            return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                std::io::Error::new(std::io::ErrorKind::Other, err),
+            )));
         }
 
         // Migración incremental: insertar monstruos y entradas SRD faltantes sin duplicar ni borrar personalizados
@@ -1993,4 +1964,106 @@ impl Db {
             tokens,
         })
     }
+}
+
+/// Migra de forma atómica e idempotente secretos DM heredados (`campaigns.gm_secret`) a `room_host_credentials`.
+pub fn migrate_legacy_host_credentials(conn: &mut Connection) -> Result<usize, String> {
+    migrate_legacy_host_credentials_with(conn, hash_host_credential_for_migration)
+}
+
+/// Implementación inyectable para migrar secretos heredados garantizando que nunca se borre `gm_secret`
+/// si no existe un hash Argon2id válido persistido para esa campaña.
+pub fn migrate_legacy_host_credentials_with<F>(
+    conn: &mut Connection,
+    mut hash_fn: F,
+) -> Result<usize, String>
+where
+    F: FnMut(&str) -> Result<String, String>,
+{
+    let legacy_rows: Vec<(String, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT id, gm_secret FROM campaigns WHERE TRIM(gm_secret) != ''")
+            .map_err(|e| format!("Error preparando consulta de secretos heredados: {}", e))?;
+        let iter = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("Error leyendo secretos heredados: {}", e))?;
+        let mut rows = Vec::new();
+        for item in iter {
+            rows.push(item.map_err(|e| format!("Error decodificando fila heredada: {}", e))?);
+        }
+        rows
+    };
+
+    let mut migrated_count = 0usize;
+    let now = now_unix_secs();
+
+    for (cid, raw_secret) in legacy_rows {
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Error iniciando transacción para {}: {}", cid, e))?;
+
+        let existing_hash: Option<String> = tx
+            .query_row(
+                "SELECT credential_hash FROM room_host_credentials WHERE room_id = ?1",
+                params![&cid],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                format!(
+                    "Error verificando credencial existente para {}: {}",
+                    cid, e
+                )
+            })?;
+
+        match existing_hash {
+            Some(ref stored) => {
+                if !is_valid_host_credential_hash(stored) {
+                    return Err(format!(
+                        "Credencial existente inválida para {}; se conserva gm_secret sin borrar.",
+                        cid
+                    ));
+                }
+            }
+            None => {
+                let cred_hash = hash_fn(&raw_secret).map_err(|e| {
+                    format!(
+                        "Error generando hash Argon2id para {}; se conserva gm_secret: {}",
+                        cid, e
+                    )
+                })?;
+                if !is_valid_host_credential_hash(&cred_hash) {
+                    return Err(format!(
+                        "Hash Argon2id inválido para {}; se conserva gm_secret.",
+                        cid
+                    ));
+                }
+                tx.execute(
+                    "INSERT INTO room_host_credentials (room_id, credential_hash, created_at, rotated_at)
+                     VALUES (?1, ?2, ?3, ?3)",
+                    params![&cid, cred_hash, now],
+                )
+                .map_err(|e| {
+                    format!(
+                        "Error insertando credencial migrada para {}; se conserva gm_secret: {}",
+                        cid, e
+                    )
+                })?;
+            }
+        }
+
+        tx.execute(
+            "UPDATE campaigns SET gm_secret = '' WHERE id = ?1",
+            params![&cid],
+        )
+        .map_err(|e| format!("Error limpiando gm_secret para {}: {}", cid, e))?;
+
+        tx.commit()
+            .map_err(|e| format!("Error confirmando transacción de migración para {}: {}", cid, e))?;
+        migrated_count += 1;
+    }
+
+    Ok(migrated_count)
 }
