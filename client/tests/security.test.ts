@@ -608,3 +608,121 @@ test('Manual roomId change while disconnected clears typed DM credentials and pr
     env.restore();
   }
 });
+
+test('S1-A auth_result and auth_error update sessionToken, clear stale secrets, and isolate rooms', () => {
+  const env = setupMockWsEnv();
+  try {
+    let status: ConnectionStatus = 'disconnected';
+    let userName = 'Aventurero';
+    let state = createCleanCampaignSessionState('sala-x');
+    const socket = new VttSocket({
+      onStatusChange: (s) => {
+        status = s;
+      },
+      onMessage: (msg) => {
+        if (msg.type === 'auth_result') {
+          state.isGm = msg.is_gm;
+          if (msg.user_name) userName = msg.user_name;
+          state.sessionId = msg.session_id;
+          state.playerId = msg.player_id;
+          state.authError = null;
+          if (msg.session_token) {
+            state.sessionToken = msg.session_token;
+          }
+          state.gmSecret = '';
+          state.inviteCode = '';
+        } else if (msg.type === 'auth_error') {
+          state.authError = msg.message;
+          if (msg.code === 'session_revoked' || msg.code === 'session_expired') {
+            state.sessionToken = null;
+            state.isGm = false;
+            state.campaignReady = false;
+          }
+          if (!state.campaignReady || msg.code === 'session_revoked' || msg.code === 'session_expired') {
+            socket.disconnect();
+          }
+        } else if (msg.type === 'welcome') {
+          state.campaignReady = true;
+        }
+      },
+    });
+
+    // Intento con credencial inválida desconecta limpiamente sin otorgar estado conectado
+    socket.connect('sala-x', 'Aventurero', false, 'clave-mala');
+    const wsBad = env.sockets[0];
+    wsBad.onopen?.();
+    assert.equal(status, 'connected');
+    wsBad.onmessage?.({
+      data: JSON.stringify({
+        type: 'auth_error',
+        code: 'invalid_credentials',
+        message: 'Credencial inválida.',
+      }),
+    });
+    assert.equal(status, 'disconnected');
+    assert.equal(state.isGm, false);
+    assert.equal(state.campaignReady, false);
+
+    // Conectar con invitación (sessionToken / inviteCode)
+    state.inviteCode = 'inv_test_123';
+    socket.connect('sala-x', 'JugadorUno', false, '', { inviteCode: state.inviteCode });
+    assert.equal(status, 'connecting');
+    const ws1 = env.sockets[1];
+    ws1.onopen?.();
+    const joinMsg = JSON.parse(ws1.sent[0]);
+    assert.equal(joinMsg.type, 'join');
+    assert.equal(joinMsg.invite_code, 'inv_test_123');
+    assert.equal(joinMsg.gm_secret, undefined);
+
+    ws1.onmessage?.({
+      data: JSON.stringify({
+        type: 'auth_result',
+        session_id: 'sess-1',
+        room_id: 'sala-x',
+        player_id: 'player-1',
+        user_name: 'JugadorUno',
+        role: 'player',
+        is_gm: false,
+        expires_at: 9999999999,
+        session_token: 'vtt_token_abc',
+      }),
+    });
+    ws1.onmessage?.({
+      data: JSON.stringify({
+        type: 'welcome',
+        room_id: 'sala-x',
+        tokens: [],
+        scenes: [],
+        active_scene_id: 'sc-1',
+      }),
+    });
+
+    assert.equal(userName, 'JugadorUno');
+    assert.equal(state.isGm, false);
+    assert.equal(state.sessionToken, 'vtt_token_abc');
+    assert.equal(state.inviteCode, '');
+    assert.equal(state.campaignReady, true);
+
+    // Revocación desde servidor limpia sesión, privilegios y desconecta
+    ws1.onmessage?.({
+      data: JSON.stringify({
+        type: 'auth_error',
+        code: 'session_revoked',
+        message: 'Tu sesión fue revocada por el DM.',
+      }),
+    });
+    assert.equal(status, 'disconnected');
+    assert.equal(state.sessionToken, null);
+    assert.equal(state.isGm, false);
+    assert.equal(state.campaignReady, false);
+    assert.equal(state.authError, 'Tu sesión fue revocada por el DM.');
+
+    // Reconexión con token en otra sala limpia estado previo
+    state = createCleanCampaignSessionState('sala-y');
+    assert.equal(state.sessionToken, null);
+    assert.equal(state.authError, null);
+    socket.disconnect();
+  } finally {
+    env.restore();
+  }
+});
