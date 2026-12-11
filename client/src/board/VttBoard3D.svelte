@@ -4,6 +4,7 @@
   import { buildMiniatureMesh } from '../lib/models3d/miniaturesCatalog';
   import { buildSceneryMesh } from '../lib/models3d/sceneryCatalog';
   import { disposeGroupResources } from '../lib/models3d/thumbnailRenderer';
+  import { canControlTokenInClient } from '../lib/board2d';
   import { sanitizeMediaUrl } from '../lib/security';
   import {
     DEFAULT_AMBIENCE,
@@ -28,6 +29,7 @@
     layersState?: Record<string, LayerConfig>;
     isGm: boolean;
     userName: string;
+    playerId?: string | null;
     selectedTokenId: string | null;
     activeTurnId: string | null;
     latestPing: MapPing | null;
@@ -63,6 +65,7 @@
     layersState = {},
     isGm,
     userName,
+    playerId = null,
     selectedTokenId,
     activeTurnId,
     latestPing,
@@ -161,11 +164,12 @@
   }
 
   function canControlToken(tok: Token): boolean {
-    if (!isGm && layersState[tok.layer]?.locked) return false;
-    if (isGm) return true;
-    if (!tok.owner) return true;
-    if (tok.owner === '__GM__') return false;
-    return tok.owner.trim().toLowerCase() === userName.trim().toLowerCase();
+    return canControlTokenInClient(tok, {
+      effectiveIsGm: isGm,
+      playerId,
+      layersState,
+      gmBypassesLayerLock: true,
+    });
   }
 
   function segmentsIntersect(

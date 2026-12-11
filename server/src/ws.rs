@@ -1,15 +1,20 @@
 ﻿use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Path, State,
+        FromRequestParts, Path, State,
     },
-    http::{header::AUTHORIZATION, HeaderMap, StatusCode},
+    http::{header::AUTHORIZATION, request::Parts, HeaderMap, StatusCode},
     response::IntoResponse,
     Json,
 };
 use futures_util::{SinkExt, StreamExt};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    pin::Pin,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -21,12 +26,13 @@ use crate::{
         SessionRole, DEFAULT_INVITE_TTL_SECS, DEFAULT_SESSION_TTL_SECS, MAX_INVITE_TTL_SECS,
         MAX_INVITE_USES,
     },
+    db::DbWriteError,
     dice::roll_expression,
     protocol::{
         AssetFolder, AssetItem, AudioState, AuthSessionResponse, CampaignInfo, CharacterSheet,
         ClientMessage, CompendiumEntry, CreateCampaignResponse, CreateInviteResponse, DrawPoint,
-        FogReveal, InventoryItem, InviteSummary, ManualInfo, MapDrawing, MonsterTemplate,
-        PinnedTemplate, RoomUser, ServerMessage, SessionSummary, Token, Wall,
+        FogReveal, InventoryItem, InviteSummary, LayerConfig, ManualInfo, MapDrawing,
+        MonsterTemplate, PinnedTemplate, RoomUser, ServerMessage, SessionSummary, Token, Wall,
     },
     state::{AppState, Room, SessionControl},
 };
@@ -96,6 +102,94 @@ fn require_dm_session(
         ));
     }
     Ok(identity)
+}
+
+fn require_any_dm_session(
+    headers: &HeaderMap,
+    state: &AppState,
+) -> Result<SessionIdentity, (StatusCode, Json<ApiErrorResponse>)> {
+    let identity = require_bearer_session(headers, state, None)?;
+    if !identity.role.is_dm() {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Solo un Director de Juego (DM) autenticado puede realizar esta operación.",
+        ));
+    }
+    Ok(identity)
+}
+
+pub struct AuthenticatedSession(pub SessionIdentity);
+
+impl FromRequestParts<AppState> for AuthenticatedSession {
+    type Rejection = (StatusCode, Json<ApiErrorResponse>);
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let identity = require_bearer_session(&parts.headers, state, None)?;
+        Ok(Self(identity))
+    }
+}
+
+pub struct AuthenticatedAnyDm(pub SessionIdentity);
+
+impl FromRequestParts<AppState> for AuthenticatedAnyDm {
+    type Rejection = (StatusCode, Json<ApiErrorResponse>);
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let identity = require_any_dm_session(&parts.headers, state)?;
+        Ok(Self(identity))
+    }
+}
+
+pub struct AuthenticatedRoomDm(pub SessionIdentity);
+
+impl FromRequestParts<AppState> for AuthenticatedRoomDm {
+    type Rejection = (StatusCode, Json<ApiErrorResponse>);
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let params = Path::<HashMap<String, String>>::from_request_parts(parts, state)
+            .await
+            .map_err(|_| api_error(StatusCode::BAD_REQUEST, "invalid_room", "Sala inválida."))?;
+        let room_id = params
+            .get("room_id")
+            .map(|s| s.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "invalid_room", "Sala inválida."))?;
+        let identity = require_dm_session(&parts.headers, state, room_id)?;
+        Ok(Self(identity))
+    }
+}
+
+fn map_db_write_error(err: DbWriteError) -> (StatusCode, Json<ApiErrorResponse>) {
+    match err {
+        DbWriteError::ProtectedBuiltin => api_error(
+            StatusCode::FORBIDDEN,
+            "protected_builtin",
+            "Los manuales y entradas integradas del sistema no pueden modificarse ni eliminarse.",
+        ),
+        DbWriteError::NotFound => api_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "El recurso solicitado no existe.",
+        ),
+        DbWriteError::DbError(detail) => {
+            warn!("Error interno de SQLite en operación REST: {}", detail);
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "No se pudo completar la operación en la base de datos.",
+            )
+        }
+    }
 }
 
 fn to_auth_session_response(identity: &SessionIdentity, token: Option<String>) -> AuthSessionResponse {
@@ -197,6 +291,15 @@ pub async fn create_campaign_handler(
         payload.name.trim().to_string()
     };
 
+    let limiter_key = format!("create:{}", id);
+    if state.auth_limiter.is_limited(&limiter_key) {
+        return Err(api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Demasiados intentos de creación para esta sala. Espera un momento antes de volver a intentar.",
+        ));
+    }
+
     let provided_secret = payload.gm_secret.trim().to_string();
     let (raw_secret, generated_secret) = if provided_secret.is_empty() {
         let generated = generate_host_credential()
@@ -206,15 +309,22 @@ pub async fn create_campaign_handler(
         (provided_secret, None)
     };
 
-    let cred_hash = hash_host_credential(&raw_secret)
-        .map_err(|e| api_error(StatusCode::BAD_REQUEST, "invalid_credential", e))?;
+    let cred_hash = match hash_host_credential(&raw_secret) {
+        Ok(h) => h,
+        Err(e) => {
+            state.auth_limiter.record_failure(&limiter_key);
+            return Err(api_error(StatusCode::BAD_REQUEST, "invalid_credential", e));
+        }
+    };
 
     if let Err(err) = state
         .db
         .create_campaign(&id, &name, payload.description.trim(), &cred_hash)
     {
+        state.auth_limiter.record_failure(&limiter_key);
         return Err(api_error(StatusCode::CONFLICT, "room_exists", err));
     }
+    state.auth_limiter.reset(&limiter_key);
 
     // Pre-crear la sala/escena inicial para que tenga al menos 1 escena
     let _ = state.get_or_create_room(&id).await;
@@ -356,11 +466,9 @@ pub async fn join_invite_handler(
 }
 
 pub async fn get_session_handler(
-    headers: HeaderMap,
-    State(state): State<AppState>,
-) -> Result<Json<AuthSessionResponse>, (StatusCode, Json<ApiErrorResponse>)> {
-    let identity = require_bearer_session(&headers, &state, None)?;
-    Ok(Json(to_auth_session_response(&identity, None)))
+    AuthenticatedSession(identity): AuthenticatedSession,
+) -> Json<AuthSessionResponse> {
+    Json(to_auth_session_response(&identity, None))
 }
 
 pub async fn logout_handler(
@@ -378,12 +486,11 @@ pub async fn logout_handler(
 }
 
 pub async fn create_invite_handler(
+    AuthenticatedRoomDm(identity): AuthenticatedRoomDm,
     Path(room_id): Path<String>,
-    headers: HeaderMap,
     State(state): State<AppState>,
     Json(payload): Json<CreateInviteRequest>,
 ) -> Result<(StatusCode, Json<CreateInviteResponse>), (StatusCode, Json<ApiErrorResponse>)> {
-    let identity = require_dm_session(&headers, &state, &room_id)?;
     let invite_code = generate_invite_code()
         .map_err(|e| api_error(StatusCode::INTERNAL_SERVER_ERROR, "entropy_error", e))?;
     let max_uses = payload.max_uses.clamp(1, MAX_INVITE_USES);
@@ -409,20 +516,18 @@ pub async fn create_invite_handler(
 }
 
 pub async fn list_invites_handler(
+    AuthenticatedRoomDm(_dm): AuthenticatedRoomDm,
     Path(room_id): Path<String>,
-    headers: HeaderMap,
     State(state): State<AppState>,
-) -> Result<Json<Vec<InviteSummary>>, (StatusCode, Json<ApiErrorResponse>)> {
-    let _ = require_dm_session(&headers, &state, &room_id)?;
-    Ok(Json(state.db.list_room_invites(&room_id)))
+) -> Json<Vec<InviteSummary>> {
+    Json(state.db.list_room_invites(&room_id))
 }
 
 pub async fn revoke_invite_handler(
+    AuthenticatedRoomDm(_dm): AuthenticatedRoomDm,
     Path((room_id, invite_id)): Path<(String, String)>,
-    headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Result<StatusCode, (StatusCode, Json<ApiErrorResponse>)> {
-    let _ = require_dm_session(&headers, &state, &room_id)?;
     if state.db.revoke_invite(&room_id, &invite_id) {
         Ok(StatusCode::NO_CONTENT)
     } else {
@@ -435,20 +540,18 @@ pub async fn revoke_invite_handler(
 }
 
 pub async fn list_sessions_handler(
+    AuthenticatedRoomDm(_dm): AuthenticatedRoomDm,
     Path(room_id): Path<String>,
-    headers: HeaderMap,
     State(state): State<AppState>,
-) -> Result<Json<Vec<SessionSummary>>, (StatusCode, Json<ApiErrorResponse>)> {
-    let _ = require_dm_session(&headers, &state, &room_id)?;
-    Ok(Json(state.db.list_room_sessions(&room_id)))
+) -> Json<Vec<SessionSummary>> {
+    Json(state.db.list_room_sessions(&room_id))
 }
 
 pub async fn revoke_session_handler(
+    AuthenticatedRoomDm(_dm): AuthenticatedRoomDm,
     Path((room_id, session_id)): Path<(String, String)>,
-    headers: HeaderMap,
     State(state): State<AppState>,
 ) -> Result<StatusCode, (StatusCode, Json<ApiErrorResponse>)> {
-    let _ = require_dm_session(&headers, &state, &room_id)?;
     if state.db.revoke_session_by_id(&room_id, &session_id) {
         state
             .notify_session_control(
@@ -467,6 +570,7 @@ pub async fn revoke_session_handler(
 }
 
 pub async fn delete_campaign_handler(
+    AuthenticatedRoomDm(_dm): AuthenticatedRoomDm,
     Path(room_id): Path<String>,
     State(state): State<AppState>,
 ) -> StatusCode {
@@ -520,9 +624,10 @@ pub async fn list_manuals_handler(State(state): State<AppState>) -> Json<Vec<Man
 }
 
 pub async fn import_manual_handler(
+    AuthenticatedAnyDm(_dm): AuthenticatedAnyDm,
     State(state): State<AppState>,
     Json(payload): Json<ImportManualRequest>,
-) -> (StatusCode, Json<ManualInfo>) {
+) -> Result<(StatusCode, Json<ManualInfo>), (StatusCode, Json<ApiErrorResponse>)> {
     let raw_id = payload.id.unwrap_or_default().trim().to_string();
     let manual_id = if raw_id.is_empty() {
         format!("manual-{}", &Uuid::new_v4().to_string()[..8])
@@ -569,28 +674,35 @@ pub async fn import_manual_handler(
         .collect();
     state
         .db
-        .import_manual(&manual, &entries, &payload.monsters);
-    (StatusCode::CREATED, Json(manual))
+        .import_manual(&manual, &entries, &payload.monsters)
+        .map_err(map_db_write_error)?;
+    Ok((StatusCode::CREATED, Json(manual)))
 }
 
 pub async fn toggle_manual_handler(
+    AuthenticatedAnyDm(_dm): AuthenticatedAnyDm,
     Path(id): Path<String>,
     State(state): State<AppState>,
     Json(payload): Json<ToggleManualRequest>,
-) -> StatusCode {
-    state.db.toggle_manual(&id, payload.enabled);
-    StatusCode::NO_CONTENT
+) -> Result<StatusCode, (StatusCode, Json<ApiErrorResponse>)> {
+    if state.db.toggle_manual(&id, payload.enabled) {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(api_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Manual no encontrado.",
+        ))
+    }
 }
 
 pub async fn delete_manual_handler(
+    AuthenticatedAnyDm(_dm): AuthenticatedAnyDm,
     Path(id): Path<String>,
     State(state): State<AppState>,
-) -> StatusCode {
-    if state.db.delete_manual(&id) {
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::BAD_REQUEST
-    }
+) -> Result<StatusCode, (StatusCode, Json<ApiErrorResponse>)> {
+    state.db.delete_manual(&id).map_err(map_db_write_error)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn list_compendium_handler(State(state): State<AppState>) -> Json<Vec<CompendiumEntry>> {
@@ -598,25 +710,33 @@ pub async fn list_compendium_handler(State(state): State<AppState>) -> Json<Vec<
 }
 
 pub async fn upsert_compendium_handler(
+    AuthenticatedAnyDm(_dm): AuthenticatedAnyDm,
     State(state): State<AppState>,
     Json(mut entry): Json<CompendiumEntry>,
-) -> Json<CompendiumEntry> {
+) -> Result<Json<CompendiumEntry>, (StatusCode, Json<ApiErrorResponse>)> {
     if entry.id.trim().is_empty() {
         entry.id = Uuid::new_v4().to_string();
     }
     if entry.manual_id.trim().is_empty() {
         entry.manual_id = "custom-homebrew".to_string();
     }
-    state.db.upsert_compendium_entry(&entry);
-    Json(entry)
+    state
+        .db
+        .upsert_compendium_entry(&entry)
+        .map_err(map_db_write_error)?;
+    Ok(Json(entry))
 }
 
 pub async fn delete_compendium_handler(
+    AuthenticatedAnyDm(_dm): AuthenticatedAnyDm,
     Path(id): Path<String>,
     State(state): State<AppState>,
-) -> StatusCode {
-    state.db.delete_compendium_entry(&id);
-    StatusCode::NO_CONTENT
+) -> Result<StatusCode, (StatusCode, Json<ApiErrorResponse>)> {
+    state
+        .db
+        .delete_compendium_entry(&id)
+        .map_err(map_db_write_error)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn list_assets_handler(State(state): State<AppState>) -> Json<Vec<AssetItem>> {
@@ -624,6 +744,7 @@ pub async fn list_assets_handler(State(state): State<AppState>) -> Json<Vec<Asse
 }
 
 pub async fn create_asset_handler(
+    AuthenticatedAnyDm(_dm): AuthenticatedAnyDm,
     State(state): State<AppState>,
     Json(mut asset): Json<AssetItem>,
 ) -> (StatusCode, Json<AssetItem>) {
@@ -641,11 +762,19 @@ pub async fn create_asset_handler(
 }
 
 pub async fn delete_asset_handler(
+    AuthenticatedAnyDm(_dm): AuthenticatedAnyDm,
     Path(id): Path<String>,
     State(state): State<AppState>,
-) -> StatusCode {
-    state.db.delete_asset(&id);
-    StatusCode::NO_CONTENT
+) -> Result<StatusCode, (StatusCode, Json<ApiErrorResponse>)> {
+    if state.db.delete_asset(&id) {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(api_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Recurso no encontrado.",
+        ))
+    }
 }
 
 pub async fn list_asset_folders_handler(State(state): State<AppState>) -> Json<Vec<AssetFolder>> {
@@ -653,6 +782,7 @@ pub async fn list_asset_folders_handler(State(state): State<AppState>) -> Json<V
 }
 
 pub async fn save_asset_folder_handler(
+    AuthenticatedAnyDm(_dm): AuthenticatedAnyDm,
     State(state): State<AppState>,
     Json(mut folder): Json<AssetFolder>,
 ) -> (StatusCode, Json<AssetFolder>) {
@@ -667,11 +797,19 @@ pub async fn save_asset_folder_handler(
 }
 
 pub async fn delete_asset_folder_handler(
+    AuthenticatedAnyDm(_dm): AuthenticatedAnyDm,
     Path(id): Path<String>,
     State(state): State<AppState>,
-) -> StatusCode {
-    state.db.delete_asset_folder(&id);
-    StatusCode::NO_CONTENT
+) -> Result<StatusCode, (StatusCode, Json<ApiErrorResponse>)> {
+    if state.db.delete_asset_folder(&id) {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(api_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Carpeta no encontrada.",
+        ))
+    }
 }
 
 pub async fn ws_handler(
@@ -704,6 +842,113 @@ fn send_auth_error(tx_direct: &mpsc::UnboundedSender<String>, code: &str, messag
     }
 }
 
+fn require_dm_ws(
+    identity: &SessionIdentity,
+    tx_direct: &mpsc::UnboundedSender<String>,
+    action: &str,
+) -> bool {
+    if identity.role.is_dm() {
+        return true;
+    }
+    send_auth_error(
+        tx_direct,
+        "forbidden",
+        &format!("Solo el Director de Juego puede {}.", action),
+    );
+    false
+}
+
+fn is_layer_locked(layers_state: &HashMap<String, LayerConfig>, layer: &str) -> bool {
+    let key = if layer.trim().is_empty() {
+        "tokens"
+    } else {
+        layer.trim()
+    };
+    layers_state.get(key).map(|cfg| cfg.locked).unwrap_or(false)
+}
+
+fn is_token_owned_by(token: &Token, identity: &SessionIdentity) -> bool {
+    if token.layer.trim().eq_ignore_ascii_case("gm") {
+        return false;
+    }
+    if token.team.trim().eq_ignore_ascii_case("rivals") {
+        return false;
+    }
+    let Some(owner) = token
+        .owner
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    if owner == "__GM__" {
+        return false;
+    }
+    // Propiedad estricta por identificador único e inmutable del jugador (nunca por nombre visible)
+    owner.eq_ignore_ascii_case(&identity.player_id)
+}
+
+fn duration_until_unix_ts(expires_at: i64) -> Duration {
+    if expires_at <= 0 {
+        return Duration::ZERO;
+    }
+    let target = UNIX_EPOCH + Duration::from_secs(expires_at as u64);
+    target
+        .duration_since(SystemTime::now())
+        .unwrap_or(Duration::ZERO)
+}
+
+async fn wait_for_session_expiry(sleep_opt: &mut Option<Pin<Box<tokio::time::Sleep>>>) {
+    match sleep_opt {
+        Some(sleep) => sleep.as_mut().await,
+        None => std::future::pending().await,
+    }
+}
+
+fn session_control_error(ctrl: SessionControl) -> (&'static str, String) {
+    match ctrl {
+        SessionControl::Revoked(msg) => ("session_revoked", msg),
+        SessionControl::Replaced => (
+            "session_replaced",
+            "Tu sesión se abrió en otra conexión.".to_string(),
+        ),
+        SessionControl::Logout => ("logged_out", "Sesión cerrada.".to_string()),
+    }
+}
+
+async fn close_ws_with_auth_error(
+    ws_sender: &mut futures_util::stream::SplitSink<WebSocket, Message>,
+    code: &str,
+    message: String,
+    unregister: Option<(&AppState, &str, u64)>,
+) {
+    if let Ok(json) = serde_json::to_string(&ServerMessage::AuthError {
+        code: code.to_string(),
+        message,
+    }) {
+        let _ = ws_sender.send(Message::Text(json.into())).await;
+        let _ = ws_sender.close().await;
+    }
+    if let Some((state, session_id, conn_id)) = unregister {
+        state.unregister_active_session(session_id, conn_id).await;
+    }
+}
+
+fn can_control_token(
+    token: &Token,
+    identity: &SessionIdentity,
+    layers_state: &HashMap<String, LayerConfig>,
+) -> bool {
+    if identity.role.is_dm() {
+        return true;
+    }
+    if is_layer_locked(layers_state, &token.layer) {
+        return false;
+    }
+    is_token_owned_by(token, identity)
+}
+
 async fn build_welcome_snapshot(
     room: &Room,
     player_id: &str,
@@ -734,10 +979,6 @@ async fn build_welcome_snapshot(
     let active_scene_id = room.active_scene_id.read().await.clone();
     let bestiary_snapshot = state.db.list_bestiary();
     let campaign_snapshot = state.db.get_campaign(&room.id);
-    let users_snapshot: Vec<RoomUser> = {
-        let users = room.users.read().await;
-        users.values().cloned().collect()
-    };
     let visible_handouts: Vec<_> = state
         .db
         .list_handouts(&room.id)
@@ -772,7 +1013,7 @@ async fn build_welcome_snapshot(
         active_scene_id,
         bestiary: bestiary_snapshot,
         campaign: campaign_snapshot,
-        users: users_snapshot,
+        users: Vec::new(),
         handouts: visible_handouts,
     }
 }
@@ -786,6 +1027,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
     let mut auth_identity: Option<SessionIdentity> = None;
     let mut room_opt: Option<Room> = None;
     let mut rx_room: Option<broadcast::Receiver<String>> = None;
+    let mut expiry_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
 
     info!(
         "Conexión WebSocket entrante en sala '{}' (conn={})",
@@ -796,21 +1038,18 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
         tokio::select! {
             biased;
             Some(ctrl) = rx_ctrl.recv() => {
-                let (code, message) = match ctrl {
-                    SessionControl::Revoked(msg) => ("session_revoked", msg),
-                    SessionControl::Replaced => (
-                        "session_replaced",
-                        "Tu sesión se abrió en otra conexión.".to_string(),
-                    ),
-                    SessionControl::Logout => ("logged_out", "Sesión cerrada.".to_string()),
-                };
-                if let Ok(json) = serde_json::to_string(&ServerMessage::AuthError {
-                    code: code.to_string(),
-                    message,
-                }) {
-                    let _ = ws_sender.send(Message::Text(json.into())).await;
-                    let _ = ws_sender.close().await;
-                }
+                let (code, message) = session_control_error(ctrl);
+                close_ws_with_auth_error(&mut ws_sender, code, message, None).await;
+                break;
+            }
+            _ = wait_for_session_expiry(&mut expiry_sleep) => {
+                close_ws_with_auth_error(
+                    &mut ws_sender,
+                    "session_expired",
+                    "Tu sesión expiró.".to_string(),
+                    None,
+                )
+                .await;
                 break;
             }
             Some(msg) = rx_direct.recv() => {
@@ -854,16 +1093,21 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         state
                             .db
                             .revoke_session_by_id(&identity.room_id, &identity.session_id);
-                        state
-                            .unregister_active_session(&identity.session_id, conn_id)
-                            .await;
-                    }
-                    if let Ok(json) = serde_json::to_string(&ServerMessage::AuthError {
-                        code: "logged_out".to_string(),
-                        message: "Sesión cerrada.".to_string(),
-                    }) {
-                        let _ = ws_sender.send(Message::Text(json.into())).await;
-                        let _ = ws_sender.close().await;
+                        close_ws_with_auth_error(
+                            &mut ws_sender,
+                            "logged_out",
+                            "Sesión cerrada.".to_string(),
+                            Some((&state, &identity.session_id, conn_id)),
+                        )
+                        .await;
+                    } else {
+                        close_ws_with_auth_error(
+                            &mut ws_sender,
+                            "logged_out",
+                            "Sesión cerrada.".to_string(),
+                            None,
+                        )
+                        .await;
                     }
                     break;
                 }
@@ -1028,12 +1272,149 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 continue;
                             };
 
+                            if now_unix_secs() >= identity.expires_at {
+                                close_ws_with_auth_error(
+                                    &mut ws_sender,
+                                    "session_expired",
+                                    "Tu sesión expiró.".to_string(),
+                                    None,
+                                )
+                                .await;
+                                break;
+                            }
+
+                            let mut init_expiry = Box::pin(tokio::time::sleep(
+                                duration_until_unix_ts(identity.expires_at),
+                            ));
+
                             state
                                 .register_active_session(&identity.session_id, conn_id, tx_ctrl.clone())
                                 .await;
-                            rx_room = Some(room.tx.subscribe());
 
                             let is_gm = identity.role.is_dm();
+                            let mut welcome = tokio::select! {
+                                biased;
+                                Some(ctrl) = rx_ctrl.recv() => {
+                                    let (code, message) = session_control_error(ctrl);
+                                    close_ws_with_auth_error(
+                                        &mut ws_sender,
+                                        code,
+                                        message,
+                                        Some((&state, &identity.session_id, conn_id)),
+                                    )
+                                    .await;
+                                    break;
+                                }
+                                _ = init_expiry.as_mut() => {
+                                    close_ws_with_auth_error(
+                                        &mut ws_sender,
+                                        "session_expired",
+                                        "Tu sesión expiró.".to_string(),
+                                        Some((&state, &identity.session_id, conn_id)),
+                                    )
+                                    .await;
+                                    break;
+                                }
+                                w = build_welcome_snapshot(&room, &identity.player_id, is_gm, &state) => w,
+                            };
+
+                            if let Ok(ctrl) = rx_ctrl.try_recv() {
+                                let (code, message) = session_control_error(ctrl);
+                                close_ws_with_auth_error(
+                                    &mut ws_sender,
+                                    code,
+                                    message,
+                                    Some((&state, &identity.session_id, conn_id)),
+                                )
+                                .await;
+                                break;
+                            }
+
+                            if now_unix_secs() >= identity.expires_at {
+                                close_ws_with_auth_error(
+                                    &mut ws_sender,
+                                    "session_expired",
+                                    "Tu sesión expiró.".to_string(),
+                                    Some((&state, &identity.session_id, conn_id)),
+                                )
+                                .await;
+                                break;
+                            }
+
+                            let mut users_guard = tokio::select! {
+                                biased;
+                                Some(ctrl) = rx_ctrl.recv() => {
+                                    let (code, message) = session_control_error(ctrl);
+                                    close_ws_with_auth_error(
+                                        &mut ws_sender,
+                                        code,
+                                        message,
+                                        Some((&state, &identity.session_id, conn_id)),
+                                    )
+                                    .await;
+                                    break;
+                                }
+                                _ = init_expiry.as_mut() => {
+                                    close_ws_with_auth_error(
+                                        &mut ws_sender,
+                                        "session_expired",
+                                        "Tu sesión expiró.".to_string(),
+                                        Some((&state, &identity.session_id, conn_id)),
+                                    )
+                                    .await;
+                                    break;
+                                }
+                                guard = room.users.write() => guard,
+                            };
+
+                            if let Ok(ctrl) = rx_ctrl.try_recv() {
+                                drop(users_guard);
+                                let (code, message) = session_control_error(ctrl);
+                                close_ws_with_auth_error(
+                                    &mut ws_sender,
+                                    code,
+                                    message,
+                                    Some((&state, &identity.session_id, conn_id)),
+                                )
+                                .await;
+                                break;
+                            }
+
+                            if now_unix_secs() >= identity.expires_at {
+                                drop(users_guard);
+                                close_ws_with_auth_error(
+                                    &mut ws_sender,
+                                    "session_expired",
+                                    "Tu sesión expiró.".to_string(),
+                                    Some((&state, &identity.session_id, conn_id)),
+                                )
+                                .await;
+                                break;
+                            }
+
+                            users_guard.insert(
+                                identity.player_id.clone(),
+                                RoomUser {
+                                    user_id: identity.player_id.clone(),
+                                    user_name: identity.player_name.clone(),
+                                    is_gm,
+                                },
+                            );
+                            let users_list: Vec<RoomUser> = users_guard.values().cloned().collect();
+                            drop(users_guard);
+
+                            let handouts_for_user = match &mut welcome {
+                                ServerMessage::Welcome {
+                                    users, handouts, ..
+                                } => {
+                                    *users = users_list.clone();
+                                    handouts.clone()
+                                }
+                                _ => Vec::new(),
+                            };
+
+                            rx_room = Some(room.tx.subscribe());
+
                             if let Ok(json) = serde_json::to_string(&ServerMessage::AuthResult {
                                 session_id: identity.session_id.clone(),
                                 room_id: identity.room_id.clone(),
@@ -1047,9 +1428,6 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 let _ = tx_direct.send(json);
                             }
 
-                            let welcome =
-                                build_welcome_snapshot(&room, &identity.player_id, is_gm, &state)
-                                    .await;
                             if let Ok(json) = serde_json::to_string(&welcome) {
                                 let _ = tx_direct.send(json);
                             }
@@ -1061,33 +1439,11 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 let _ = tx_direct.send(json);
                             }
 
-                            let all_handouts = state.db.list_handouts(&room.id);
-                            let handouts_for_user = if is_gm {
-                                all_handouts
-                            } else {
-                                all_handouts
-                                    .into_iter()
-                                    .filter(|h| h.visible_to_players)
-                                    .collect()
-                            };
                             if let Ok(json) = serde_json::to_string(&ServerMessage::HandoutsUpdated {
                                 handouts: handouts_for_user,
                             }) {
                                 let _ = tx_direct.send(json);
                             }
-
-                            let users_list: Vec<RoomUser> = {
-                                let mut users = room.users.write().await;
-                                users.insert(
-                                    identity.player_id.clone(),
-                                    RoomUser {
-                                        user_id: identity.player_id.clone(),
-                                        user_name: identity.player_name.clone(),
-                                        is_gm,
-                                    },
-                                );
-                                users.values().cloned().collect()
-                            };
 
                             if let Ok(json) = serde_json::to_string(&ServerMessage::UserJoined {
                                 user_id: identity.player_id.clone(),
@@ -1107,6 +1463,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 identity.room_id,
                                 identity.role.as_str()
                             );
+                            expiry_sleep = Some(init_expiry);
                             auth_identity = Some(identity);
                             room_opt = Some(room);
                         }
@@ -1132,16 +1489,14 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     continue;
                 };
 
-                if now_unix_secs() >= identity.expires_at
-                    || !state.db.is_session_active(&identity.session_id)
-                {
-                    if let Ok(json) = serde_json::to_string(&ServerMessage::AuthError {
-                        code: "session_expired".to_string(),
-                        message: "Tu sesión expiró o fue revocada.".to_string(),
-                    }) {
-                        let _ = ws_sender.send(Message::Text(json.into())).await;
-                        let _ = ws_sender.close().await;
-                    }
+                if now_unix_secs() >= identity.expires_at {
+                    close_ws_with_auth_error(
+                        &mut ws_sender,
+                        "session_expired",
+                        "Tu sesión expiró.".to_string(),
+                        None,
+                    )
+                    .await;
                     break;
                 }
 
@@ -1150,6 +1505,15 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     .expect("room debe estar presente tras autenticar");
                 let state_clone = &state;
                 let tx_direct_clone = &tx_direct;
+
+                if !identity.authenticated || identity.room_id != room_clone.id {
+                    send_auth_error(
+                        tx_direct_clone,
+                        "forbidden",
+                        "Tu sesión autenticada no corresponde a esta sala.",
+                    );
+                    continue;
+                }
 
                 match parsed {
                     ClientMessage::Ping { .. }
@@ -1183,67 +1547,119 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 ClientMessage::MoveToken { id, x, y } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
-                    let (updated, trail) = {
+                    let layers_snapshot = room_clone.layers_state.read().await.clone();
+                    let outcome: Result<(Token, Vec<DrawPoint>), (&'static str, &'static str)> = {
                         let mut tokens = room_clone.tokens.write().await;
-                        if let Some(token) = tokens.get_mut(&id) {
-                            let trail = vec![
-                                DrawPoint {
-                                    x: token.x,
-                                    y: token.y,
-                                },
-                                DrawPoint { x, y },
-                            ];
-                            token.x = x;
-                            token.y = y;
-                            token.last_trail = trail.clone();
-                            (Some(token.clone()), trail)
-                        } else {
-                            (None, Vec::new())
+                        match tokens.get_mut(&id) {
+                            None => Err(("not_found", "El token indicado no existe en la escena.")),
+                            Some(token) => {
+                                if !can_control_token(token, identity, &layers_snapshot) {
+                                    Err(("forbidden", "No tenés permiso para mover este token."))
+                                } else {
+                                    let trail = vec![
+                                        DrawPoint {
+                                            x: token.x,
+                                            y: token.y,
+                                        },
+                                        DrawPoint { x, y },
+                                    ];
+                                    token.x = x;
+                                    token.y = y;
+                                    token.last_trail = trail.clone();
+                                    Ok((token.clone(), trail))
+                                }
+                            }
                         }
                     };
-                    if let Some(tok) = updated {
-                        state_clone.db.save_token(&scene_id, &tok);
-                    }
-                    let event = ServerMessage::TokenMoved {
-                        id,
-                        x,
-                        y,
-                        last_trail: trail,
-                    };
-                    if let Ok(json) = serde_json::to_string(&event) {
-                        let _ = room_clone.tx.send(json);
-                    }
-                }
-                ClientMessage::MoveTokens { moves } => {
-                    let scene_id = room_clone.active_scene_id.read().await.clone();
-                    let mut to_save: Vec<Token> = Vec::new();
-                    {
-                        let mut tokens = room_clone.tokens.write().await;
-                        for mv in &moves {
-                            if let Some(token) = tokens.get_mut(&mv.id) {
-                                token.last_trail = vec![
-                                    DrawPoint {
-                                        x: token.x,
-                                        y: token.y,
-                                    },
-                                    DrawPoint { x: mv.x, y: mv.y },
-                                ];
-                                token.x = mv.x;
-                                token.y = mv.y;
-                                to_save.push(token.clone());
+                    match outcome {
+                        Err((code, msg)) => {
+                            send_auth_error(tx_direct_clone, code, msg);
+                            continue;
+                        }
+                        Ok((tok, trail)) => {
+                            state_clone.db.save_token(&scene_id, &tok);
+                            let event = ServerMessage::TokenMoved {
+                                id,
+                                x,
+                                y,
+                                last_trail: trail,
+                            };
+                            if let Ok(json) = serde_json::to_string(&event) {
+                                let _ = room_clone.tx.send(json);
                             }
                         }
                     }
-                    for tok in to_save {
-                        state_clone.db.save_token(&scene_id, &tok);
+                }
+                ClientMessage::MoveTokens { moves } => {
+                    if moves.is_empty() {
+                        continue;
                     }
-                    if let Ok(json) =
-                        serde_json::to_string(&ServerMessage::TokensMoved { moves })
-                    {
-                        let _ = room_clone.tx.send(json);
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    let layers_snapshot = room_clone.layers_state.read().await.clone();
+                    let outcome: Result<Vec<Token>, (&'static str, &'static str)> = {
+                        let mut tokens = room_clone.tokens.write().await;
+                        let mut auth_err: Option<(&'static str, &'static str)> = None;
+                        for mv in &moves {
+                            match tokens.get(&mv.id) {
+                                None => {
+                                    auth_err = Some((
+                                        "not_found",
+                                        "Uno o más tokens indicados no existen en la escena.",
+                                    ));
+                                    break;
+                                }
+                                Some(token) if !can_control_token(token, identity, &layers_snapshot) => {
+                                    auth_err = Some((
+                                        "forbidden",
+                                        "No tenés permiso para mover uno o más tokens seleccionados.",
+                                    ));
+                                    break;
+                                }
+                                Some(_) => {}
+                            }
+                        }
+                        if let Some(err) = auth_err {
+                            Err(err)
+                        } else {
+                            let mut to_save: Vec<Token> = Vec::with_capacity(moves.len());
+                            for mv in &moves {
+                                if let Some(token) = tokens.get_mut(&mv.id) {
+                                    token.last_trail = vec![
+                                        DrawPoint {
+                                            x: token.x,
+                                            y: token.y,
+                                        },
+                                        DrawPoint { x: mv.x, y: mv.y },
+                                    ];
+                                    token.x = mv.x;
+                                    token.y = mv.y;
+                                    to_save.push(token.clone());
+                                }
+                            }
+                            Ok(to_save)
+                        }
+                    };
+                    match outcome {
+                        Err((code, msg)) => {
+                            send_auth_error(tx_direct_clone, code, msg);
+                            continue;
+                        }
+                        Ok(to_save) => {
+                            for tok in to_save {
+                                state_clone.db.save_token(&scene_id, &tok);
+                            }
+                            if let Ok(json) =
+                                serde_json::to_string(&ServerMessage::TokensMoved { moves })
+                            {
+                                let _ = room_clone.tx.send(json);
+                            }
+                        }
                     }
                 }
                 ClientMessage::DuplicateToken { id } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "duplicar tokens") {
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let gs = room_clone.grid.read().await.size.max(20.0);
                     let duplicated = {
@@ -1289,6 +1705,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::FocusCamera { x, y, zoom } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "enfocar la cámara global") {
+                        continue;
+                    }
                     if let Ok(json) =
                         serde_json::to_string(&ServerMessage::CameraFocused { x, y, zoom })
                     {
@@ -1296,6 +1715,10 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::SetAmbientLight { ambient } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "cambiar la iluminación ambiental")
+                    {
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     {
                         let mut a = room_clone.ambient_light.write().await;
@@ -1313,6 +1736,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     grid,
                     walls,
                 } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "importar mapas UVTT") {
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     {
                         let mut m = room_clone.map_url.write().await;
@@ -1349,6 +1775,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     xp_each,
                     reason,
                 } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "otorgar experiencia") {
+                        continue;
+                    }
                     if xp_each > 0 && !token_ids.is_empty() {
                         let scene_id = room_clone.active_scene_id.read().await.clone();
                         let mut updated_list: Vec<Token> = Vec::new();
@@ -1430,20 +1859,69 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     model_id,
                     sheet,
                 } => {
-                    let scene_id = room_clone.active_scene_id.read().await.clone();
-                    let resolved_team = team.unwrap_or_else(|| {
-                        if layer == "rivals" || layer == "gm" {
-                            "rivals".to_string()
+                    let layers_snapshot = room_clone.layers_state.read().await.clone();
+                    let (effective_layer, effective_owner, resolved_team, effective_hide_name) =
+                        if identity.role.is_dm() {
+                            let rt = team.unwrap_or_else(|| {
+                                if layer == "rivals" || layer == "gm" {
+                                    "rivals".to_string()
+                                } else {
+                                    "players".to_string()
+                                }
+                            });
+                            (layer, owner, rt, hide_name.unwrap_or(false))
                         } else {
-                            "players".to_string()
-                        }
-                    });
+                            if is_layer_locked(&layers_snapshot, "tokens") {
+                                send_auth_error(
+                                    tx_direct_clone,
+                                    "forbidden",
+                                    "La capa de tokens está bloqueada por el DM.",
+                                );
+                                continue;
+                            }
+                            let req_layer = layer.trim();
+                            if !req_layer.is_empty() && !req_layer.eq_ignore_ascii_case("tokens") {
+                                send_auth_error(
+                                    tx_direct_clone,
+                                    "forbidden",
+                                    "Solo el DM puede crear tokens fuera de la capa de personajes.",
+                                );
+                                continue;
+                            }
+                            if team
+                                .as_deref()
+                                .map(str::trim)
+                                .is_some_and(|t| !t.eq_ignore_ascii_case("players"))
+                            {
+                                send_auth_error(
+                                    tx_direct_clone,
+                                    "forbidden",
+                                    "Solo el DM puede crear tokens de otro bando.",
+                                );
+                                continue;
+                            }
+                            if hide_name == Some(true) {
+                                send_auth_error(
+                                    tx_direct_clone,
+                                    "forbidden",
+                                    "Solo el DM puede ocultar la identidad de un token.",
+                                );
+                                continue;
+                            }
+                            (
+                                "tokens".to_string(),
+                                Some(identity.player_id.clone()),
+                                "players".to_string(),
+                                false,
+                            )
+                        };
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
                     let token = Token {
                         id: Uuid::new_v4().to_string(),
                         label,
                         color,
                         size: size.max(1),
-                        layer,
+                        layer: effective_layer,
                         x,
                         y,
                         hp,
@@ -1456,13 +1934,13 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         vision_range: vision_range.unwrap_or(250.0),
                         conditions: Vec::new(),
                         patrol_id: None,
-                        owner,
+                        owner: effective_owner,
                         temp_hp: 0,
                         rotation: 0.0,
                         vision_angle: 360.0,
                         timed_effects: Vec::new(),
                         team: resolved_team,
-                        hide_name: hide_name.unwrap_or(false),
+                        hide_name: effective_hide_name,
                         light_radius: light_radius.unwrap_or(0.0).max(0.0),
                         light_color: light_color.unwrap_or_else(|| "#f59e0b".to_string()),
                         display_2d: display_2d.unwrap_or_else(|| "circle".to_string()),
@@ -1511,97 +1989,123 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     sheet,
                 } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
-                    let updated = {
+                    let layers_snapshot = room_clone.layers_state.read().await.clone();
+                    let outcome: Result<Token, (&'static str, &'static str)> = {
                         let mut tokens = room_clone.tokens.write().await;
-                        if let Some(token) = tokens.get_mut(&id) {
-                            if let Some(v) = label {
-                                token.label = v;
+                        match tokens.get_mut(&id) {
+                            None => Err(("not_found", "El token indicado no existe en la escena.")),
+                            Some(token) => {
+                                if !can_control_token(token, identity, &layers_snapshot) {
+                                    Err(("forbidden", "No tenés permiso para modificar este token."))
+                                } else if !identity.role.is_dm()
+                                    && (owner.as_ref().is_some_and(|v| *v != token.owner)
+                                        || layer
+                                            .as_ref()
+                                            .is_some_and(|v| !v.eq_ignore_ascii_case(&token.layer))
+                                        || team
+                                            .as_ref()
+                                            .is_some_and(|v| !v.eq_ignore_ascii_case(&token.team))
+                                        || hide_name.as_ref().is_some_and(|&v| v != token.hide_name))
+                                {
+                                    Err((
+                                        "forbidden",
+                                        "Solo el DM puede cambiar propietario, capa, bando o visibilidad del nombre.",
+                                    ))
+                                } else {
+                                    if let Some(v) = label {
+                                        token.label = v;
+                                    }
+                                    if let Some(v) = color {
+                                        token.color = v;
+                                    }
+                                    if let Some(v) = size {
+                                        token.size = v.clamp(1, 6);
+                                    }
+                                    if let Some(v) = layer {
+                                        token.layer = v;
+                                    }
+                                    if let Some(v) = max_hp {
+                                        token.max_hp = v.max(1);
+                                    }
+                                    if let Some(v) = hp {
+                                        token.hp = v.clamp(0, token.max_hp);
+                                    }
+                                    if let Some(v) = ac {
+                                        token.ac = v;
+                                    }
+                                    if let Some(v) = initiative {
+                                        token.initiative = v;
+                                    }
+                                    if let Some(v) = avatar {
+                                        token.avatar = v;
+                                    }
+                                    if let Some(v) = aura_radius {
+                                        token.aura_radius = v;
+                                    }
+                                    if let Some(v) = aura_color {
+                                        token.aura_color = v;
+                                    }
+                                    if let Some(v) = vision_range {
+                                        token.vision_range = v;
+                                    }
+                                    if let Some(v) = conditions {
+                                        token.conditions = v;
+                                    }
+                                    if let Some(v) = owner {
+                                        token.owner = v;
+                                    }
+                                    if let Some(v) = team {
+                                        token.team = v;
+                                    }
+                                    if let Some(v) = hide_name {
+                                        token.hide_name = v;
+                                    }
+                                    if let Some(v) = light_radius {
+                                        token.light_radius = v.max(0.0);
+                                    }
+                                    if let Some(v) = light_color {
+                                        token.light_color = v;
+                                    }
+                                    if let Some(v) = display_2d {
+                                        token.display_2d = v;
+                                    }
+                                    if let Some(v) = display_3d {
+                                        token.display_3d = v;
+                                    }
+                                    if let Some(v) = model_id {
+                                        token.model_id = v;
+                                    }
+                                    if let Some(v) = temp_hp {
+                                        token.temp_hp = v.max(0);
+                                    }
+                                    if let Some(v) = rotation {
+                                        token.rotation = v;
+                                    }
+                                    if let Some(v) = vision_angle {
+                                        token.vision_angle = v.clamp(15.0, 360.0);
+                                    }
+                                    if let Some(v) = timed_effects {
+                                        token.timed_effects = v;
+                                    }
+                                    if let Some(v) = sheet {
+                                        token.sheet = v;
+                                    }
+                                    Ok(token.clone())
+                                }
                             }
-                            if let Some(v) = color {
-                                token.color = v;
-                            }
-                            if let Some(v) = size {
-                                token.size = v.clamp(1, 6);
-                            }
-                            if let Some(v) = layer {
-                                token.layer = v;
-                            }
-                            if let Some(v) = max_hp {
-                                token.max_hp = v.max(1);
-                            }
-                            if let Some(v) = hp {
-                                token.hp = v.clamp(0, token.max_hp);
-                            }
-                            if let Some(v) = ac {
-                                token.ac = v;
-                            }
-                            if let Some(v) = initiative {
-                                token.initiative = v;
-                            }
-                            if let Some(v) = avatar {
-                                token.avatar = v;
-                            }
-                            if let Some(v) = aura_radius {
-                                token.aura_radius = v;
-                            }
-                            if let Some(v) = aura_color {
-                                token.aura_color = v;
-                            }
-                            if let Some(v) = vision_range {
-                                token.vision_range = v;
-                            }
-                            if let Some(v) = conditions {
-                                token.conditions = v;
-                            }
-                            if let Some(v) = owner {
-                                token.owner = v;
-                            }
-                            if let Some(v) = team {
-                                token.team = v;
-                            }
-                            if let Some(v) = hide_name {
-                                token.hide_name = v;
-                            }
-                            if let Some(v) = light_radius {
-                                token.light_radius = v.max(0.0);
-                            }
-                            if let Some(v) = light_color {
-                                token.light_color = v;
-                            }
-                            if let Some(v) = display_2d {
-                                token.display_2d = v;
-                            }
-                            if let Some(v) = display_3d {
-                                token.display_3d = v;
-                            }
-                            if let Some(v) = model_id {
-                                token.model_id = v;
-                            }
-                            if let Some(v) = temp_hp {
-                                token.temp_hp = v.max(0);
-                            }
-                            if let Some(v) = rotation {
-                                token.rotation = v;
-                            }
-                            if let Some(v) = vision_angle {
-                                token.vision_angle = v.clamp(15.0, 360.0);
-                            }
-                            if let Some(v) = timed_effects {
-                                token.timed_effects = v;
-                            }
-                            if let Some(v) = sheet {
-                                token.sheet = v;
-                            }
-                            Some(token.clone())
-                        } else {
-                            None
                         }
                     };
-                    if let Some(token) = updated {
-                        state_clone.db.save_token(&scene_id, &token);
-                        let event = ServerMessage::TokenUpdated { token };
-                        if let Ok(json) = serde_json::to_string(&event) {
-                            let _ = room_clone.tx.send(json);
+                    match outcome {
+                        Err((code, msg)) => {
+                            send_auth_error(tx_direct_clone, code, msg);
+                            continue;
+                        }
+                        Ok(token) => {
+                            state_clone.db.save_token(&scene_id, &token);
+                            let event = ServerMessage::TokenUpdated { token };
+                            if let Ok(json) = serde_json::to_string(&event) {
+                                let _ = room_clone.tx.send(json);
+                            }
                         }
                     }
                 }
@@ -1610,6 +2114,10 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     hidden,
                     locked,
                 } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "modificar el estado de las capas")
+                    {
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let snapshot = {
                         let mut ls = room_clone.layers_state.write().await;
@@ -1627,6 +2135,13 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::SetCameraLock { locked } => {
+                    if !require_dm_ws(
+                        identity,
+                        tx_direct_clone,
+                        "bloquear o desbloquear la cámara",
+                    ) {
+                        continue;
+                    }
                     {
                         let mut cl = room_clone.camera_locked.write().await;
                         *cl = locked;
@@ -1638,6 +2153,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::SetSpawnZone { spawn_zone } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "definir la zona de aparición") {
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     {
                         let mut sz = room_clone.spawn_zone.write().await;
@@ -1653,26 +2171,58 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                 ClientMessage::GroupHpAdjust { token_ids, delta } => {
                     if delta != 0 && !token_ids.is_empty() {
                         let scene_id = room_clone.active_scene_id.read().await.clone();
-                        let updated_list: Vec<Token> = {
+                        let layers_snapshot = room_clone.layers_state.read().await.clone();
+                        let outcome: Result<Vec<Token>, (&'static str, &'static str)> = {
                             let mut tokens = room_clone.tokens.write().await;
-                            let mut list = Vec::new();
+                            let mut auth_err: Option<(&'static str, &'static str)> = None;
                             for tid in &token_ids {
-                                if let Some(tok) = tokens.get_mut(tid) {
-                                    if delta < 0 {
-                                        let mut dmg = delta.abs();
-                                        if tok.temp_hp > 0 {
-                                            let absorbed = tok.temp_hp.min(dmg);
-                                            tok.temp_hp -= absorbed;
-                                            dmg -= absorbed;
-                                        }
-                                        tok.hp = (tok.hp - dmg).max(0);
-                                    } else {
-                                        tok.hp = (tok.hp + delta).min(tok.max_hp);
+                                match tokens.get(tid) {
+                                    None => {
+                                        auth_err = Some((
+                                            "not_found",
+                                            "Uno o más tokens indicados no existen en la escena.",
+                                        ));
+                                        break;
                                     }
-                                    list.push(tok.clone());
+                                    Some(tok) if !can_control_token(tok, identity, &layers_snapshot) => {
+                                        auth_err = Some((
+                                            "forbidden",
+                                            "No tenés permiso para ajustar los PG de uno o más tokens.",
+                                        ));
+                                        break;
+                                    }
+                                    Some(_) => {}
                                 }
                             }
-                            list
+                            if let Some(err) = auth_err {
+                                Err(err)
+                            } else {
+                                let mut list = Vec::new();
+                                for tid in &token_ids {
+                                    if let Some(tok) = tokens.get_mut(tid) {
+                                        if delta < 0 {
+                                            let mut dmg = delta.abs();
+                                            if tok.temp_hp > 0 {
+                                                let absorbed = tok.temp_hp.min(dmg);
+                                                tok.temp_hp -= absorbed;
+                                                dmg -= absorbed;
+                                            }
+                                            tok.hp = (tok.hp - dmg).max(0);
+                                        } else {
+                                            tok.hp = (tok.hp + delta).min(tok.max_hp);
+                                        }
+                                        list.push(tok.clone());
+                                    }
+                                }
+                                Ok(list)
+                            }
+                        };
+                        let updated_list = match outcome {
+                            Err((code, msg)) => {
+                                send_auth_error(tx_direct_clone, code, msg);
+                                continue;
+                            }
+                            Ok(list) => list,
                         };
                         for tok in &updated_list {
                             state_clone.db.save_token(&scene_id, tok);
@@ -1702,62 +2252,104 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::GroupRest { kind, token_ids } => {
+                    if token_ids.is_empty()
+                        && !require_dm_ws(identity, tx_direct_clone, "aplicar descanso grupal a toda la mesa")
+                    {
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
+                    let layers_snapshot = room_clone.layers_state.read().await.clone();
                     let is_long = kind == "long";
-                    let updated_list: Vec<Token> = {
+                    let outcome: Result<Vec<Token>, (&'static str, &'static str)> = {
                         let mut tokens = room_clone.tokens.write().await;
-                        let target_ids: Vec<String> = if token_ids.is_empty() {
-                            tokens
-                                .values()
-                                .filter(|t| t.team == "players")
-                                .map(|t| t.id.clone())
-                                .collect()
-                        } else {
-                            token_ids
-                        };
-                        let mut list = Vec::new();
-                        for tid in target_ids {
-                            if let Some(tok) = tokens.get_mut(&tid) {
-                                if is_long {
-                                    tok.hp = tok.max_hp;
-                                    tok.temp_hp = 0;
-                                    tok.sheet.death_saves_success = 0;
-                                    tok.sheet.death_saves_fail = 0;
-                                    for slot in &mut tok.sheet.spell_slots {
-                                        slot.used = 0;
+                        let target_ids_res: Result<Vec<String>, (&'static str, &'static str)> =
+                            if token_ids.is_empty() {
+                                Ok(tokens
+                                    .values()
+                                    .filter(|t| t.team == "players")
+                                    .map(|t| t.id.clone())
+                                    .collect())
+                            } else {
+                                let mut auth_err: Option<(&'static str, &'static str)> = None;
+                                for tid in &token_ids {
+                                    match tokens.get(tid) {
+                                        None => {
+                                            auth_err = Some((
+                                                "not_found",
+                                                "Uno o más tokens indicados no existen en la escena.",
+                                            ));
+                                            break;
+                                        }
+                                        Some(tok)
+                                            if !can_control_token(tok, identity, &layers_snapshot) =>
+                                        {
+                                            auth_err = Some((
+                                                "forbidden",
+                                                "No tenés permiso para aplicar descanso a uno o más tokens.",
+                                            ));
+                                            break;
+                                        }
+                                        Some(_) => {}
                                     }
-                                    tok.sheet.spell_points_current = tok.sheet.spell_points_max;
-                                    let recover = (tok.sheet.level / 2).max(1);
-                                    tok.sheet.hit_dice_used =
-                                        tok.sheet.hit_dice_used.saturating_sub(recover);
-                                    for res in &mut tok.sheet.resources {
-                                        res.current = res.max;
-                                    }
-                                } else {
-                                    if tok.sheet.hit_dice_used < tok.sheet.level
-                                        && tok.hp < tok.max_hp
-                                    {
-                                        tok.sheet.hit_dice_used += 1;
-                                        let con_mod = (tok.sheet.con - 10).div_euclid(2);
-                                        let heal = ((tok.sheet.hit_die as i32) / 2 + 1 + con_mod)
-                                            .max(1);
-                                        tok.hp = (tok.hp + heal).min(tok.max_hp);
-                                    }
-                                    if tok.sheet.pact_magic {
+                                }
+                                match auth_err {
+                                    Some(err) => Err(err),
+                                    None => Ok(token_ids),
+                                }
+                            };
+                        target_ids_res.map(|target_ids| {
+                            let mut list = Vec::new();
+                            for tid in target_ids {
+                                if let Some(tok) = tokens.get_mut(&tid) {
+                                    if is_long {
+                                        tok.hp = tok.max_hp;
+                                        tok.temp_hp = 0;
+                                        tok.sheet.death_saves_success = 0;
+                                        tok.sheet.death_saves_fail = 0;
                                         for slot in &mut tok.sheet.spell_slots {
                                             slot.used = 0;
                                         }
-                                    }
-                                    for res in &mut tok.sheet.resources {
-                                        if res.reset_on == "short" {
+                                        tok.sheet.spell_points_current = tok.sheet.spell_points_max;
+                                        let recover = (tok.sheet.level / 2).max(1);
+                                        tok.sheet.hit_dice_used =
+                                            tok.sheet.hit_dice_used.saturating_sub(recover);
+                                        for res in &mut tok.sheet.resources {
                                             res.current = res.max;
                                         }
+                                    } else {
+                                        if tok.sheet.hit_dice_used < tok.sheet.level
+                                            && tok.hp < tok.max_hp
+                                        {
+                                            tok.sheet.hit_dice_used += 1;
+                                            let con_mod = (tok.sheet.con - 10).div_euclid(2);
+                                            let heal =
+                                                ((tok.sheet.hit_die as i32) / 2 + 1 + con_mod)
+                                                    .max(1);
+                                            tok.hp = (tok.hp + heal).min(tok.max_hp);
+                                        }
+                                        if tok.sheet.pact_magic {
+                                            for slot in &mut tok.sheet.spell_slots {
+                                                slot.used = 0;
+                                            }
+                                        }
+                                        for res in &mut tok.sheet.resources {
+                                            if res.reset_on == "short" {
+                                                res.current = res.max;
+                                            }
+                                        }
                                     }
+                                    list.push(tok.clone());
                                 }
-                                list.push(tok.clone());
                             }
+                            list
+                        })
+                    };
+                    let updated_list = match outcome {
+                        Err((code, msg)) => {
+                            send_auth_error(tx_direct_clone, code, msg);
+                            continue;
                         }
-                        list
+                        Ok(list) => list,
                     };
                     for tok in &updated_list {
                         state_clone.db.save_token(&scene_id, tok);
@@ -1784,9 +2376,23 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::RemoveToken { id } => {
+                    let layers_snapshot = room_clone.layers_state.read().await.clone();
                     let removed = {
                         let mut tokens = room_clone.tokens.write().await;
-                        tokens.remove(&id).is_some()
+                        match tokens.get(&id) {
+                            None => Err(("not_found", "El token indicado no existe en la escena.")),
+                            Some(tok) if !can_control_token(tok, identity, &layers_snapshot) => {
+                                Err(("forbidden", "No tenés permiso para eliminar este token."))
+                            }
+                            Some(_) => Ok(tokens.remove(&id).is_some()),
+                        }
+                    };
+                    let removed = match removed {
+                        Err((code, msg)) => {
+                            send_auth_error(tx_direct_clone, code, msg);
+                            continue;
+                        }
+                        Ok(v) => v,
                     };
                     if removed {
                         state_clone.db.delete_token(&id);
@@ -1810,6 +2416,27 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::NextTurn => {
+                    if !identity.role.is_dm() {
+                        let layers_snapshot = room_clone.layers_state.read().await.clone();
+                        let active_id_opt = room_clone.combat.read().await.active_turn_id.clone();
+                        let allowed = match active_id_opt {
+                            None => false,
+                            Some(ref active_id) => {
+                                let tokens = room_clone.tokens.read().await;
+                                tokens
+                                    .get(active_id)
+                                    .is_some_and(|tok| can_control_token(tok, identity, &layers_snapshot))
+                            }
+                        };
+                        if !allowed {
+                            send_auth_error(
+                                tx_direct_clone,
+                                "forbidden",
+                                "Solo el DM o el propietario del token activo puede avanzar el turno.",
+                            );
+                            continue;
+                        }
+                    }
                     let ordered: Vec<String> = {
                         let tokens = room_clone.tokens.read().await;
                         let mut list: Vec<&Token> = tokens
@@ -1935,6 +2562,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::ResetCombat => {
+                    if !require_dm_ws(identity, tx_direct_clone, "reiniciar el combate") {
+                        continue;
+                    }
                     let mut combat = room_clone.combat.write().await;
                     combat.round = 1;
                     combat.active_turn_id = None;
@@ -1947,6 +2577,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::SetMap { url } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "cambiar el mapa de la escena") {
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     {
                         let mut map_url = room_clone.map_url.write().await;
@@ -1959,6 +2592,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::SetGrid { mut grid } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "modificar la cuadrícula") {
+                        continue;
+                    }
                     grid.size = grid.size.clamp(20.0, 150.0);
                     grid.alpha = grid.alpha.clamp(0.0, 1.0);
                     grid.map_cols = grid.map_cols.clamp(0.0, 500.0).round();
@@ -1977,6 +2613,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     enabled,
                     explorer_mode,
                 } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "configurar la niebla de guerra") {
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let snapshot = {
                         let mut fog = room_clone.fog.write().await;
@@ -2000,6 +2639,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::RevealFog { x, y, r } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "revelar niebla de guerra") {
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let snapshot = {
                         let mut fog = room_clone.fog.write().await;
@@ -2022,6 +2664,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::ResetFog => {
+                    if !require_dm_ws(identity, tx_direct_clone, "reiniciar la niebla de guerra") {
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let snapshot = {
                         let mut fog = room_clone.fog.write().await;
@@ -2050,6 +2695,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     y2,
                     kind,
                 } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "añadir muros o puertas") {
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let walls_snapshot = {
                         let mut walls = room_clone.walls.write().await;
@@ -2072,6 +2720,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::ToggleDoor { id } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "abrir o cerrar puertas") {
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let walls_snapshot = {
                         let mut walls = room_clone.walls.write().await;
@@ -2090,6 +2741,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::RemoveWall { id } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "eliminar muros o puertas") {
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let walls_snapshot = {
                         let mut walls = room_clone.walls.write().await;
@@ -2104,6 +2758,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::ClearWalls => {
+                    if !require_dm_ws(identity, tx_direct_clone, "limpiar los muros de la escena") {
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     {
                         let mut walls = room_clone.walls.write().await;
@@ -2125,6 +2782,15 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     color,
                     label,
                 } => {
+                    let layers_snapshot = room_clone.layers_state.read().await.clone();
+                    if !identity.role.is_dm() && is_layer_locked(&layers_snapshot, "tokens") {
+                        send_auth_error(
+                            tx_direct_clone,
+                            "forbidden",
+                            "La capa táctica está bloqueada por el DM.",
+                        );
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let list = {
                         let mut tpls = room_clone.templates.write().await;
@@ -2148,6 +2814,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::RemoveTemplate { id } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "eliminar plantillas") {
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let list = {
                         let mut tpls = room_clone.templates.write().await;
@@ -2162,6 +2831,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::ClearTemplates => {
+                    if !require_dm_ws(identity, tx_direct_clone, "limpiar plantillas") {
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     {
                         let mut tpls = room_clone.templates.write().await;
@@ -2183,6 +2855,23 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     color,
                     layer,
                 } => {
+                    let layers_snapshot = room_clone.layers_state.read().await.clone();
+                    let effective_layer = if identity.role.is_dm() {
+                        layer
+                    } else {
+                        let req_layer = layer.trim();
+                        if (!req_layer.is_empty() && !req_layer.eq_ignore_ascii_case("tokens"))
+                            || is_layer_locked(&layers_snapshot, "tokens")
+                        {
+                            send_auth_error(
+                                tx_direct_clone,
+                                "forbidden",
+                                "Los jugadores solo pueden dibujar en la capa de tokens cuando no está bloqueada.",
+                            );
+                            continue;
+                        }
+                        "tokens".to_string()
+                    };
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let list = {
                         let mut drw = room_clone.drawings.write().await;
@@ -2194,7 +2883,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             y,
                             text,
                             color,
-                            layer,
+                            layer: effective_layer,
                         });
                         drw.clone()
                     };
@@ -2206,6 +2895,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::RemoveDrawing { id } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "eliminar dibujos del mapa") {
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let list = {
                         let mut drw = room_clone.drawings.write().await;
@@ -2220,6 +2912,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::ClearDrawings => {
+                    if !require_dm_ws(identity, tx_direct_clone, "limpiar dibujos del mapa") {
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     {
                         let mut drw = room_clone.drawings.write().await;
@@ -2233,6 +2928,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::SetWeather { weather } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "cambiar el clima") {
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     {
                         let mut w = room_clone.weather.write().await;
@@ -2245,6 +2943,10 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::SetAmbience { ambience } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "modificar el ambiente de la escena")
+                    {
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     {
                         let mut am = room_clone.ambience.write().await;
@@ -2307,16 +3009,25 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::TriggerLightning => {
+                    if !require_dm_ws(identity, tx_direct_clone, "activar efectos de tormenta") {
+                        continue;
+                    }
                     if let Ok(json) = serde_json::to_string(&ServerMessage::LightningTriggered) {
                         let _ = room_clone.tx.send(json);
                     }
                 }
                 ClientMessage::CreateScene { name } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "crear escenas") {
+                        continue;
+                    }
                     let loaded = state_clone.db.create_scene(&room_clone.id, &name);
                     let scenes = state_clone.db.list_scenes(&room_clone.id);
                     apply_loaded_scene(&room_clone, loaded, scenes).await;
                 }
                 ClientMessage::CloneScene { name } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "clonar escenas") {
+                        continue;
+                    }
                     let src_id = room_clone.active_scene_id.read().await.clone();
                     if let Some(loaded) = state_clone.db.clone_scene(&room_clone.id, &src_id, &name)
                     {
@@ -2325,6 +3036,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::SwitchScene { scene_id } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "cambiar de escena") {
+                        continue;
+                    }
                     if let Some(loaded) = state_clone.db.load_scene(&scene_id) {
                         state_clone.db.set_active_scene(&room_clone.id, &scene_id);
                         let scenes = state_clone.db.list_scenes(&room_clone.id);
@@ -2332,6 +3046,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::DeleteScene { scene_id } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "eliminar escenas") {
+                        continue;
+                    }
                     if let Some(fallback_id) =
                         state_clone.db.delete_scene(&room_clone.id, &scene_id)
                     {
@@ -2363,6 +3080,10 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::SaveMonster { mut monster } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "guardar monstruos en el bestiario")
+                    {
+                        continue;
+                    }
                     if monster.id.trim().is_empty() {
                         monster.id = Uuid::new_v4().to_string();
                     }
@@ -2378,6 +3099,10 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::DeleteMonster { id } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "eliminar monstruos del bestiario")
+                    {
+                        continue;
+                    }
                     state_clone.db.delete_monster(&id);
                     let list = state_clone.db.list_bestiary();
                     if let Ok(json) =
@@ -2397,6 +3122,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     origin_x,
                     origin_y,
                 } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "desplegar encuentros") {
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let grid_cfg = room_clone.grid.read().await.clone();
                     let gs = grid_cfg.size.max(20.0);
@@ -2591,33 +3319,25 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         allow_guest,
                         disabled_manuals,
                     } => {
+                        if !require_dm_ws(identity, tx_direct_clone, "modificar la campaña") {
+                            continue;
+                        }
                         let next_cred_hash: Option<String> = match gm_secret
                             .as_deref()
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                         {
-                            Some(raw_secret) => {
-                                if !identity.role.is_dm() {
+                            Some(raw_secret) => match hash_host_credential(raw_secret) {
+                                Ok(h) => Some(h),
+                                Err(msg) => {
                                     send_auth_error(
                                         tx_direct_clone,
-                                        "forbidden",
-                                        "Solo el Director de Juego puede rotar la credencial de anfitrión.",
+                                        "invalid_credential",
+                                        &msg,
                                     );
-                                    None
-                                } else {
-                                    match hash_host_credential(raw_secret) {
-                                        Ok(h) => Some(h),
-                                        Err(msg) => {
-                                            send_auth_error(
-                                                tx_direct_clone,
-                                                "invalid_credential",
-                                                &msg,
-                                            );
-                                            None
-                                        }
-                                    }
+                                    continue;
                                 }
-                            }
+                            },
                             None => None,
                         };
                         let updated = state_clone.db.update_campaign(
@@ -2636,6 +3356,10 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         }
                     }
                 ClientMessage::UpsertHandout { mut handout } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "crear o editar notas del diario")
+                    {
+                        continue;
+                    }
                     if handout.id.trim().is_empty() {
                         handout.id = Uuid::new_v4().to_string();
                     }
@@ -2655,6 +3379,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::DeleteHandout { id } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "eliminar notas del diario") {
+                        continue;
+                    }
                     state_clone.db.delete_handout(&room_clone.id, &id);
                     let handouts = state_clone.db.list_handouts(&room_clone.id);
                     if let Ok(json) =
@@ -2664,6 +3391,10 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::ShowHandoutToPlayers { id } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "mostrar notas a los jugadores")
+                    {
+                        continue;
+                    }
                     if let Some(handout) = state_clone
                         .db
                         .show_handout_to_players(&room_clone.id, &id)
@@ -2682,6 +3413,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::AddProp { mut prop } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "añadir objetos al mapa") {
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     if prop.id.trim().is_empty() {
                         prop.id = Uuid::new_v4().to_string();
@@ -2699,6 +3433,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::UpdateProp { prop } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "modificar objetos del mapa") {
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let list = {
                         let mut props = room_clone.props.write().await;
@@ -2715,6 +3452,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::RemoveProp { id } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "eliminar objetos del mapa") {
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let list = {
                         let mut props = room_clone.props.write().await;
@@ -2729,6 +3469,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::ClearProps => {
+                    if !require_dm_ws(identity, tx_direct_clone, "limpiar objetos del mapa") {
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     {
                         let mut props = room_clone.props.write().await;
@@ -2742,6 +3485,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::AddPin { mut pin } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "añadir marcadores en el mapa") {
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     if pin.id.trim().is_empty() {
                         pin.id = Uuid::new_v4().to_string();
@@ -2759,6 +3505,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                 ClientMessage::RemovePin { id } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "eliminar marcadores del mapa") {
+                        continue;
+                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let list = {
                         let mut pins = room_clone.pins.write().await;
@@ -2781,6 +3530,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     items,
                     source_name,
                 } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "otorgar botín o monedas") {
+                        continue;
+                    }
                     if !token_ids.is_empty() {
                         let scene_id = room_clone.active_scene_id.read().await.clone();
                         let count = token_ids.len() as i32;
@@ -2873,41 +3625,53 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     weight,
                 } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
-                    let result = {
+                    let layers_snapshot = room_clone.layers_state.read().await.clone();
+                    let outcome: Result<Result<Token, String>, (&'static str, &'static str)> = {
                         let mut tokens = room_clone.tokens.write().await;
-                        if let Some(tok) = tokens.get_mut(&token_id) {
-                            if tok.sheet.currency.gp < price_gp {
-                                Err(format!(
-                                    "{} no tiene suficiente oro (necesita {} PO, tiene {} PO).",
-                                    tok.label, price_gp, tok.sheet.currency.gp
+                        match tokens.get_mut(&token_id) {
+                            None => Err(("not_found", "Ficha no encontrada.")),
+                            Some(tok) if !can_control_token(tok, identity, &layers_snapshot) => {
+                                Err((
+                                    "forbidden",
+                                    "No tenés permiso para comprar objetos con esta ficha.",
                                 ))
-                            } else {
-                                tok.sheet.currency.gp -= price_gp;
-                                if let Some(existing) = tok
-                                    .sheet
-                                    .inventory
-                                    .iter_mut()
-                                    .find(|i| i.name.eq_ignore_ascii_case(name.trim()))
-                                {
-                                    existing.quantity += 1;
-                                } else {
-                                    tok.sheet.inventory.push(InventoryItem {
-                                        id: Uuid::new_v4().to_string(),
-                                        name: name.trim().to_string(),
-                                        quantity: 1,
-                                        weight,
-                                        equipped: false,
-                                        attuned: false,
-                                    });
-                                }
-                                Ok(tok.clone())
                             }
-                        } else {
-                            Err("Ficha no encontrada.".to_string())
+                            Some(tok) => {
+                                if tok.sheet.currency.gp < price_gp {
+                                    Ok(Err(format!(
+                                        "{} no tiene suficiente oro (necesita {} PO, tiene {} PO).",
+                                        tok.label, price_gp, tok.sheet.currency.gp
+                                    )))
+                                } else {
+                                    tok.sheet.currency.gp -= price_gp;
+                                    if let Some(existing) = tok
+                                        .sheet
+                                        .inventory
+                                        .iter_mut()
+                                        .find(|i| i.name.eq_ignore_ascii_case(name.trim()))
+                                    {
+                                        existing.quantity += 1;
+                                    } else {
+                                        tok.sheet.inventory.push(InventoryItem {
+                                            id: Uuid::new_v4().to_string(),
+                                            name: name.trim().to_string(),
+                                            quantity: 1,
+                                            weight,
+                                            equipped: false,
+                                            attuned: false,
+                                        });
+                                    }
+                                    Ok(Ok(tok.clone()))
+                                }
+                            }
                         }
                     };
-                    match result {
-                        Ok(tok) => {
+                    match outcome {
+                        Err((code, msg)) => {
+                            send_auth_error(tx_direct_clone, code, msg);
+                            continue;
+                        }
+                        Ok(Ok(tok)) => {
                             state_clone.db.save_token(&scene_id, &tok);
                             let label = tok.label.clone();
                             if let Ok(json) =
@@ -2922,7 +3686,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 let _ = room_clone.tx.send(json);
                             }
                         }
-                        Err(reason) => {
+                        Ok(Err(reason)) => {
                             if let Ok(json) = serde_json::to_string(&ServerMessage::Chat {
                                 sender: "Tienda".to_string(),
                                 text: reason,
@@ -2937,6 +3701,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     custom_url,
                     playing,
                 } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "controlar el audio de la sala") {
+                        continue;
+                    }
                     let next_audio = AudioState {
                         track,
                         custom_url,
@@ -2953,6 +3720,10 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 }
                     ClientMessage::PlaySfx { sfx } => {
+                        if !require_dm_ws(identity, tx_direct_clone, "reproducir efectos de sonido")
+                        {
+                            continue;
+                        }
                         if let Ok(json) = serde_json::to_string(&ServerMessage::SfxPlayed { sfx }) {
                             let _ = room_clone.tx.send(json);
                         }

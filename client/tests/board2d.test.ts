@@ -3,12 +3,14 @@ import assert from 'node:assert/strict';
 import {
   BOARD_MAX_ZOOM,
   BOARD_MIN_ZOOM,
+  canControlTokenInClient,
   canDeleteTokenInClient,
   cancelTemporaryInteraction,
   clampBoardZoom,
   computeFitCamera,
   getDeletableTokenIds,
   isEditableElement,
+  isTokenOwnedByPlayer,
   shouldHandleDeleteShortcut,
   shouldRebuildTokenSprite,
   type TemporaryInteractionState,
@@ -76,51 +78,106 @@ test('isEditableElement suppresses shortcuts inside inputs, textareas, selects, 
   assert.equal(isEditableElement(null), false);
 });
 
-test('canDeleteTokenInClient and getDeletableTokenIds respect ownership, GM role, and locked layers', () => {
+test('token ownership, control (2D/3D), and deletion require strict playerId match with zero name fallback', () => {
   const tokens = [
-    { id: 't-own', layer: 'tokens' as const, owner: 'Aventurero' },
+    { id: 't-own', layer: 'tokens' as const, owner: 'player-1-uuid' },
+    { id: 't-twin', layer: 'tokens' as const, owner: 'player-2-uuid' },
+    { id: 't-name-only', layer: 'tokens' as const, owner: 'Aragorn' },
     { id: 't-free', layer: 'rivals' as const, owner: '' },
-    { id: 't-other', layer: 'tokens' as const, owner: 'OtroJugador' },
+    { id: 't-null-owner', layer: 'tokens' as const, owner: null },
     { id: 't-gm', layer: 'tokens' as const, owner: '__GM__' },
-    { id: 't-hidden', layer: 'gm' as const, owner: '' },
-    { id: 't-locked', layer: 'furniture' as const, owner: 'Aventurero' },
+    { id: 't-hidden', layer: 'gm' as const, owner: 'player-1-uuid' },
+    { id: 't-locked', layer: 'furniture' as const, owner: 'player-1-uuid' },
   ];
 
-  const playerCtx = {
+  // Regla directa de propiedad
+  assert.equal(isTokenOwnedByPlayer('player-1-uuid', 'player-1-uuid'), true);
+  assert.equal(isTokenOwnedByPlayer('PLAYER-1-UUID', ' player-1-uuid '), true);
+  assert.equal(isTokenOwnedByPlayer('player-2-uuid', 'player-1-uuid'), false);
+  assert.equal(isTokenOwnedByPlayer('Aragorn', null), false);
+  assert.equal(isTokenOwnedByPlayer('Aragorn', ''), false);
+  assert.equal(isTokenOwnedByPlayer('Aragorn', '   '), false);
+  assert.equal(isTokenOwnedByPlayer('', 'player-1-uuid'), false);
+  assert.equal(isTokenOwnedByPlayer(null, 'player-1-uuid'), false);
+  assert.equal(isTokenOwnedByPlayer('', ''), false);
+  assert.equal(isTokenOwnedByPlayer('__GM__', 'player-1-uuid'), false);
+  assert.equal(isTokenOwnedByPlayer('__GM__', '__GM__'), false);
+
+  // Dos jugadores distintos con el mismo nombre visible "Aragorn" no comparten controles ni borrado
+  const aragorn1Ctx = {
     effectiveIsGm: false,
-    userName: 'aventurero',
+    userName: 'Aragorn',
+    playerId: 'player-1-uuid',
     layersState: { furniture: { hidden: false, locked: true } },
   };
-  assert.equal(canDeleteTokenInClient(tokens[0], playerCtx), true);
-  assert.equal(canDeleteTokenInClient(tokens[1], playerCtx), true);
-  assert.equal(canDeleteTokenInClient(tokens[2], playerCtx), false);
-  assert.equal(canDeleteTokenInClient(tokens[3], playerCtx), false);
-  assert.equal(canDeleteTokenInClient(tokens[4], playerCtx), false);
-  assert.equal(canDeleteTokenInClient(tokens[5], playerCtx), false);
+  const aragorn2Ctx = {
+    effectiveIsGm: false,
+    userName: 'Aragorn',
+    playerId: 'player-2-uuid',
+    layersState: { furniture: { hidden: false, locked: true } },
+  };
+
+  assert.equal(canDeleteTokenInClient(tokens[0], aragorn1Ctx), true);
+  assert.equal(canDeleteTokenInClient(tokens[1], aragorn1Ctx), false);
+  assert.equal(canDeleteTokenInClient(tokens[2], aragorn1Ctx), false);
+  assert.equal(canDeleteTokenInClient(tokens[3], aragorn1Ctx), false);
+  assert.equal(canDeleteTokenInClient(tokens[4], aragorn1Ctx), false);
+  assert.equal(canDeleteTokenInClient(tokens[5], aragorn1Ctx), false);
+  assert.equal(canDeleteTokenInClient(tokens[6], aragorn1Ctx), false);
+  assert.equal(canDeleteTokenInClient(tokens[7], aragorn1Ctx), false);
+
+  assert.equal(canControlTokenInClient(tokens[0], aragorn1Ctx), true);
+  assert.equal(canControlTokenInClient(tokens[0], aragorn2Ctx), false);
+  assert.equal(canControlTokenInClient(tokens[1], aragorn2Ctx), true);
+  assert.equal(canControlTokenInClient(tokens[1], aragorn1Ctx), false);
 
   assert.deepEqual(
-    getDeletableTokenIds(['t-own', 't-other', 't-gm', 't-free', 't-locked', 't-own'], null, tokens, playerCtx),
-    ['t-own', 't-free']
+    getDeletableTokenIds(
+      tokens.map((t) => t.id),
+      null,
+      tokens,
+      aragorn1Ctx
+    ),
+    ['t-own']
   );
+  assert.deepEqual(getDeletableTokenIds([], 't-own', tokens, aragorn1Ctx), ['t-own']);
+  assert.deepEqual(getDeletableTokenIds([], 't-own', tokens, aragorn2Ctx), []);
 
-  // Fallback to single selectedTokenId when selectedTokenIds is empty
-  assert.deepEqual(getDeletableTokenIds([], 't-own', tokens, playerCtx), ['t-own']);
+  // Jugador sin playerId (undefined/null/vacío) no obtiene ningún permiso aunque coincida userName o falte owner
+  for (const missingId of [undefined, null, '', '   ']) {
+    const anonymousCtx = {
+      effectiveIsGm: false,
+      userName: 'Aragorn',
+      playerId: missingId,
+      layersState: {},
+    };
+    for (const tok of tokens) {
+      assert.equal(canControlTokenInClient(tok, anonymousCtx), false);
+      assert.equal(canControlTokenInClient(tok, { ...anonymousCtx, gmBypassesLayerLock: true }), false);
+      assert.equal(canDeleteTokenInClient(tok, anonymousCtx), false);
+    }
+  }
 
-  // GM can delete any unlocked token (including __GM__, gm layer, other owner), still respects locked layer
-  const gmCtx = {
+  // Comparación estable en 2D (lock bloquea incluso al DM) vs 3D (DM conserva control en capas bloqueadas)
+  const dmCtx = {
     effectiveIsGm: true,
     userName: 'DM',
+    playerId: null,
     layersState: { furniture: { hidden: false, locked: true } },
   };
   assert.deepEqual(
     getDeletableTokenIds(
-      ['t-own', 't-other', 't-gm', 't-hidden', 't-locked'],
+      ['t-own', 't-twin', 't-name-only', 't-free', 't-null-owner', 't-gm', 't-hidden', 't-locked'],
       null,
       tokens,
-      gmCtx
+      dmCtx
     ),
-    ['t-own', 't-other', 't-gm', 't-hidden']
+    ['t-own', 't-twin', 't-name-only', 't-free', 't-null-owner', 't-gm', 't-hidden']
   );
+  assert.equal(canControlTokenInClient(tokens[7], { ...dmCtx, gmBypassesLayerLock: false }), false);
+  assert.equal(canControlTokenInClient(tokens[7], { ...dmCtx, gmBypassesLayerLock: true }), true);
+  assert.equal(canControlTokenInClient(tokens[6], { ...dmCtx, gmBypassesLayerLock: true }), true);
+  assert.equal(canControlTokenInClient(tokens[5], { ...dmCtx, gmBypassesLayerLock: true }), true);
 });
 
 test('cancelTemporaryInteraction cancels measuring, freehand, box select, pan, prop drag, and group token drag', () => {

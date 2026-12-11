@@ -332,3 +332,29 @@ export function clearRoomSessionToken(roomId: string): void {
     // ignore storage errors
   }
 }
+
+export function buildAuthHeaders(
+  token: string | null | undefined,
+  extra: Record<string, string> = {}
+): Record<string, string> {
+  const clean = token?.trim();
+  if (!clean) {
+    return { ...extra };
+  }
+  return {
+    ...extra,
+    Authorization: `Bearer ${clean}`,
+  };
+}
+
+export async function readApiErrorMessage(res: Response, fallback: string): Promise<string> {
+  try {
+    const body = (await res.json()) as { message?: string };
+    if (body?.message && body.message.trim()) {
+      return body.message.trim();
+    }
+  } catch {
+    // ignore non-JSON bodies
+  }
+  return fallback;
+}

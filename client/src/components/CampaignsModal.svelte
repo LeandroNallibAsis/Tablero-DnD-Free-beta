@@ -1,5 +1,10 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import {
+    buildAuthHeaders,
+    loadRoomSessionToken,
+    readApiErrorMessage,
+  } from '../lib/campaignSession';
   import type {
     CampaignInfo,
     CreateCampaignResponse,
@@ -12,7 +17,9 @@
     currentCampaign: CampaignInfo;
     users: RoomUser[];
     isGm: boolean;
+    sessionToken?: string | null;
     connected: boolean;
+    onAuthError?: (status: number, message?: string) => void;
     onClose: () => void;
     onSelectCampaign: (roomId: string) => void;
     onCampaignCreated?: (created: CreateCampaignResponse) => void;
@@ -30,7 +37,9 @@
     currentCampaign,
     users,
     isGm,
+    sessionToken = null,
     connected,
+    onAuthError,
     onClose,
     onSelectCampaign,
     onCampaignCreated,
@@ -109,7 +118,10 @@
           gm_secret: newPin.trim(),
         }),
       });
-      if (!res.ok) throw new Error('No se pudo crear la campaña');
+      if (!res.ok) {
+        const msg = await readApiErrorMessage(res, 'No se pudo crear la campaña');
+        throw new Error(msg);
+      }
       const created = (await res.json()) as CreateCampaignResponse;
       newName = '';
       newDesc = '';
@@ -131,11 +143,29 @@
   async function deleteCampaign(id: string) {
     if (id === currentCampaign.id) return;
     loading = true;
+    errorMsg = null;
     try {
-      await fetch(`${getApiBase()}/api/campaigns/${encodeURIComponent(id)}`, {
+      const targetToken = loadRoomSessionToken(id) ?? sessionToken;
+      const res = await fetch(`${getApiBase()}/api/campaigns/${encodeURIComponent(id)}`, {
         method: 'DELETE',
+        headers: buildAuthHeaders(targetToken),
       });
+      if (!res.ok) {
+        const msg = await readApiErrorMessage(
+          res,
+          res.status === 401 || res.status === 403
+            ? 'Necesitas una sesión DM activa de esa campaña para eliminarla.'
+            : 'No se pudo eliminar la campaña.'
+        );
+        errorMsg = msg;
+        if (res.status === 403) {
+          onAuthError?.(403, msg);
+        }
+        return;
+      }
       await fetchCampaigns();
+    } catch (err) {
+      errorMsg = err instanceof Error ? err.message : 'Error eliminando campaña';
     } finally {
       loading = false;
     }
