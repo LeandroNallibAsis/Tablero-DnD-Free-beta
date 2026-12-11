@@ -2000,3 +2000,187 @@ async fn ws_session_expiration_during_and_before_initialization() {
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn ws_session_expiration_while_waiting_for_room_users_lock() {
+    let tmp = TempDbFile::new("s1b_ws_users_lock_exp");
+    let db = Db::open(tmp.path_str()).unwrap();
+    let state = AppState::new(db);
+    let app = build_router(state.clone());
+
+    let (_, camp) = http_json(
+        &app,
+        Method::POST,
+        "/api/campaigns",
+        None,
+        Some(json!({
+            "name": "Mesa Lock Users",
+            "room_id": "mesa-lock-exp",
+            "gm_secret": "ClaveLock2026!",
+            "host_name": "DMLock"
+        })),
+    )
+    .await;
+    let dm_tok = camp["session_token"].as_str().unwrap().to_string();
+    let room = state.get_existing_room("mesa-lock-exp").await.unwrap();
+    let (ws_base, server_handle) = spawn_ws_server(state.clone()).await;
+
+    let (mut dm_ws, _) = connect_async(format!("{}/mesa-lock-exp", ws_base))
+        .await
+        .unwrap();
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "authenticate", "session_token": dm_tok })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = recv_json_of_type(&mut dm_ws, "welcome").await;
+    let _ = recv_json_of_type(&mut dm_ws, "users_updated").await;
+
+    // Sesión con vencimiento controlable (2s) y sesión de control vigente
+    let exp_tok = generate_session_token().unwrap();
+    let exp_id = state
+        .db
+        .create_player_and_session(
+            "mesa-lock-exp",
+            "BloqueadoExp",
+            SessionRole::Player,
+            &hash_token(&exp_tok),
+            60,
+        )
+        .unwrap();
+    {
+        let conn = Connection::open(tmp.path_str()).unwrap();
+        conn.execute(
+            "UPDATE auth_sessions SET expires_at = ?1 WHERE id = ?2",
+            params![now_unix_secs() + 2, &exp_id.session_id],
+        )
+        .unwrap();
+    }
+
+    let ctrl_tok = generate_session_token().unwrap();
+    let ctrl_id = state
+        .db
+        .create_player_and_session(
+            "mesa-lock-exp",
+            "ControlVigente",
+            SessionRole::Player,
+            &hash_token(&ctrl_tok),
+            3600,
+        )
+        .unwrap();
+
+    // Retenemos room.users.write() para que el snapshot termine y el registro quede esperando el bloqueo
+    let users_guard = room.users.write().await;
+
+    let (mut exp_ws, _) = connect_async(format!("{}/mesa-lock-exp", ws_base))
+        .await
+        .unwrap();
+    exp_ws
+        .send(Message::Text(
+            json!({ "type": "authenticate", "session_token": exp_tok })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+
+    // Mientras espera el bloqueo (antes de expirar), no debe haber recibido ningún mensaje inicial ni emitido broadcasts
+    let early_msg = tokio::time::timeout(std::time::Duration::from_millis(250), exp_ws.next()).await;
+    assert!(
+        early_msg.is_err(),
+        "mientras espera room.users.write() no debe recibir AuthResult, Welcome, JoinResult ni HandoutsUpdated: {:?}",
+        early_msg
+    );
+    assert_no_broadcast_of_type(&mut dm_ws, &["user_joined", "users_updated"]).await;
+
+    // Mantener users_guard retenido hasta que venza la sesión (~2s)
+    let mut received_types: Vec<String> = Vec::new();
+    let saw_close_or_eof: bool;
+    loop {
+        let next_res = tokio::time::timeout(std::time::Duration::from_secs(4), exp_ws.next())
+            .await
+            .expect("la espera del bloqueo debe abortar con session_expired al vencer");
+        match next_res {
+            None => {
+                saw_close_or_eof = true;
+                break;
+            }
+            Some(Ok(Message::Close(_))) => {
+                saw_close_or_eof = true;
+                break;
+            }
+            Some(Ok(Message::Text(txt))) => {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                received_types.push(v["type"].as_str().unwrap_or("").to_string());
+                if v["type"] == "auth_error" {
+                    assert_eq!(v["code"], "session_expired");
+                }
+            }
+            Some(Ok(_)) => {}
+            Some(Err(_)) => {
+                saw_close_or_eof = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_close_or_eof);
+    assert_eq!(received_types, vec!["auth_error".to_string()]);
+    assert_no_broadcast_of_type(&mut dm_ws, &["user_joined", "users_updated"]).await;
+
+    drop(users_guard);
+    tokio::task::yield_now().await;
+    assert!(
+        !room.users.read().await.contains_key(&exp_id.player_id),
+        "el jugador expirado esperando room.users.write() no debe quedar registrado"
+    );
+
+    // Caso de control: sesión vigente espera el bloqueo y al liberarse se inicializa normalmente
+    let users_guard_ctrl = room.users.write().await;
+    let (mut ctrl_ws, _) = connect_async(format!("{}/mesa-lock-exp", ws_base))
+        .await
+        .unwrap();
+    ctrl_ws
+        .send(Message::Text(
+            json!({ "type": "authenticate", "session_token": ctrl_tok })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+
+    let ctrl_early = tokio::time::timeout(std::time::Duration::from_millis(150), ctrl_ws.next()).await;
+    assert!(ctrl_early.is_err());
+
+    drop(users_guard_ctrl);
+
+    let auth_res = recv_json_of_type(&mut ctrl_ws, "auth_result").await;
+    assert_eq!(auth_res["player_id"], ctrl_id.player_id);
+    let welcome = recv_json_of_type(&mut ctrl_ws, "welcome").await;
+    assert!(
+        welcome["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["user_id"] == ctrl_id.player_id)
+    );
+    let join_res = recv_json_of_type(&mut ctrl_ws, "join_result").await;
+    assert_eq!(join_res["reason"], Value::Null);
+    let _ = recv_json_of_type(&mut ctrl_ws, "handouts_updated").await;
+
+    let dm_joined = recv_json_of_type(&mut dm_ws, "user_joined").await;
+    assert_eq!(dm_joined["user_id"], ctrl_id.player_id);
+    let dm_users = recv_json_of_type(&mut dm_ws, "users_updated").await;
+    assert!(
+        dm_users["users"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|u| u["user_id"] == ctrl_id.player_id)
+    );
+    assert!(room.users.read().await.contains_key(&ctrl_id.player_id));
+
+    server_handle.abort();
+}
