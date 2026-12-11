@@ -19,6 +19,14 @@ fn default_light_color() -> String {
     "#f59e0b".to_string()
 }
 
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Deserialize::deserialize(deserializer).map(Some)
+}
+
 fn default_display_2d() -> String {
     "circle".to_string()
 }
@@ -875,12 +883,15 @@ pub enum ClientMessage {
         hp: Option<i32>,
         max_hp: Option<i32>,
         ac: Option<i32>,
+        #[serde(default, deserialize_with = "deserialize_double_option")]
         initiative: Option<Option<i32>>,
+        #[serde(default, deserialize_with = "deserialize_double_option")]
         avatar: Option<Option<String>>,
         aura_radius: Option<u32>,
         aura_color: Option<String>,
         vision_range: Option<f64>,
         conditions: Option<Vec<String>>,
+        #[serde(default, deserialize_with = "deserialize_double_option")]
         owner: Option<Option<String>>,
         team: Option<String>,
         hide_name: Option<bool>,
@@ -888,6 +899,7 @@ pub enum ClientMessage {
         light_color: Option<String>,
         display_2d: Option<String>,
         display_3d: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_double_option")]
         model_id: Option<Option<String>>,
         temp_hp: Option<i32>,
         rotation: Option<f64>,
