@@ -1,6 +1,11 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import type { CampaignInfo, ManualInfo, RoomUser } from '../lib/protocol';
+  import type {
+    CampaignInfo,
+    CreateCampaignResponse,
+    ManualInfo,
+    RoomUser,
+  } from '../lib/protocol';
   import { getApiBase } from '../lib/ws';
 
   interface Props {
@@ -10,6 +15,7 @@
     connected: boolean;
     onClose: () => void;
     onSelectCampaign: (roomId: string) => void;
+    onCampaignCreated?: (created: CreateCampaignResponse) => void;
     onUpdateCampaign: (
       name: string,
       description: string,
@@ -27,6 +33,7 @@
     connected,
     onClose,
     onSelectCampaign,
+    onCampaignCreated,
     onUpdateCampaign,
   }: Props = $props();
 
@@ -103,12 +110,17 @@
         }),
       });
       if (!res.ok) throw new Error('No se pudo crear la campaña');
-      const created = (await res.json()) as CampaignInfo;
+      const created = (await res.json()) as CreateCampaignResponse;
       newName = '';
       newDesc = '';
       newPin = '';
       await fetchCampaigns();
-      onSelectCampaign(created.id);
+      if (onCampaignCreated) {
+        onCampaignCreated(created);
+      } else {
+        onSelectCampaign(created.id);
+      }
+      onClose();
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : 'Error creando campaña';
     } finally {

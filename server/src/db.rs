@@ -3,12 +3,17 @@ use std::{collections::HashMap, sync::Mutex};
 use uuid::Uuid;
 
 use crate::{
+    auth::{
+        hash_host_credential_for_migration, is_valid_host_credential_hash, now_unix_secs,
+        sanitize_display_name, verify_host_credential, SessionIdentity, SessionRole,
+    },
     bestiary::builtin_srd_monsters,
     compendium::{builtin_compendium_entries, builtin_srd_manual},
     protocol::{
         AmbientSettings, AssetFolder, AssetItem, CampaignInfo, CharacterSheet, CompendiumEntry,
-        FogReveal, GridConfig, Handout, LayerConfig, ManualInfo, MapDrawing, MapPin, MapProp,
-        MonsterTemplate, PinnedTemplate, SceneInfo, SpawnZone, Token, Wall,
+        FogReveal, GridConfig, Handout, InviteSummary, LayerConfig, ManualInfo, MapDrawing,
+        MapPin, MapProp, MonsterTemplate, PinnedTemplate, SceneInfo, SessionSummary, SpawnZone,
+        Token, Wall,
     },
 };
 
@@ -46,7 +51,7 @@ pub struct Db {
 
 impl Db {
     pub fn open(path: &str) -> Result<Self, rusqlite::Error> {
-        let conn = Connection::open(path)?;
+        let mut conn = Connection::open(path)?;
         conn.execute_batch(
             "
             PRAGMA journal_mode = WAL;
@@ -135,6 +140,46 @@ impl Db {
                 data_json TEXT NOT NULL DEFAULT '{}',
                 mechanics_json TEXT NOT NULL DEFAULT '{}'
             );
+            CREATE TABLE IF NOT EXISTS room_host_credentials (
+                room_id TEXT PRIMARY KEY,
+                credential_hash TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                rotated_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS room_players (
+                id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                display_name TEXT NOT NULL,
+                role TEXT NOT NULL,
+                created_at INTEGER NOT NULL,
+                revoked_at INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_room_players_room ON room_players(room_id);
+            CREATE TABLE IF NOT EXISTS room_invites (
+                id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                code_hash TEXT NOT NULL UNIQUE,
+                created_by_player_id TEXT NOT NULL,
+                max_uses INTEGER NOT NULL DEFAULT 1,
+                uses_count INTEGER NOT NULL DEFAULT 0,
+                expires_at INTEGER NOT NULL,
+                revoked_at INTEGER,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_room_invites_room ON room_invites(room_id);
+            CREATE TABLE IF NOT EXISTS auth_sessions (
+                id TEXT PRIMARY KEY,
+                room_id TEXT NOT NULL,
+                player_id TEXT NOT NULL,
+                role TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                created_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL,
+                revoked_at INTEGER,
+                last_seen_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_auth_sessions_room ON auth_sessions(room_id);
+            CREATE INDEX IF NOT EXISTS idx_auth_sessions_player ON auth_sessions(player_id);
             ",
         )?;
         // Migraciones seguras para tablas existentes
@@ -207,6 +252,14 @@ impl Db {
             [],
         );
 
+        // Migración segura S1-A: convertir secretos DM heredados en texto plano a Argon2id de forma atómica
+        if let Err(err) = migrate_legacy_host_credentials(&mut conn) {
+            eprintln!("[db] Error en migración de credenciales heredadas: {}", err);
+            return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                std::io::Error::new(std::io::ErrorKind::Other, err),
+            )));
+        }
+
         // Migración incremental: insertar monstruos y entradas SRD faltantes sin duplicar ni borrar personalizados
         for m in builtin_srd_monsters() {
             if let Ok(json) = serde_json::to_string(&m) {
@@ -239,6 +292,40 @@ impl Db {
         }
         Ok(Self {
             conn: Mutex::new(conn),
+        })
+    }
+
+    pub fn room_exists(&self, room_id: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM rooms WHERE id = ?1) OR EXISTS(SELECT 1 FROM campaigns WHERE id = ?1)",
+            params![room_id],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+    }
+
+    pub fn load_existing_room(&self, room_id: &str) -> Option<LoadedRoom> {
+        let conn = self.conn.lock().unwrap();
+        let existing: Option<(String, u32, Option<String>)> = conn
+            .query_row(
+                "SELECT active_scene_id, round, active_turn_id FROM rooms WHERE id = ?1",
+                params![room_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+
+        let (active_scene_id, round, active_turn_id) = existing?;
+        Self::ensure_campaign_inner(&conn, room_id);
+        let scenes = Self::list_scenes_inner(&conn, room_id);
+        let active_scene = Self::load_scene_inner(&conn, &active_scene_id)?;
+        Some(LoadedRoom {
+            active_scene_id,
+            scenes,
+            active_scene,
+            round,
+            active_turn_id,
         })
     }
 
@@ -916,26 +1003,30 @@ impl Db {
     pub fn list_campaigns(&self) -> Vec<CampaignInfo> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = match conn.prepare(
-            "SELECT c.id, c.name, c.description, c.gm_secret, (SELECT COUNT(*) FROM scenes s WHERE s.room_id = c.id), c.private_notes, c.allow_guest, c.disabled_manuals_json
+            "SELECT c.id, c.name, c.description,
+                    EXISTS(SELECT 1 FROM room_host_credentials h WHERE h.room_id = c.id),
+                    (SELECT COUNT(*) FROM scenes s WHERE s.room_id = c.id),
+                    c.allow_guest,
+                    c.disabled_manuals_json
              FROM campaigns c ORDER BY c.created_at DESC, c.id ASC",
         ) {
             Ok(s) => s,
             Err(_) => return Vec::new(),
         };
         let rows = stmt.query_map([], |r| {
-            let secret: String = r.get(3)?;
+            let has_pin: bool = r.get(3)?;
             let count: i64 = r.get(4)?;
-            let private_notes: String = r.get(5).unwrap_or_default();
-            let allow_guest_int: i64 = r.get(6).unwrap_or(0);
-            let disabled_json: String = r.get(7).unwrap_or_else(|_| "[]".to_string());
+            let allow_guest_int: i64 = r.get(5).unwrap_or(0);
+            let disabled_json: String = r.get(6).unwrap_or_else(|_| "[]".to_string());
             let disabled_manuals: Vec<String> = serde_json::from_str(&disabled_json).unwrap_or_default();
             Ok(CampaignInfo {
                 id: r.get(0)?,
                 name: r.get(1)?,
                 description: r.get(2)?,
-                has_gm_pin: !secret.trim().is_empty(),
+                has_gm_pin: has_pin,
                 scene_count: count.max(0) as usize,
-                private_notes,
+                // Nunca exponer notas privadas ni secretos en listado público
+                private_notes: String::new(),
                 allow_guest: allow_guest_int != 0,
                 disabled_manuals,
             })
@@ -950,11 +1041,16 @@ impl Db {
         let conn = self.conn.lock().unwrap();
         Self::ensure_campaign_inner(&conn, room_id);
         conn.query_row(
-            "SELECT c.id, c.name, c.description, c.gm_secret, (SELECT COUNT(*) FROM scenes s WHERE s.room_id = c.id), c.private_notes, c.allow_guest, c.disabled_manuals_json
+            "SELECT c.id, c.name, c.description,
+                    EXISTS(SELECT 1 FROM room_host_credentials h WHERE h.room_id = c.id),
+                    (SELECT COUNT(*) FROM scenes s WHERE s.room_id = c.id),
+                    c.private_notes,
+                    c.allow_guest,
+                    c.disabled_manuals_json
              FROM campaigns c WHERE c.id = ?1",
             params![room_id],
             |r| {
-                let secret: String = r.get(3)?;
+                let has_pin: bool = r.get(3)?;
                 let count: i64 = r.get(4)?;
                 let private_notes: String = r.get(5).unwrap_or_default();
                 let allow_guest_int: i64 = r.get(6).unwrap_or(0);
@@ -964,7 +1060,7 @@ impl Db {
                     id: r.get(0)?,
                     name: r.get(1)?,
                     description: r.get(2)?,
-                    has_gm_pin: !secret.trim().is_empty(),
+                    has_gm_pin: has_pin,
                     scene_count: count.max(0) as usize,
                     private_notes,
                     allow_guest: allow_guest_int != 0,
@@ -984,26 +1080,52 @@ impl Db {
         })
     }
 
-    pub fn create_campaign(&self, id: &str, name: &str, description: &str, gm_secret: &str) -> CampaignInfo {
-        let conn = self.conn.lock().unwrap();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
-        let _ = conn.execute(
-            "INSERT OR REPLACE INTO campaigns (id, name, description, gm_secret, created_at) VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, name, description, gm_secret.trim(), now],
-        );
-        CampaignInfo {
+    pub fn create_campaign(
+        &self,
+        id: &str,
+        name: &str,
+        description: &str,
+        credential_hash: &str,
+    ) -> Result<CampaignInfo, String> {
+        let mut conn = self.conn.lock().unwrap();
+        let exists: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM campaigns WHERE id = ?1) OR EXISTS(SELECT 1 FROM rooms WHERE id = ?1)",
+                params![id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if exists {
+            return Err("Ya existe una sala o campaña con ese identificador.".to_string());
+        }
+        let now = now_unix_secs();
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Error iniciando transacción: {}", e))?;
+        tx.execute(
+            "INSERT INTO campaigns (id, name, description, gm_secret, created_at) VALUES (?1, ?2, ?3, '', ?4)",
+            params![id, name, description, now],
+        )
+        .map_err(|e| format!("Error creando campaña: {}", e))?;
+        tx.execute(
+            "INSERT INTO room_host_credentials (room_id, credential_hash, created_at, rotated_at)
+             VALUES (?1, ?2, ?3, ?3)",
+            params![id, credential_hash, now],
+        )
+        .map_err(|e| format!("Error guardando credencial de anfitrión: {}", e))?;
+        tx.commit()
+            .map_err(|e| format!("Error confirmando creación de campaña: {}", e))?;
+
+        Ok(CampaignInfo {
             id: id.to_string(),
             name: name.to_string(),
             description: description.to_string(),
-            has_gm_pin: !gm_secret.trim().is_empty(),
-            scene_count: 0,
+            has_gm_pin: true,
+            scene_count: 1,
             private_notes: String::new(),
             allow_guest: false,
             disabled_manuals: Vec::new(),
-        }
+        })
     }
 
     pub fn update_campaign(
@@ -1011,7 +1133,7 @@ impl Db {
         room_id: &str,
         name: &str,
         description: &str,
-        gm_secret: Option<&str>,
+        credential_hash: Option<&str>,
         private_notes: Option<&str>,
         allow_guest: Option<bool>,
         disabled_manuals: Option<&[String]>,
@@ -1019,15 +1141,17 @@ impl Db {
         {
             let conn = self.conn.lock().unwrap();
             Self::ensure_campaign_inner(&conn, room_id);
-            if let Some(secret) = gm_secret {
+            let _ = conn.execute(
+                "UPDATE campaigns SET name = ?1, description = ?2, gm_secret = '' WHERE id = ?3",
+                params![name, description, room_id],
+            );
+            if let Some(new_hash) = credential_hash {
+                let now = now_unix_secs();
                 let _ = conn.execute(
-                    "UPDATE campaigns SET name = ?1, description = ?2, gm_secret = ?3 WHERE id = ?4",
-                    params![name, description, secret.trim(), room_id],
-                );
-            } else {
-                let _ = conn.execute(
-                    "UPDATE campaigns SET name = ?1, description = ?2 WHERE id = ?3",
-                    params![name, description, room_id],
+                    "INSERT INTO room_host_credentials (room_id, credential_hash, created_at, rotated_at)
+                     VALUES (?1, ?2, ?3, ?3)
+                     ON CONFLICT(room_id) DO UPDATE SET credential_hash = excluded.credential_hash, rotated_at = excluded.rotated_at",
+                    params![room_id, new_hash, now],
                 );
             }
             if let Some(pnotes) = private_notes {
@@ -1054,31 +1178,425 @@ impl Db {
     }
 
     pub fn delete_campaign(&self, room_id: &str) {
-        let conn = self.conn.lock().unwrap();
-        let _ = conn.execute(
-            "DELETE FROM tokens WHERE scene_id IN (SELECT id FROM scenes WHERE room_id = ?1)",
-            params![room_id],
-        );
-        let _ = conn.execute("DELETE FROM scenes WHERE room_id = ?1", params![room_id]);
-        let _ = conn.execute("DELETE FROM handouts WHERE room_id = ?1", params![room_id]);
-        let _ = conn.execute("DELETE FROM rooms WHERE id = ?1", params![room_id]);
-        let _ = conn.execute("DELETE FROM campaigns WHERE id = ?1", params![room_id]);
+        let mut conn = self.conn.lock().unwrap();
+        if let Ok(tx) = conn.transaction() {
+            let _ = tx.execute(
+                "DELETE FROM tokens WHERE scene_id IN (SELECT id FROM scenes WHERE room_id = ?1)",
+                params![room_id],
+            );
+            let _ = tx.execute("DELETE FROM scenes WHERE room_id = ?1", params![room_id]);
+            let _ = tx.execute("DELETE FROM handouts WHERE room_id = ?1", params![room_id]);
+            let _ = tx.execute("DELETE FROM auth_sessions WHERE room_id = ?1", params![room_id]);
+            let _ = tx.execute("DELETE FROM room_invites WHERE room_id = ?1", params![room_id]);
+            let _ = tx.execute("DELETE FROM room_players WHERE room_id = ?1", params![room_id]);
+            let _ = tx.execute(
+                "DELETE FROM room_host_credentials WHERE room_id = ?1",
+                params![room_id],
+            );
+            let _ = tx.execute("DELETE FROM rooms WHERE id = ?1", params![room_id]);
+            let _ = tx.execute("DELETE FROM campaigns WHERE id = ?1", params![room_id]);
+            let _ = tx.commit();
+        }
     }
 
-    pub fn verify_gm_secret(&self, room_id: &str, provided: Option<&str>) -> bool {
-        let conn = self.conn.lock().unwrap();
-        let stored: String = conn
-            .query_row(
-                "SELECT gm_secret FROM campaigns WHERE id = ?1",
+    pub fn verify_host_credential(&self, room_id: &str, provided: Option<&str>) -> bool {
+        let Some(candidate) = provided.map(str::trim).filter(|s| !s.is_empty()) else {
+            return false;
+        };
+        let stored_hash: Option<String> = {
+            let conn = self.conn.lock().unwrap();
+            conn.query_row(
+                "SELECT credential_hash FROM room_host_credentials WHERE room_id = ?1",
                 params![room_id],
                 |r| r.get(0),
             )
-            .unwrap_or_default();
-        let expected = stored.trim();
-        if expected.is_empty() {
-            return true;
+            .optional()
+            .unwrap_or(None)
+        };
+        let Some(hash) = stored_hash else {
+            return false;
+        };
+        verify_host_credential(candidate, &hash)
+    }
+
+    pub fn create_player_and_session(
+        &self,
+        room_id: &str,
+        display_name: &str,
+        role: SessionRole,
+        token_hash: &str,
+        ttl_secs: i64,
+    ) -> Result<SessionIdentity, String> {
+        let mut conn = self.conn.lock().unwrap();
+        let now = now_unix_secs();
+        let expires_at = now + ttl_secs.max(60);
+        let player_id = Uuid::new_v4().to_string();
+        let session_id = Uuid::new_v4().to_string();
+        let fallback = if role.is_dm() { "DM" } else { "Aventurero" };
+        let clean_name = sanitize_display_name(Some(display_name), fallback);
+
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Error iniciando transacción de sesión: {}", e))?;
+        tx.execute(
+            "INSERT INTO room_players (id, room_id, display_name, role, created_at, revoked_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+            params![&player_id, room_id, &clean_name, role.as_str(), now],
+        )
+        .map_err(|e| format!("Error registrando jugador: {}", e))?;
+        tx.execute(
+            "INSERT INTO auth_sessions (id, room_id, player_id, role, token_hash, created_at, expires_at, revoked_at, last_seen_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, ?6)",
+            params![
+                &session_id,
+                room_id,
+                &player_id,
+                role.as_str(),
+                token_hash,
+                now,
+                expires_at
+            ],
+        )
+        .map_err(|e| format!("Error registrando sesión: {}", e))?;
+        tx.commit()
+            .map_err(|e| format!("Error confirmando sesión: {}", e))?;
+
+        Ok(SessionIdentity {
+            session_id,
+            room_id: room_id.to_string(),
+            player_id,
+            player_name: clean_name,
+            role,
+            authenticated: true,
+            created_at: now,
+            expires_at,
+        })
+    }
+
+    pub fn validate_session_token(
+        &self,
+        token_hash: &str,
+        expected_room_id: Option<&str>,
+    ) -> Option<SessionIdentity> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_unix_secs();
+        let row = conn
+            .query_row(
+                "SELECT s.id, s.room_id, s.player_id, p.display_name, s.role, s.created_at, s.expires_at,
+                        s.revoked_at, p.revoked_at
+                 FROM auth_sessions s
+                 INNER JOIN room_players p ON p.id = s.player_id AND p.room_id = s.room_id
+                 WHERE s.token_hash = ?1",
+                params![token_hash],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, i64>(5)?,
+                        r.get::<_, i64>(6)?,
+                        r.get::<_, Option<i64>>(7)?,
+                        r.get::<_, Option<i64>>(8)?,
+                    ))
+                },
+            )
+            .optional()
+            .unwrap_or(None)?;
+
+        let (
+            session_id,
+            room_id,
+            player_id,
+            player_name,
+            role_str,
+            created_at,
+            expires_at,
+            session_revoked,
+            player_revoked,
+        ) = row;
+
+        if session_revoked.is_some() || player_revoked.is_some() || expires_at <= now {
+            return None;
         }
-        provided.map(|p| p.trim() == expected).unwrap_or(false)
+        if let Some(expected) = expected_room_id {
+            if room_id != expected {
+                return None;
+            }
+        }
+        let role = SessionRole::from_db_str(&role_str)?;
+        let _ = conn.execute(
+            "UPDATE auth_sessions SET last_seen_at = ?1 WHERE id = ?2",
+            params![now, &session_id],
+        );
+
+        Some(SessionIdentity {
+            session_id,
+            room_id,
+            player_id,
+            player_name,
+            role,
+            authenticated: true,
+            created_at,
+            expires_at,
+        })
+    }
+
+    pub fn is_session_active(&self, session_id: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        let now = now_unix_secs();
+        conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1
+                FROM auth_sessions s
+                INNER JOIN room_players p ON p.id = s.player_id AND p.room_id = s.room_id
+                WHERE s.id = ?1
+                  AND s.revoked_at IS NULL
+                  AND p.revoked_at IS NULL
+                  AND s.expires_at > ?2
+            )",
+            params![session_id, now],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+    }
+
+    pub fn revoke_session_by_id(&self, room_id: &str, session_id: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        let now = now_unix_secs();
+        conn.execute(
+            "UPDATE auth_sessions SET revoked_at = ?1 WHERE id = ?2 AND room_id = ?3 AND revoked_at IS NULL",
+            params![now, session_id, room_id],
+        )
+        .map(|rows| rows > 0)
+        .unwrap_or(false)
+    }
+
+    pub fn revoke_session_by_token_hash(&self, token_hash: &str) -> Option<String> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_unix_secs();
+        let session_id: Option<String> = conn
+            .query_row(
+                "SELECT id FROM auth_sessions WHERE token_hash = ?1 AND revoked_at IS NULL",
+                params![token_hash],
+                |r| r.get(0),
+            )
+            .optional()
+            .unwrap_or(None);
+        if let Some(ref sid) = session_id {
+            let _ = conn.execute(
+                "UPDATE auth_sessions SET revoked_at = ?1 WHERE id = ?2",
+                params![now, sid],
+            );
+        }
+        session_id
+    }
+
+    pub fn list_room_sessions(&self, room_id: &str) -> Vec<SessionSummary> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = match conn.prepare(
+            "SELECT s.id, s.room_id, s.player_id, p.display_name, s.role, s.created_at, s.expires_at, s.last_seen_at, s.revoked_at
+             FROM auth_sessions s
+             INNER JOIN room_players p ON p.id = s.player_id
+             WHERE s.room_id = ?1
+             ORDER BY s.created_at DESC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt.query_map(params![room_id], |r| {
+            let max_uses_role: String = r.get(4)?;
+            Ok(SessionSummary {
+                id: r.get(0)?,
+                room_id: r.get(1)?,
+                player_id: r.get(2)?,
+                player_name: r.get(3)?,
+                role: max_uses_role,
+                created_at: r.get(5)?,
+                expires_at: r.get(6)?,
+                last_seen_at: r.get(7)?,
+                revoked_at: r.get(8)?,
+            })
+        });
+        match rows {
+            Ok(iter) => iter.filter_map(Result::ok).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn create_invite(
+        &self,
+        room_id: &str,
+        created_by_player_id: &str,
+        code_hash: &str,
+        max_uses: u32,
+        ttl_secs: i64,
+    ) -> Result<InviteSummary, String> {
+        let conn = self.conn.lock().unwrap();
+        let now = now_unix_secs();
+        let expires_at = now + ttl_secs.max(60);
+        let id = Uuid::new_v4().to_string();
+        let safe_max_uses = max_uses.clamp(1, 50);
+        conn.execute(
+            "INSERT INTO room_invites (id, room_id, code_hash, created_by_player_id, max_uses, uses_count, expires_at, revoked_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, 0, ?6, NULL, ?7)",
+            params![
+                &id,
+                room_id,
+                code_hash,
+                created_by_player_id,
+                safe_max_uses as i64,
+                expires_at,
+                now
+            ],
+        )
+        .map_err(|e| format!("Error creando invitación: {}", e))?;
+
+        Ok(InviteSummary {
+            id,
+            room_id: room_id.to_string(),
+            created_by_player_id: created_by_player_id.to_string(),
+            max_uses: safe_max_uses,
+            uses_count: 0,
+            expires_at,
+            created_at: now,
+            revoked_at: None,
+        })
+    }
+
+    pub fn consume_invite_and_create_session(
+        &self,
+        room_id: &str,
+        code_hash: &str,
+        display_name: &str,
+        token_hash: &str,
+        session_ttl_secs: i64,
+    ) -> Result<SessionIdentity, String> {
+        let mut conn = self.conn.lock().unwrap();
+        let now = now_unix_secs();
+        let expires_at = now + session_ttl_secs.max(60);
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Error iniciando transacción de invitación: {}", e))?;
+
+        let invite_row = tx
+            .query_row(
+                "SELECT id, room_id, max_uses, uses_count, expires_at, revoked_at
+                 FROM room_invites
+                 WHERE code_hash = ?1",
+                params![code_hash],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, i64>(4)?,
+                        r.get::<_, Option<i64>>(5)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(|_| "Invitación inválida.".to_string())?;
+
+        let Some((invite_id, invite_room_id, max_uses, uses_count, invite_exp, revoked_at)) =
+            invite_row
+        else {
+            return Err("Invitación inválida o expirada.".to_string());
+        };
+
+        if invite_room_id != room_id
+            || revoked_at.is_some()
+            || invite_exp <= now
+            || uses_count >= max_uses
+        {
+            return Err("Invitación inválida o expirada.".to_string());
+        }
+
+        let updated = tx
+            .execute(
+                "UPDATE room_invites
+                 SET uses_count = uses_count + 1
+                 WHERE id = ?1 AND revoked_at IS NULL AND uses_count < max_uses",
+                params![&invite_id],
+            )
+            .unwrap_or(0);
+        if updated == 0 {
+            return Err("Invitación inválida o expirada.".to_string());
+        }
+
+        let player_id = Uuid::new_v4().to_string();
+        let session_id = Uuid::new_v4().to_string();
+        let clean_name = sanitize_display_name(Some(display_name), "Aventurero");
+
+        tx.execute(
+            "INSERT INTO room_players (id, room_id, display_name, role, created_at, revoked_at)
+             VALUES (?1, ?2, ?3, 'player', ?4, NULL)",
+            params![&player_id, room_id, &clean_name, now],
+        )
+        .map_err(|e| format!("Error registrando jugador invitado: {}", e))?;
+
+        tx.execute(
+            "INSERT INTO auth_sessions (id, room_id, player_id, role, token_hash, created_at, expires_at, revoked_at, last_seen_at)
+             VALUES (?1, ?2, ?3, 'player', ?4, ?5, ?6, NULL, ?5)",
+            params![&session_id, room_id, &player_id, token_hash, now, expires_at],
+        )
+        .map_err(|e| format!("Error registrando sesión de jugador: {}", e))?;
+
+        tx.commit()
+            .map_err(|e| format!("Error confirmando invitación: {}", e))?;
+
+        Ok(SessionIdentity {
+            session_id,
+            room_id: room_id.to_string(),
+            player_id,
+            player_name: clean_name,
+            role: SessionRole::Player,
+            authenticated: true,
+            created_at: now,
+            expires_at,
+        })
+    }
+
+    pub fn list_room_invites(&self, room_id: &str) -> Vec<InviteSummary> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = match conn.prepare(
+            "SELECT id, room_id, created_by_player_id, max_uses, uses_count, expires_at, created_at, revoked_at
+             FROM room_invites
+             WHERE room_id = ?1
+             ORDER BY created_at DESC",
+        ) {
+            Ok(s) => s,
+            Err(_) => return Vec::new(),
+        };
+        let rows = stmt.query_map(params![room_id], |r| {
+            Ok(InviteSummary {
+                id: r.get(0)?,
+                room_id: r.get(1)?,
+                created_by_player_id: r.get(2)?,
+                max_uses: r.get::<_, i64>(3)?.max(1) as u32,
+                uses_count: r.get::<_, i64>(4)?.max(0) as u32,
+                expires_at: r.get(5)?,
+                created_at: r.get(6)?,
+                revoked_at: r.get(7)?,
+            })
+        });
+        match rows {
+            Ok(iter) => iter.filter_map(Result::ok).collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn revoke_invite(&self, room_id: &str, invite_id: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        let now = now_unix_secs();
+        conn.execute(
+            "UPDATE room_invites SET revoked_at = ?1 WHERE id = ?2 AND room_id = ?3 AND revoked_at IS NULL",
+            params![now, invite_id, room_id],
+        )
+        .map(|rows| rows > 0)
+        .unwrap_or(false)
     }
 
     pub fn list_handouts(&self, room_id: &str) -> Vec<Handout> {
@@ -1446,4 +1964,106 @@ impl Db {
             tokens,
         })
     }
+}
+
+/// Migra de forma atómica e idempotente secretos DM heredados (`campaigns.gm_secret`) a `room_host_credentials`.
+pub fn migrate_legacy_host_credentials(conn: &mut Connection) -> Result<usize, String> {
+    migrate_legacy_host_credentials_with(conn, hash_host_credential_for_migration)
+}
+
+/// Implementación inyectable para migrar secretos heredados garantizando que nunca se borre `gm_secret`
+/// si no existe un hash Argon2id válido persistido para esa campaña.
+pub fn migrate_legacy_host_credentials_with<F>(
+    conn: &mut Connection,
+    mut hash_fn: F,
+) -> Result<usize, String>
+where
+    F: FnMut(&str) -> Result<String, String>,
+{
+    let legacy_rows: Vec<(String, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT id, gm_secret FROM campaigns WHERE TRIM(gm_secret) != ''")
+            .map_err(|e| format!("Error preparando consulta de secretos heredados: {}", e))?;
+        let iter = stmt
+            .query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|e| format!("Error leyendo secretos heredados: {}", e))?;
+        let mut rows = Vec::new();
+        for item in iter {
+            rows.push(item.map_err(|e| format!("Error decodificando fila heredada: {}", e))?);
+        }
+        rows
+    };
+
+    let mut migrated_count = 0usize;
+    let now = now_unix_secs();
+
+    for (cid, raw_secret) in legacy_rows {
+        let tx = conn
+            .transaction()
+            .map_err(|e| format!("Error iniciando transacción para {}: {}", cid, e))?;
+
+        let existing_hash: Option<String> = tx
+            .query_row(
+                "SELECT credential_hash FROM room_host_credentials WHERE room_id = ?1",
+                params![&cid],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| {
+                format!(
+                    "Error verificando credencial existente para {}: {}",
+                    cid, e
+                )
+            })?;
+
+        match existing_hash {
+            Some(ref stored) => {
+                if !is_valid_host_credential_hash(stored) {
+                    return Err(format!(
+                        "Credencial existente inválida para {}; se conserva gm_secret sin borrar.",
+                        cid
+                    ));
+                }
+            }
+            None => {
+                let cred_hash = hash_fn(&raw_secret).map_err(|e| {
+                    format!(
+                        "Error generando hash Argon2id para {}; se conserva gm_secret: {}",
+                        cid, e
+                    )
+                })?;
+                if !is_valid_host_credential_hash(&cred_hash) {
+                    return Err(format!(
+                        "Hash Argon2id inválido para {}; se conserva gm_secret.",
+                        cid
+                    ));
+                }
+                tx.execute(
+                    "INSERT INTO room_host_credentials (room_id, credential_hash, created_at, rotated_at)
+                     VALUES (?1, ?2, ?3, ?3)",
+                    params![&cid, cred_hash, now],
+                )
+                .map_err(|e| {
+                    format!(
+                        "Error insertando credencial migrada para {}; se conserva gm_secret: {}",
+                        cid, e
+                    )
+                })?;
+            }
+        }
+
+        tx.execute(
+            "UPDATE campaigns SET gm_secret = '' WHERE id = ?1",
+            params![&cid],
+        )
+        .map_err(|e| format!("Error limpiando gm_secret para {}: {}", cid, e))?;
+
+        tx.commit()
+            .map_err(|e| format!("Error confirmando transacción de migración para {}: {}", cid, e))?;
+        migrated_count += 1;
+    }
+
+    Ok(migrated_count)
 }

@@ -462,9 +462,61 @@ export interface MapPing {
   color: string;
 }
 
+export interface CreateCampaignResponse extends CampaignInfo {
+  host_credential?: string;
+  session_token: string;
+  session_id: string;
+  player_id: string;
+  role: string;
+  expires_at: number;
+}
+
+export interface AuthSessionResponse {
+  session_id: string;
+  room_id: string;
+  player_id: string;
+  user_name: string;
+  role: string;
+  is_gm: boolean;
+  created_at: number;
+  expires_at: number;
+  session_token?: string;
+}
+
+export interface InviteSummary {
+  id: string;
+  room_id: string;
+  created_by_player_id: string;
+  max_uses: number;
+  uses_count: number;
+  expires_at: number;
+  created_at: number;
+  revoked_at: number | null;
+}
+
+export interface CreateInviteResponse {
+  invite: InviteSummary;
+  invite_code: string;
+}
+
 export type ClientMessage =
   | { type: 'ping'; timestamp: number }
-  | { type: 'join'; user_name: string; is_gm?: boolean; gm_secret?: string }
+  | {
+      type: 'join';
+      user_name: string;
+      is_gm?: boolean;
+      gm_secret?: string;
+      session_token?: string;
+      invite_code?: string;
+    }
+  | {
+      type: 'authenticate';
+      session_token?: string;
+      host_credential?: string;
+      invite_code?: string;
+      user_name?: string;
+    }
+  | { type: 'logout' }
   | { type: 'chat'; sender: string; text: string }
   | { type: 'roll_dice'; sender: string; formula: string; secret?: boolean }
   | { type: 'move_token'; id: string; x: number; y: number }
@@ -659,6 +711,18 @@ export type ServerMessage =
       handouts: Handout[];
     }
   | { type: 'join_result'; is_gm: boolean; reason: string | null }
+  | {
+      type: 'auth_result';
+      session_id: string;
+      room_id: string;
+      player_id: string;
+      user_name: string;
+      role: string;
+      is_gm: boolean;
+      expires_at: number;
+      session_token?: string;
+    }
+  | { type: 'auth_error'; code: string; message: string }
   | { type: 'campaign_updated'; campaign: CampaignInfo }
   | { type: 'users_updated'; users: RoomUser[] }
   | { type: 'handouts_updated'; handouts: Handout[] }

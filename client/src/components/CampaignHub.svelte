@@ -1,6 +1,13 @@
 <script lang="ts">
   import { onMount } from 'svelte';
-  import type { CampaignInfo, DiceRollResult, RoomUser, SceneInfo, Token } from '../lib/protocol';
+  import type {
+    CampaignInfo,
+    CreateCampaignResponse,
+    DiceRollResult,
+    RoomUser,
+    SceneInfo,
+    Token,
+  } from '../lib/protocol';
   import { getApiBase, type ConnectionStatus } from '../lib/ws';
   import { sanitizeMediaUrl } from '../lib/security';
 
@@ -16,6 +23,10 @@
     roomId: string;
     userName: string;
     gmSecret: string;
+    inviteCode?: string;
+    authError?: string | null;
+    hasSavedSession?: boolean;
+    createdHostCredentialBanner?: { roomId: string; credential: string } | null;
     isGm: boolean;
     status: ConnectionStatus;
     tokens: Token[];
@@ -32,11 +43,15 @@
     onUpdateUserName: (v: string) => void;
     onUpdateRoomId: (v: string) => void;
     onUpdateGmSecret: (v: string) => void;
+    onUpdateInviteCode?: (v: string) => void;
+    onDismissHostBanner?: () => void;
     onToggleGm?: (v: boolean) => void;
     onConnect: () => void;
     onDisconnect: () => void;
+    onLogout?: () => void;
     onEnterBoard: () => void;
     onSelectCampaign: (id: string) => void;
+    onCampaignCreated?: (created: CreateCampaignResponse) => void;
     onSelectScene: (id: string) => void;
     onOpenSheet: (tokenId: string) => void;
     onOpenCreator: () => void;
@@ -62,6 +77,10 @@
     roomId,
     userName,
     gmSecret,
+    inviteCode = '',
+    authError = null,
+    hasSavedSession = false,
+    createdHostCredentialBanner = null,
     isGm,
     status,
     tokens,
@@ -78,11 +97,15 @@
     onUpdateUserName,
     onUpdateRoomId,
     onUpdateGmSecret,
-    onToggleGm,
+    onUpdateInviteCode,
+    onDismissHostBanner,
+    onToggleGm: _onToggleGm,
     onConnect,
     onDisconnect,
+    onLogout,
     onEnterBoard,
     onSelectCampaign,
+    onCampaignCreated,
     onSelectScene,
     onOpenSheet,
     onOpenCreator,
@@ -162,15 +185,20 @@
           name: quickNewName.trim(),
           description: quickNewDesc.trim(),
           gm_secret: quickNewPin.trim(),
+          host_name: userName.trim() || 'DM',
         }),
       });
       if (!res.ok) throw new Error('No se pudo crear la campaña');
-      const created = (await res.json()) as CampaignInfo;
+      const created = (await res.json()) as CreateCampaignResponse;
       quickNewName = '';
       quickNewDesc = '';
       quickNewPin = '';
       await loadCampaigns();
-      onSelectCampaign(created.id);
+      if (onCampaignCreated) {
+        onCampaignCreated(created);
+      } else {
+        onSelectCampaign(created.id);
+      }
     } catch (err) {
       campaignsError = err instanceof Error ? err.message : 'Error al crear campaña';
     } finally {
@@ -322,16 +350,42 @@
         <section class="conn-panel">
           <div class="panel-title-row">
             <h2>Conexión y Rol en la Mesa</h2>
-            {#if connected}
-              <button type="button" class="btn-outline danger" onclick={onDisconnect}>
-                Desconectar
-              </button>
-            {:else}
-              <button type="button" class="btn-primary-sm" onclick={onConnect}>
-                Conectar ahora
-              </button>
-            {/if}
+            <div style="display:flex; gap:8px; flex-wrap:wrap;">
+              {#if connected}
+                <button type="button" class="btn-outline danger" onclick={onDisconnect}>
+                  Desconectar
+                </button>
+                {#if onLogout}
+                  <button type="button" class="btn-outline" onclick={onLogout}>
+                    Cerrar sesión
+                  </button>
+                {/if}
+              {:else}
+                {#if hasSavedSession && onLogout}
+                  <button type="button" class="btn-outline" onclick={onLogout}>
+                    Olvidar sesión
+                  </button>
+                {/if}
+                <button type="button" class="btn-primary-sm" onclick={onConnect}>
+                  Conectar ahora
+                </button>
+              {/if}
+            </div>
           </div>
+          {#if createdHostCredentialBanner && createdHostCredentialBanner.roomId === roomId}
+            <div class="host-cred-banner" role="status">
+              <div>
+                <strong>Credencial de Anfitrión (DM) generada — guárdala ahora (solo se muestra una vez):</strong>
+                <code style="display:block; margin-top:4px; user-select:all;">{createdHostCredentialBanner.credential}</code>
+              </div>
+              {#if onDismissHostBanner}
+                <button type="button" class="btn-outline" onclick={onDismissHostBanner}>Entendido</button>
+              {/if}
+            </div>
+          {/if}
+          {#if authError}
+            <div class="err-box" role="alert">{authError}</div>
+          {/if}
           <div class="conn-fields">
             <label class="hub-field">
               <span>Tu Nombre</span>
@@ -354,30 +408,29 @@
               />
             </label>
             <label class="hub-field">
-              <span>PIN de Director de Juego (opcional)</span>
+              <span>Credencial de Anfitrión (DM)</span>
               <input
                 type="password"
                 value={gmSecret}
                 oninput={(e) => onUpdateGmSecret((e.currentTarget as HTMLInputElement).value)}
                 disabled={connected}
-                placeholder="Deja vacío si eres jugador"
+                placeholder="Solo si eres el DM"
+              />
+            </label>
+            <label class="hub-field">
+              <span>Código de Invitación (Jugador)</span>
+              <input
+                type="text"
+                value={inviteCode}
+                oninput={(e) => onUpdateInviteCode?.((e.currentTarget as HTMLInputElement).value)}
+                disabled={connected}
+                placeholder="inv_... (si recibiste invitación)"
               />
             </label>
           </div>
-          {#if onToggleGm}
-            <label class="hub-check">
-              <input
-                type="checkbox"
-                checked={isGm}
-                onchange={(e) => onToggleGm?.((e.currentTarget as HTMLInputElement).checked)}
-                disabled={connected}
-              />
-              <span>Conectar en modo Director de Juego (DM)</span>
-            </label>
-          {/if}
           {#if !connected}
             <p class="conn-hint">
-              Al pulsar <strong>Conectar ahora</strong> o <strong>Entrar al Tablero Virtual</strong> se sincronizarán tus personajes, diario, bestiario y escenas guardadas en SQLite.
+              El servidor asigna tu rol según tu <strong>Credencial de Anfitrión</strong>, <strong>Código de Invitación</strong> o sesión activa. Si estás iniciando una mesa nueva, créala en <strong>Mis Campañas</strong>.
             </p>
           {/if}
         </section>
@@ -827,8 +880,8 @@
               ></textarea>
             </label>
             <label class="hub-field">
-              <span>PIN de DM (opcional)</span>
-              <input type="password" bind:value={quickNewPin} placeholder="Opcional" />
+              <span>Credencial de DM (opcional — si queda vacío se genera una segura)</span>
+              <input type="password" bind:value={quickNewPin} placeholder="Mínimo 12 caracteres (letras, números/símbolos) o vacío" />
             </label>
             <button type="submit" class="btn-enter-board" disabled={creatingCampaign}>
               {creatingCampaign ? 'Creando...' : 'Crear y Seleccionar'}
@@ -1172,15 +1225,6 @@
     font-size: 0.78rem;
     color: #94a3b8;
   }
-  .hub-check {
-    display: inline-flex;
-    align-items: center;
-    gap: 0.45rem;
-    font-size: 0.8rem;
-    color: #cbd5e1;
-    cursor: pointer;
-    width: fit-content;
-  }
 
   .quick-grid-section {
     display: flex;
@@ -1427,6 +1471,29 @@
     padding: 0.6rem 0.85rem;
     border-radius: 8px;
     font-size: 0.82rem;
+    margin-bottom: 0.65rem;
+  }
+  .host-cred-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+    background: rgba(20, 83, 45, 0.45);
+    border: 1px solid #22c55e;
+    color: #dcfce7;
+    padding: 0.7rem 0.9rem;
+    border-radius: 8px;
+    font-size: 0.82rem;
+    margin-bottom: 0.7rem;
+  }
+  .hub-shell.light-theme .err-box {
+    background: #fef2f2;
+    color: #991b1b;
+  }
+  .hub-shell.light-theme .host-cred-banner {
+    background: #f0fdf4;
+    color: #166534;
   }
   .muted-text {
     color: #94a3b8;
