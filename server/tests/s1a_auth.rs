@@ -153,7 +153,7 @@ async fn rest_auth_invites_sessions_and_secret_non_exposure() {
         Some(json!({
             "name": "Secuestro",
             "room_id": "sala-alfa",
-            "gm_secret": "clave1234"
+            "gm_secret": "ClaveSegura1234!"
         })),
     )
     .await;
@@ -402,7 +402,7 @@ async fn ws_auth_identity_sender_spoof_prevention_reconnection_and_revocation() 
         Some(json!({
             "name": "Mesa WS",
             "room_id": "mesa-ws",
-            "gm_secret": "dm-clave-ws",
+            "gm_secret": "DmClaveWs2026!",
             "host_name": "GandalfDM"
         })),
     )
@@ -755,4 +755,147 @@ fn db_migrates_legacy_plaintext_gm_secret_preserves_data_and_handles_expiry_rest
             .unwrap();
         assert!(!joined.role.is_dm());
     }
+}
+
+#[tokio::test]
+async fn rest_rejects_weak_manual_dm_credentials_and_never_stores_plaintext() {
+    let tmp = TempDbFile::new("s1a_cred_policy");
+    let db = Db::open(tmp.path_str()).unwrap();
+    let state = AppState::new(db);
+    let app = build_router(state);
+
+    // 1. Rechazar credenciales manuales cortas o débiles con 400 Bad Request
+    for weak in ["1234", "Abc123!@#", "aaaaaaaaaaaa", "123456789012"] {
+        let (st, err_body) = http_json(
+            &app,
+            Method::POST,
+            "/api/campaigns",
+            None,
+            Some(json!({
+                "name": "Mesa Débil",
+                "room_id": "mesa-debil",
+                "gm_secret": weak
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        assert_eq!(err_body["error"], "invalid_credential");
+    }
+
+    // 2. Aceptar credencial manual fuerte y validar login posterior
+    let strong = "GuardianMesa2026!";
+    let (ok_st, created) = http_json(
+        &app,
+        Method::POST,
+        "/api/campaigns",
+        None,
+        Some(json!({
+            "name": "Mesa Fuerte",
+            "room_id": "mesa-fuerte",
+            "gm_secret": strong,
+            "host_name": "DM-Fuerte"
+        })),
+    )
+    .await;
+    assert_eq!(ok_st, StatusCode::CREATED);
+    assert!(created.get("host_credential").is_none());
+
+    // Verificar que en SQLite solo se guarda Argon2id y nunca texto plano
+    {
+        let conn = Connection::open(tmp.path_str()).unwrap();
+        let legacy_col: String = conn
+            .query_row(
+                "SELECT gm_secret FROM campaigns WHERE id = 'mesa-fuerte'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_col, "");
+
+        let stored_hash: String = conn
+            .query_row(
+                "SELECT credential_hash FROM room_host_credentials WHERE room_id = 'mesa-fuerte'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(stored_hash.starts_with("$argon2id$"));
+        assert!(!stored_hash.contains(strong));
+    }
+
+    let (login_st, login_body) = http_json(
+        &app,
+        Method::POST,
+        "/api/auth/dm-login",
+        None,
+        Some(json!({
+            "room_id": "mesa-fuerte",
+            "host_credential": strong,
+            "user_name": "DM-Login"
+        })),
+    )
+    .await;
+    assert_eq!(login_st, StatusCode::OK);
+    assert_eq!(login_body["role"], "dm");
+}
+
+#[tokio::test]
+async fn mesa_1_bootstraps_and_supports_dm_and_invite_flow() {
+    let tmp = TempDbFile::new("s1a_mesa1");
+    let db = Db::open(tmp.path_str()).unwrap();
+    let state = AppState::new(db);
+    let app = build_router(state);
+
+    // mesa-1 creada como sala estándar con credencial fuerte y unión por invitación
+    let (st, created) = http_json(
+        &app,
+        Method::POST,
+        "/api/campaigns",
+        None,
+        Some(json!({
+            "name": "Mesa Principal",
+            "room_id": "mesa-1",
+            "gm_secret": "MesaUnoSegura2026!",
+            "host_name": "DungeonMaster1"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let dm_token = created["session_token"].as_str().unwrap().to_string();
+
+    let (list_st, list_body) = http_json(&app, Method::GET, "/api/campaigns", None, None).await;
+    assert_eq!(list_st, StatusCode::OK);
+    let has_mesa_1 = list_body
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|c| c["id"] == "mesa-1" && c["has_gm_pin"] == true);
+    assert!(has_mesa_1);
+
+    let (inv_st, inv_body) = http_json(
+        &app,
+        Method::POST,
+        "/api/rooms/mesa-1/invites",
+        Some(&dm_token),
+        Some(json!({ "max_uses": 2, "ttl_secs": 3600 })),
+    )
+    .await;
+    assert_eq!(inv_st, StatusCode::CREATED);
+    let code = inv_body["invite_code"].as_str().unwrap().to_string();
+
+    let (join_st, join_body) = http_json(
+        &app,
+        Method::POST,
+        "/api/auth/join-invite",
+        None,
+        Some(json!({
+            "room_id": "mesa-1",
+            "invite_code": code,
+            "user_name": "Explorador"
+        })),
+    )
+    .await;
+    assert_eq!(join_st, StatusCode::OK);
+    assert_eq!(join_body["room_id"], "mesa-1");
+    assert_eq!(join_body["role"], "player");
 }

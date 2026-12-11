@@ -881,7 +881,7 @@
             </label>
             <label class="hub-field">
               <span>Credencial de DM (opcional — si queda vacío se genera una segura)</span>
-              <input type="password" bind:value={quickNewPin} placeholder="Mínimo 4 caracteres o vacío" />
+              <input type="password" bind:value={quickNewPin} placeholder="Mínimo 12 caracteres (letras, números/símbolos) o vacío" />
             </label>
             <button type="submit" class="btn-enter-board" disabled={creatingCampaign}>
               {creatingCampaign ? 'Creando...' : 'Crear y Seleccionar'}
