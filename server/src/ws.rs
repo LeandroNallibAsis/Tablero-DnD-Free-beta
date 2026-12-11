@@ -2056,14 +2056,16 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     | ClientMessage::Authenticate { .. }
                     | ClientMessage::Logout => {}
                     ClientMessage::Chat { sender: _, text } => {
-                        let sender = identity.player_name.clone();
                         let trimmed = text.trim();
                         if let Some((formula, secret)) = parse_chat_roll_command(trimmed) {
-                            handle_dice_roll(&sender, formula, secret, room_clone, tx_direct_clone);
+                            handle_dice_roll(identity, formula, secret, room_clone, tx_direct_clone);
                         } else {
                             send_room_broadcast(
                                 room_clone,
-                                RoomBroadcast::public(ServerMessage::Chat { sender, text }),
+                                RoomBroadcast::public(ServerMessage::Chat {
+                                    sender: identity.player_name.clone(),
+                                    text,
+                                }),
                             );
                         }
                     }
@@ -2073,7 +2075,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         secret,
                     } => {
                         handle_dice_roll(
-                            &identity.player_name,
+                            identity,
                             &formula,
                             secret,
                             room_clone,
@@ -4913,7 +4915,7 @@ fn parse_chat_roll_command(text: &str) -> Option<(&str, bool)> {
 }
 
 fn handle_dice_roll(
-    sender: &str,
+    identity: &SessionIdentity,
     formula: &str,
     secret: bool,
     room: &crate::state::Room,
@@ -4922,13 +4924,16 @@ fn handle_dice_roll(
     match roll_expression(formula, secret) {
         Ok(result) => {
             let event = ServerMessage::DiceRolled {
-                sender: sender.to_string(),
+                sender: identity.player_name.clone(),
                 result,
             };
             if secret {
-                if let Ok(json) = serde_json::to_string(&event) {
-                    let _ = tx_direct.send(json);
+                if !identity.role.is_dm() {
+                    if let Ok(json) = serde_json::to_string(&event) {
+                        let _ = tx_direct.send(json);
+                    }
                 }
+                send_room_broadcast(room, RoomBroadcast::dm_only(event));
             } else {
                 send_room_broadcast(room, RoomBroadcast::public(event));
             }
