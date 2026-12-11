@@ -121,6 +121,26 @@ test('canDeleteTokenInClient and getDeletableTokenIds respect ownership, GM role
     ),
     ['t-own', 't-other', 't-gm', 't-hidden']
   );
+
+  // When playerId is present, ownership uses playerId strictly (not duplicate display names) and unowned tokens are protected
+  const strictPlayerCtx = {
+    effectiveIsGm: false,
+    userName: 'Aventurero',
+    playerId: 'player-uuid-1',
+    layersState: {},
+  };
+  assert.equal(
+    canDeleteTokenInClient({ layer: 'tokens', owner: 'player-uuid-1' }, strictPlayerCtx),
+    true
+  );
+  assert.equal(
+    canDeleteTokenInClient({ layer: 'tokens', owner: 'Aventurero' }, strictPlayerCtx),
+    false
+  );
+  assert.equal(
+    canDeleteTokenInClient({ layer: 'tokens', owner: '' }, strictPlayerCtx),
+    false
+  );
 });
 
 test('cancelTemporaryInteraction cancels measuring, freehand, box select, pan, prop drag, and group token drag', () => {

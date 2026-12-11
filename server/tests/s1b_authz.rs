@@ -12,9 +12,10 @@ use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tower::ServiceExt;
 use uuid::Uuid;
 use vtt_server::{
-    auth::{hash_token, SessionRole},
+    auth::{generate_session_token, hash_token, now_unix_secs, SessionRole},
     build_router,
-    db::Db,
+    db::{Db, DbWriteError},
+    protocol::{CompendiumEntry, ManualInfo, Token},
     state::AppState,
 };
 
@@ -591,6 +592,7 @@ async fn ws_authorization_enforces_dm_only_token_ownership_anti_spoofing_and_no_
     )
     .await;
     let p1_tok = p1_res["session_token"].as_str().unwrap().to_string();
+    let p1_id = p1_res["player_id"].as_str().unwrap().to_string();
 
     let (_, p2_res) = http_json(
         &app,
@@ -605,6 +607,7 @@ async fn ws_authorization_enforces_dm_only_token_ownership_anti_spoofing_and_no_
     )
     .await;
     let p2_tok = p2_res["session_token"].as_str().unwrap().to_string();
+    let p2_id = p2_res["player_id"].as_str().unwrap().to_string();
 
     let (ws_base, server_handle) = spawn_ws_server(state.clone()).await;
 
@@ -663,7 +666,7 @@ async fn ws_authorization_enforces_dm_only_token_ownership_anti_spoofing_and_no_
                 "hp": 30,
                 "max_hp": 30,
                 "ac": 16,
-                "owner": "Legolas",
+                "owner": p2_id,
                 "team": "players"
             })
             .to_string()
@@ -702,7 +705,7 @@ async fn ws_authorization_enforces_dm_only_token_ownership_anti_spoofing_and_no_
     let _ = recv_json_of_type(&mut p1_ws, "token_added").await;
     let _ = recv_json_of_type(&mut p2_ws, "token_added").await;
 
-    // 3. Aragorn crea su propio token declarando falsamente owner="DM" -> servidor fuerza owner="Aragorn"
+    // 3. Aragorn crea su propio token declarando falsamente owner="DM" -> servidor fuerza owner=player_id
     p1_ws
         .send(Message::Text(
             json!({
@@ -725,7 +728,7 @@ async fn ws_authorization_enforces_dm_only_token_ownership_anti_spoofing_and_no_
         .await
         .unwrap();
     let aragorn_added = recv_json_of_type(&mut p1_ws, "token_added").await;
-    assert_eq!(aragorn_added["token"]["owner"], "Aragorn");
+    assert_eq!(aragorn_added["token"]["owner"], p1_id);
     let aragorn_id = aragorn_added["token"]["id"].as_str().unwrap().to_string();
     let _ = recv_json_of_type(&mut dm_ws, "token_added").await;
     let _ = recv_json_of_type(&mut p2_ws, "token_added").await;
@@ -1039,4 +1042,724 @@ async fn ws_authorization_enforces_dm_only_token_ownership_anti_spoofing_and_no_
     assert_eq!(cross_err["code"], "invalid_session");
 
     server_handle.abort();
+}
+
+#[tokio::test]
+async fn token_ownership_uses_stable_player_id_even_with_duplicate_display_names() {
+    let tmp = TempDbFile::new("s1b_dup_names");
+    let db = Db::open(tmp.path_str()).unwrap();
+    let state = AppState::new(db);
+    let app = build_router(state.clone());
+
+    let (_, camp) = http_json(
+        &app,
+        Method::POST,
+        "/api/campaigns",
+        None,
+        Some(json!({
+            "name": "Mesa Homónimos",
+            "room_id": "mesa-dup",
+            "gm_secret": "ClaveHom2026!",
+            "host_name": "DMHom"
+        })),
+    )
+    .await;
+    let dm_tok = camp["session_token"].as_str().unwrap().to_string();
+
+    let (_, inv) = http_json(
+        &app,
+        Method::POST,
+        "/api/rooms/mesa-dup/invites",
+        Some(&dm_tok),
+        Some(json!({ "max_uses": 5, "ttl_secs": 3600 })),
+    )
+    .await;
+    let code = inv["invite_code"].as_str().unwrap().to_string();
+
+    // Dos jugadores distintos con exactamente el mismo nombre visible "Aragorn"
+    let (_, p1) = http_json(
+        &app,
+        Method::POST,
+        "/api/auth/join-invite",
+        None,
+        Some(json!({ "room_id": "mesa-dup", "invite_code": code, "user_name": "Aragorn" })),
+    )
+    .await;
+    let (_, p2) = http_json(
+        &app,
+        Method::POST,
+        "/api/auth/join-invite",
+        None,
+        Some(json!({ "room_id": "mesa-dup", "invite_code": code, "user_name": "Aragorn" })),
+    )
+    .await;
+    let p1_tok = p1["session_token"].as_str().unwrap().to_string();
+    let p1_id = p1["player_id"].as_str().unwrap().to_string();
+    let p2_tok = p2["session_token"].as_str().unwrap().to_string();
+    let p2_id = p2["player_id"].as_str().unwrap().to_string();
+    assert_ne!(p1_id, p2_id);
+
+    let (ws_base, server_handle) = spawn_ws_server(state.clone()).await;
+
+    let (mut dm_ws, _) = connect_async(format!("{}/mesa-dup", ws_base)).await.unwrap();
+    dm_ws
+        .send(Message::Text(json!({ "type": "authenticate", "session_token": dm_tok }).to_string().into()))
+        .await
+        .unwrap();
+    let _ = recv_json_of_type(&mut dm_ws, "welcome").await;
+
+    let (mut p1_ws, _) = connect_async(format!("{}/mesa-dup", ws_base)).await.unwrap();
+    p1_ws
+        .send(Message::Text(json!({ "type": "authenticate", "session_token": p1_tok }).to_string().into()))
+        .await
+        .unwrap();
+    let _ = recv_json_of_type(&mut p1_ws, "welcome").await;
+
+    let (mut p2_ws, _) = connect_async(format!("{}/mesa-dup", ws_base)).await.unwrap();
+    p2_ws
+        .send(Message::Text(json!({ "type": "authenticate", "session_token": p2_tok }).to_string().into()))
+        .await
+        .unwrap();
+    let _ = recv_json_of_type(&mut p2_ws, "welcome").await;
+
+    // P1 crea un token -> el propietario almacenado es p1_id (no "Aragorn")
+    p1_ws
+        .send(Message::Text(
+            json!({
+                "type": "add_token",
+                "label": "MontarazUno",
+                "color": "#2563eb",
+                "size": 1,
+                "layer": "tokens",
+                "x": 100.0,
+                "y": 100.0,
+                "hp": 30,
+                "max_hp": 30,
+                "ac": 16
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let added = recv_json_of_type(&mut p1_ws, "token_added").await;
+    assert_eq!(added["token"]["owner"], p1_id);
+    let tok_id = added["token"]["id"].as_str().unwrap().to_string();
+    let _ = recv_json_of_type(&mut dm_ws, "token_added").await;
+    let _ = recv_json_of_type(&mut p2_ws, "token_added").await;
+
+    // P2 (mismo nombre "Aragorn") intenta todas las operaciones protegidas -> TODAS rechazadas
+    let p2_attacks = [
+        json!({ "type": "move_token", "id": tok_id, "x": 450.0, "y": 450.0 }),
+        json!({ "type": "move_tokens", "moves": [{ "id": tok_id, "x": 450.0, "y": 450.0 }] }),
+        json!({ "type": "update_token", "id": tok_id, "label": "Robado", "hp": 1 }),
+        json!({ "type": "group_hp_adjust", "token_ids": [tok_id], "delta": -15 }),
+        json!({ "type": "group_rest", "kind": "long", "token_ids": [tok_id] }),
+        json!({ "type": "buy_shop_item", "token_id": tok_id, "name": "Espada", "price_gp": 0 }),
+        json!({ "type": "remove_token", "id": tok_id }),
+    ];
+    for msg in p2_attacks {
+        p2_ws.send(Message::Text(msg.to_string().into())).await.unwrap();
+        let err = recv_json_of_type(&mut p2_ws, "auth_error").await;
+        assert_eq!(err["code"], "forbidden", "homónimo P2 debió fallar en {}", msg["type"]);
+    }
+    assert_no_broadcast_of_type(
+        &mut dm_ws,
+        &["token_moved", "tokens_moved", "token_updated", "tokens_updated", "token_removed"],
+    )
+    .await;
+
+    // P1 conserva el control sobre su token
+    p1_ws
+        .send(Message::Text(json!({ "type": "move_token", "id": tok_id, "x": 180.0, "y": 190.0 }).to_string().into()))
+        .await
+        .unwrap();
+    let mv_ok = recv_json_of_type(&mut dm_ws, "token_moved").await;
+    assert_eq!(mv_ok["id"], tok_id);
+    assert_eq!(mv_ok["x"], 180.0);
+
+    // El DM conserva control administrativo (puede editar y eliminar)
+    dm_ws
+        .send(Message::Text(json!({ "type": "update_token", "id": tok_id, "hp": 25 }).to_string().into()))
+        .await
+        .unwrap();
+    let dm_upd = recv_json_of_type(&mut p1_ws, "token_updated").await;
+    assert_eq!(dm_upd["token"]["hp"], 25);
+
+    dm_ws
+        .send(Message::Text(json!({ "type": "remove_token", "id": tok_id }).to_string().into()))
+        .await
+        .unwrap();
+    let dm_rem = recv_json_of_type(&mut p1_ws, "token_removed").await;
+    assert_eq!(dm_rem["id"], tok_id);
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn legacy_token_owner_migration_resolves_unique_and_protects_ambiguous() {
+    let tmp = TempDbFile::new("s1b_legacy_tok_owner");
+    let p_uniq_tok = generate_session_token().unwrap();
+    let p_dup1_tok = generate_session_token().unwrap();
+    let p_dup2_tok = generate_session_token().unwrap();
+    let dm_tok = generate_session_token().unwrap();
+
+    // Sembrar base heredada con jugadores homónimos ("Duplicado") y jugador único ("Unico")
+    {
+        let db_init = Db::open(tmp.path_str()).unwrap();
+        drop(db_init);
+        let conn = Connection::open(tmp.path_str()).unwrap();
+        conn.execute(
+            "INSERT INTO campaigns (id, name, description, gm_secret, created_at) VALUES ('sala-mig', 'Migración', '', '', 1000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO rooms (id, active_scene_id, round, active_turn_id) VALUES ('sala-mig', 'sc-mig', 1, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO scenes (id, room_id, name, map_url, fog_enabled, fog_reveals_json, weather) VALUES ('sc-mig', 'sala-mig', 'Escena 1', NULL, 0, '[]', 'none')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO room_players (id, room_id, display_name, role, created_at) VALUES
+             ('pid-dm', 'sala-mig', 'DM', 'dm', 1000),
+             ('pid-unico', 'sala-mig', 'Unico', 'player', 1000),
+             ('pid-dup-1', 'sala-mig', 'Duplicado', 'player', 1000),
+             ('pid-dup-2', 'sala-mig', 'Duplicado', 'player', 1000)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO auth_sessions (id, room_id, player_id, role, token_hash, created_at, expires_at, revoked_at, last_seen_at) VALUES
+             ('s-dm', 'sala-mig', 'pid-dm', 'dm', ?1, 1000, 9999999999, NULL, 1000),
+             ('s-unico', 'sala-mig', 'pid-unico', 'player', ?2, 1000, 9999999999, NULL, 1000),
+             ('s-dup1', 'sala-mig', 'pid-dup-1', 'player', ?3, 1000, 9999999999, NULL, 1000),
+             ('s-dup2', 'sala-mig', 'pid-dup-2', 'player', ?4, 1000, 9999999999, NULL, 1000)",
+            params![
+                hash_token(&dm_tok),
+                hash_token(&p_uniq_tok),
+                hash_token(&p_dup1_tok),
+                hash_token(&p_dup2_tok)
+            ],
+        )
+        .unwrap();
+
+        let make_tok = |id: &str, label: &str, owner: &str| {
+            let mut t: Token = serde_json::from_value(json!({
+                "id": id,
+                "label": label,
+                "x": 50.0,
+                "y": 50.0,
+                "color": "#3b82f6",
+                "size": 1,
+                "layer": "tokens",
+                "hp": 20,
+                "max_hp": 20,
+                "ac": 14,
+                "owner": owner,
+                "team": "players"
+            }))
+            .unwrap();
+            t.owner = Some(owner.to_string());
+            serde_json::to_string(&t).unwrap()
+        };
+
+        conn.execute(
+            "INSERT INTO tokens (id, scene_id, data_json) VALUES
+             ('tok-unico', 'sc-mig', ?1),
+             ('tok-ambig', 'sc-mig', ?2),
+             ('tok-desc', 'sc-mig', ?3)",
+            params![
+                make_tok("tok-unico", "TokenUnico", "Unico"),
+                make_tok("tok-ambig", "TokenAmbiguo", "Duplicado"),
+                make_tok("tok-desc", "TokenDesconocido", "Fantasma")
+            ],
+        )
+        .unwrap();
+    }
+
+    // Al abrir Db debe migrar tok-unico -> pid-unico, pero NO asignar tok-ambig ni tok-desc
+    let db = Db::open(tmp.path_str()).unwrap();
+    let loaded = db.load_existing_room("sala-mig").unwrap();
+    assert_eq!(loaded.active_scene.tokens["tok-unico"].owner.as_deref(), Some("pid-unico"));
+    assert_eq!(loaded.active_scene.tokens["tok-ambig"].owner.as_deref(), Some("Duplicado"));
+    assert_eq!(loaded.active_scene.tokens["tok-desc"].owner.as_deref(), Some("Fantasma"));
+
+    let state = AppState::new(db);
+    let (ws_base, server_handle) = spawn_ws_server(state.clone()).await;
+
+    let (mut dm_ws, _) = connect_async(format!("{}/sala-mig", ws_base)).await.unwrap();
+    dm_ws.send(Message::Text(json!({ "type": "authenticate", "session_token": dm_tok }).to_string().into())).await.unwrap();
+    let _ = recv_json_of_type(&mut dm_ws, "welcome").await;
+
+    let (mut uniq_ws, _) = connect_async(format!("{}/sala-mig", ws_base)).await.unwrap();
+    uniq_ws.send(Message::Text(json!({ "type": "authenticate", "session_token": p_uniq_tok }).to_string().into())).await.unwrap();
+    let _ = recv_json_of_type(&mut uniq_ws, "welcome").await;
+
+    let (mut dup1_ws, _) = connect_async(format!("{}/sala-mig", ws_base)).await.unwrap();
+    dup1_ws.send(Message::Text(json!({ "type": "authenticate", "session_token": p_dup1_tok }).to_string().into())).await.unwrap();
+    let _ = recv_json_of_type(&mut dup1_ws, "welcome").await;
+
+    let (mut dup2_ws, _) = connect_async(format!("{}/sala-mig", ws_base)).await.unwrap();
+    dup2_ws.send(Message::Text(json!({ "type": "authenticate", "session_token": p_dup2_tok }).to_string().into())).await.unwrap();
+    let _ = recv_json_of_type(&mut dup2_ws, "welcome").await;
+
+    // Unico puede mover su token migrado
+    uniq_ws
+        .send(Message::Text(json!({ "type": "move_token", "id": "tok-unico", "x": 120.0, "y": 130.0 }).to_string().into()))
+        .await
+        .unwrap();
+    let mv_u = recv_json_of_type(&mut dm_ws, "token_moved").await;
+    assert_eq!(mv_u["id"], "tok-unico");
+
+    // Ninguno de los jugadores llamados "Duplicado" puede controlar tok-ambig ni tok-desc
+    for ws in [&mut dup1_ws, &mut dup2_ws] {
+        ws.send(Message::Text(json!({ "type": "move_token", "id": "tok-ambig", "x": 99.0, "y": 99.0 }).to_string().into())).await.unwrap();
+        let e1 = recv_json_of_type(ws, "auth_error").await;
+        assert_eq!(e1["code"], "forbidden");
+
+        ws.send(Message::Text(json!({ "type": "move_token", "id": "tok-desc", "x": 99.0, "y": 99.0 }).to_string().into())).await.unwrap();
+        let e2 = recv_json_of_type(ws, "auth_error").await;
+        assert_eq!(e2["code"], "forbidden");
+    }
+
+    // DM reasigna tok-ambig a pid-dup-2 -> solo pid-dup-2 adquiere control; pid-dup-1 sigue denegado
+    dm_ws
+        .send(Message::Text(json!({ "type": "update_token", "id": "tok-ambig", "owner": "pid-dup-2" }).to_string().into()))
+        .await
+        .unwrap();
+    let _ = recv_json_of_type(&mut dup2_ws, "token_updated").await;
+    let _ = recv_json_of_type(&mut dup1_ws, "token_updated").await;
+    let _ = recv_json_of_type(&mut dm_ws, "token_updated").await;
+
+    dup1_ws
+        .send(Message::Text(json!({ "type": "move_token", "id": "tok-ambig", "x": 200.0, "y": 200.0 }).to_string().into()))
+        .await
+        .unwrap();
+    let d1_err = recv_json_of_type(&mut dup1_ws, "auth_error").await;
+    assert_eq!(d1_err["code"], "forbidden");
+
+    dup2_ws
+        .send(Message::Text(json!({ "type": "move_token", "id": "tok-ambig", "x": 210.0, "y": 210.0 }).to_string().into()))
+        .await
+        .unwrap();
+    let d2_mv = recv_json_of_type(&mut dm_ws, "token_moved").await;
+    assert_eq!(d2_mv["id"], "tok-ambig");
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn ws_session_expiration_enforces_active_close_and_blocks_post_expiry_mutations() {
+    let tmp = TempDbFile::new("s1b_ws_expiry");
+    let db = Db::open(tmp.path_str()).unwrap();
+    let state = AppState::new(db);
+    let app = build_router(state.clone());
+
+    let (_, camp) = http_json(
+        &app,
+        Method::POST,
+        "/api/campaigns",
+        None,
+        Some(json!({
+            "name": "Mesa Expiración",
+            "room_id": "mesa-exp",
+            "gm_secret": "ClaveExp2026!",
+            "host_name": "DMExp"
+        })),
+    )
+    .await;
+    let dm_tok = camp["session_token"].as_str().unwrap().to_string();
+
+    // Sesión de jugador con vencimiento corto (2s efectivos en DB) y otra sesión revocable
+    let short_tok = generate_session_token().unwrap();
+    let short_id = state
+        .db
+        .create_player_and_session(
+            "mesa-exp",
+            "Efimero",
+            SessionRole::Player,
+            &hash_token(&short_tok),
+            60,
+        )
+        .unwrap();
+    {
+        let conn = Connection::open(tmp.path_str()).unwrap();
+        let short_exp = now_unix_secs() + 2;
+        conn.execute(
+            "UPDATE auth_sessions SET expires_at = ?1 WHERE id = ?2",
+            params![short_exp, &short_id.session_id],
+        )
+        .unwrap();
+    }
+
+    let rev_tok = generate_session_token().unwrap();
+    let rev_id = state
+        .db
+        .create_player_and_session(
+            "mesa-exp",
+            "Revocable",
+            SessionRole::Player,
+            &hash_token(&rev_tok),
+            3600,
+        )
+        .unwrap();
+
+    let (ws_base, server_handle) = spawn_ws_server(state.clone()).await;
+
+    let (mut dm_ws, _) = connect_async(format!("{}/mesa-exp", ws_base)).await.unwrap();
+    dm_ws.send(Message::Text(json!({ "type": "authenticate", "session_token": dm_tok }).to_string().into())).await.unwrap();
+    let _ = recv_json_of_type(&mut dm_ws, "welcome").await;
+
+    let (mut short_ws, _) = connect_async(format!("{}/mesa-exp", ws_base)).await.unwrap();
+    short_ws.send(Message::Text(json!({ "type": "authenticate", "session_token": short_tok }).to_string().into())).await.unwrap();
+    let _ = recv_json_of_type(&mut short_ws, "welcome").await;
+
+    let (mut rev_ws, _) = connect_async(format!("{}/mesa-exp", ws_base)).await.unwrap();
+    rev_ws.send(Message::Text(json!({ "type": "authenticate", "session_token": rev_tok }).to_string().into())).await.unwrap();
+    let _ = recv_json_of_type(&mut rev_ws, "welcome").await;
+
+    // Mientras la sesión corta está vigente, puede operar normalmente (crear su token)
+    short_ws
+        .send(Message::Text(
+            json!({
+                "type": "add_token",
+                "label": "HeroeEfimero",
+                "color": "#3b82f6",
+                "size": 1,
+                "layer": "tokens",
+                "x": 60.0,
+                "y": 60.0,
+                "hp": 10,
+                "max_hp": 10,
+                "ac": 12
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = recv_json_of_type(&mut dm_ws, "token_added").await;
+
+    // Sin desconectarse voluntariamente, el servidor cierra al vencer el TTL de 1s emitiendo session_expired
+    let exp_err = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        recv_json_of_type(&mut short_ws, "auth_error"),
+    )
+    .await
+    .expect("el servidor debe cerrar activamente la conexión al expirar");
+    assert_eq!(exp_err["code"], "session_expired");
+
+    // Intentar enviar otra operación luego de expirar no produce ninguna mutación ni broadcast
+    let _ = short_ws
+        .send(Message::Text(
+            json!({
+                "type": "add_token",
+                "label": "PostExpiracion",
+                "color": "#ff0000",
+                "size": 1,
+                "layer": "tokens",
+                "x": 90.0,
+                "y": 90.0
+            })
+            .to_string()
+            .into(),
+        ))
+        .await;
+    assert_no_broadcast_of_type(&mut dm_ws, &["token_added", "chat"]).await;
+
+    // Sesión vigente (DM) y revocación manual siguen funcionando normalmente
+    dm_ws
+        .send(Message::Text(json!({ "type": "chat", "sender": "DMExp", "text": "Sigo activo" }).to_string().into()))
+        .await
+        .unwrap();
+    let dm_chat = recv_json_of_type(&mut rev_ws, "chat").await;
+    assert_eq!(dm_chat["text"], "Sigo activo");
+
+    let (rev_st, _) = http_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/rooms/mesa-exp/sessions/{}", rev_id.session_id),
+        Some(&dm_tok),
+        None,
+    )
+    .await;
+    assert_eq!(rev_st, StatusCode::NO_CONTENT);
+    let rev_err = recv_json_of_type(&mut rev_ws, "auth_error").await;
+    assert_eq!(rev_err["code"], "session_revoked");
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn sqlite_manual_and_compendium_atomicity_and_error_propagation() {
+    let tmp = TempDbFile::new("s1b_db_atomicity");
+    let db = Db::open(tmp.path_str()).unwrap();
+    let state = AppState::new(db);
+    let app = build_router(state.clone());
+
+    let (_, camp) = http_json(
+        &app,
+        Method::POST,
+        "/api/campaigns",
+        None,
+        Some(json!({
+            "name": "Mesa DB",
+            "room_id": "mesa-db",
+            "gm_secret": "ClaveDbAtom2026!"
+        })),
+    )
+    .await;
+    let dm_tok = camp["session_token"].as_str().unwrap().to_string();
+
+    // 1. Importación exitosa
+    let ok_manual = ManualInfo {
+        id: "manual-ok".into(),
+        title: "Manual OK".into(),
+        version: "1.0".into(),
+        author: "Tester".into(),
+        description: "OK".into(),
+        is_builtin: false,
+        enabled: true,
+        entry_count: 1,
+    };
+    let ok_entry = CompendiumEntry {
+        id: "entry-ok".into(),
+        manual_id: "manual-ok".into(),
+        category: "feat".into(),
+        name: "Dote OK".into(),
+        data_json: "{}".into(),
+        mechanics_json: "{}".into(),
+    };
+    state.db.import_manual(&ok_manual, &[ok_entry], &[]).unwrap();
+    assert!(state.db.list_manuals().iter().any(|m| m.id == "manual-ok"));
+    assert!(state.db.list_compendium(false).iter().any(|e| e.id == "entry-ok"));
+
+    // 2. Fallo a mitad de import_manual -> rollback total (ni manual ni entradas parciales persisten, REST 500 sin detalle SQLite)
+    {
+        let conn = Connection::open(tmp.path_str()).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER fail_compendium_insert
+             BEFORE INSERT ON compendium_entries
+             WHEN NEW.manual_id = 'manual-fallido'
+             BEGIN
+                 SELECT RAISE(ABORT, 'detalle interno secreto');
+             END;",
+        )
+        .unwrap();
+    }
+    let (imp_err_st, imp_err_body) = http_json(
+        &app,
+        Method::POST,
+        "/api/manuals/import",
+        Some(&dm_tok),
+        Some(json!({
+            "id": "manual-fallido",
+            "title": "Manual Fallido",
+            "entries": [{ "id": "e-fail-1", "category": "feat", "name": "No Debe Persistir" }]
+        })),
+    )
+    .await;
+    assert_eq!(imp_err_st, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(imp_err_body["error"], "internal_error");
+    assert!(!imp_err_body.to_string().contains("detalle interno secreto"));
+    assert!(!state.db.list_manuals().iter().any(|m| m.id == "manual-fallido"));
+    assert!(!state.db.list_compendium(false).iter().any(|e| e.id == "e-fail-1"));
+
+    // 3. Fallo en upsert_compendium_entry -> no deja manual vacío huérfano
+    {
+        let conn = Connection::open(tmp.path_str()).unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER fail_compendium_insert;
+             CREATE TRIGGER fail_upsert_entry
+             BEFORE INSERT ON compendium_entries
+             WHEN NEW.manual_id = 'manual-huerfano'
+             BEGIN
+                 SELECT RAISE(ABORT, 'fallo upsert');
+             END;",
+        )
+        .unwrap();
+    }
+    let orphan_entry = CompendiumEntry {
+        id: "e-orphan".into(),
+        manual_id: "manual-huerfano".into(),
+        category: "spell".into(),
+        name: "Hechizo Fallido".into(),
+        data_json: "{}".into(),
+        mechanics_json: "{}".into(),
+    };
+    assert!(matches!(
+        state.db.upsert_compendium_entry(&orphan_entry),
+        Err(DbWriteError::DbError(_))
+    ));
+    assert!(!state.db.list_manuals().iter().any(|m| m.id == "manual-huerfano"));
+
+    // Upsert exitoso cuando no hay fallo
+    let custom_entry = CompendiumEntry {
+        id: "e-custom-ok".into(),
+        manual_id: "custom-homebrew".into(),
+        category: "spell".into(),
+        name: "Rayo Nuevo".into(),
+        data_json: "{}".into(),
+        mechanics_json: "{}".into(),
+    };
+    state.db.upsert_compendium_entry(&custom_entry).unwrap();
+    assert!(state.db.list_compendium(false).iter().any(|e| e.id == "e-custom-ok"));
+
+    // 4. Fallo durante delete_manual tras borrar entradas -> rollback conserva manual Y sus entradas
+    {
+        let conn = Connection::open(tmp.path_str()).unwrap();
+        conn.execute_batch(
+            "DROP TRIGGER fail_upsert_entry;
+             CREATE TRIGGER fail_manual_delete
+             BEFORE DELETE ON manuals
+             WHEN OLD.id = 'manual-ok'
+             BEGIN
+                 SELECT RAISE(ABORT, 'fallo delete manual');
+             END;",
+        )
+        .unwrap();
+    }
+    assert!(matches!(state.db.delete_manual("manual-ok"), Err(DbWriteError::DbError(_))));
+    assert!(state.db.list_manuals().iter().any(|m| m.id == "manual-ok"));
+    assert!(state.db.list_compendium(false).iter().any(|e| e.id == "entry-ok"));
+
+    // Al quitar trigger, delete_manual elimina manual y entradas atómicamente; builtin sigue protegido
+    {
+        let conn = Connection::open(tmp.path_str()).unwrap();
+        conn.execute_batch("DROP TRIGGER fail_manual_delete;").unwrap();
+    }
+    state.db.delete_manual("manual-ok").unwrap();
+    assert!(!state.db.list_manuals().iter().any(|m| m.id == "manual-ok"));
+    assert!(!state.db.list_compendium(false).iter().any(|e| e.id == "entry-ok"));
+
+    let builtin_id = state
+        .db
+        .list_manuals()
+        .into_iter()
+        .find(|m| m.is_builtin)
+        .unwrap()
+        .id;
+    assert_eq!(state.db.delete_manual(&builtin_id), Err(DbWriteError::ProtectedBuiltin));
+}
+
+#[tokio::test]
+async fn rest_auth_order_runs_before_json_deserialization() {
+    let tmp = TempDbFile::new("s1b_rest_order");
+    let db = Db::open(tmp.path_str()).unwrap();
+    let state = AppState::new(db);
+    let app = build_router(state);
+
+    // Bootstrap campaña + login DM + invitación (públicos deben seguir funcionando)
+    let (st_c, created) = http_json(
+        &app,
+        Method::POST,
+        "/api/campaigns",
+        None,
+        Some(json!({
+            "name": "Mesa Orden",
+            "room_id": "mesa-orden",
+            "gm_secret": "ClaveOrden2026!"
+        })),
+    )
+    .await;
+    assert_eq!(st_c, StatusCode::CREATED);
+
+    let (st_login, login_res) = http_json(
+        &app,
+        Method::POST,
+        "/api/auth/dm-login",
+        None,
+        Some(json!({ "room_id": "mesa-orden", "host_credential": "ClaveOrden2026!" })),
+    )
+    .await;
+    assert_eq!(st_login, StatusCode::OK);
+    let dm_tok = login_res["session_token"].as_str().unwrap().to_string();
+
+    let (st_inv, inv_res) = http_json(
+        &app,
+        Method::POST,
+        "/api/rooms/mesa-orden/invites",
+        Some(&dm_tok),
+        Some(json!({ "max_uses": 2 })),
+    )
+    .await;
+    assert_eq!(st_inv, StatusCode::CREATED);
+    let (st_join, player_res) = http_json(
+        &app,
+        Method::POST,
+        "/api/auth/join-invite",
+        None,
+        Some(json!({
+            "room_id": "mesa-orden",
+            "invite_code": inv_res["invite_code"],
+            "user_name": "P1"
+        })),
+    )
+    .await;
+    assert_eq!(st_join, StatusCode::OK);
+    let player_tok = player_res["session_token"].as_str().unwrap().to_string();
+
+    let protected_posts = [
+        ("/api/manuals/import", json!({ "id": "m-o", "title": "M" })),
+        ("/api/compendium", json!({ "id": "c-o", "manual_id": "custom-homebrew", "category": "feat", "name": "C" })),
+        ("/api/assets", json!({ "id": "", "name": "A", "category": "prop", "url": "/a.png" })),
+        ("/api/asset-folders", json!({ "id": "", "name": "F", "category": "all", "visibility": "public" })),
+    ];
+
+    for (path, valid_body) in &protected_posts {
+        // Sin token + JSON válido -> 401
+        let (st_no_valid, _) = http_json(&app, Method::POST, path, None, Some(valid_body.clone())).await;
+        assert_eq!(st_no_valid, StatusCode::UNAUTHORIZED, "sin token válido en {}", path);
+
+        // Sin token + JSON incompleto/inválido -> 401 (NUNCA 422)
+        let raw_bad_req = Request::builder()
+            .method(Method::POST)
+            .uri(*path)
+            .header("content-type", "application/json")
+            .body(Body::from("{malformed_json"))
+            .unwrap();
+        let resp_bad_no_tok = app.clone().oneshot(raw_bad_req).await.unwrap();
+        assert_eq!(
+            resp_bad_no_tok.status(),
+            StatusCode::UNAUTHORIZED,
+            "sin token + JSON inválido en {}",
+            path
+        );
+
+        let (st_empty_no_tok, _) = http_json(&app, Method::POST, path, None, Some(json!({}))).await;
+        assert_eq!(
+            st_empty_no_tok,
+            StatusCode::UNAUTHORIZED,
+            "sin token + JSON vacío en {}",
+            path
+        );
+
+        // Token jugador + JSON inválido -> 403 antes que 422
+        let (st_pl_bad, _) = http_json(&app, Method::POST, path, Some(&player_tok), Some(json!({}))).await;
+        assert_eq!(st_pl_bad, StatusCode::FORBIDDEN, "jugador + JSON vacío en {}", path);
+
+        // Token jugador + JSON válido -> 403
+        let (st_pl, _) = http_json(&app, Method::POST, path, Some(&player_tok), Some(valid_body.clone())).await;
+        assert_eq!(st_pl, StatusCode::FORBIDDEN, "jugador en {}", path);
+
+        // Token DM + JSON inválido -> 422 (validación JSON normal tras autenticar)
+        let (st_dm_bad, _) = http_json(&app, Method::POST, path, Some(&dm_tok), Some(json!({}))).await;
+        assert_eq!(st_dm_bad, StatusCode::UNPROCESSABLE_ENTITY, "DM + JSON vacío en {}", path);
+
+        // Token DM + JSON válido -> 200/201
+        let (st_dm_ok, _) = http_json(&app, Method::POST, path, Some(&dm_tok), Some(valid_body.clone())).await;
+        assert!(
+            st_dm_ok == StatusCode::OK || st_dm_ok == StatusCode::CREATED,
+            "DM válido en {} devolvió {}",
+            path,
+            st_dm_ok
+        );
+    }
+
+    assert!(created["session_token"].as_str().is_some());
 }
