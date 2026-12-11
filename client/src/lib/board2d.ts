@@ -29,9 +29,16 @@ export interface WorldBounds {
   maxY: number;
 }
 
+export interface BoardTokenControlContext {
+  effectiveIsGm: boolean;
+  playerId?: string | null;
+  layersState: Record<string, LayerConfig>;
+  gmBypassesLayerLock?: boolean;
+}
+
 export interface BoardDeleteContext {
   effectiveIsGm: boolean;
-  userName: string;
+  userName?: string;
   playerId?: string | null;
   layersState: Record<string, LayerConfig>;
 }
@@ -116,24 +123,47 @@ function normalizeBoardLayer(layer?: string): TokenLayer {
 }
 
 /**
+ * Checks strict token ownership against a stable server-issued playerId (never display name).
+ */
+export function isTokenOwnedByPlayer(
+  tokenOwner: string | null | undefined,
+  playerId: string | null | undefined
+): boolean {
+  const pid = (playerId ?? '').trim();
+  if (!pid) return false;
+  const owner = (tokenOwner ?? '').trim();
+  if (!owner || owner === '__GM__') return false;
+  return owner.toLowerCase() === pid.toLowerCase();
+}
+
+/**
+ * Checks client-side permissions, GM role, layer lock, and stable playerId ownership to control a token.
+ */
+export function canControlTokenInClient(
+  token: Pick<Token, 'layer' | 'owner'>,
+  ctx: BoardTokenControlContext
+): boolean {
+  const layer = normalizeBoardLayer(token.layer);
+  const locked = Boolean(ctx.layersState[layer]?.locked);
+  if (locked && !(ctx.effectiveIsGm && ctx.gmBypassesLayerLock)) return false;
+  if (ctx.effectiveIsGm) return true;
+  if (layer === 'gm') return false;
+  return isTokenOwnedByPlayer(token.owner, ctx.playerId);
+}
+
+/**
  * Checks client-side permissions and layer lock before deleting a token.
  */
 export function canDeleteTokenInClient(
   token: Pick<Token, 'layer' | 'owner'>,
   ctx: BoardDeleteContext
 ): boolean {
-  const layer = normalizeBoardLayer(token.layer);
-  if (ctx.layersState[layer]?.locked) return false;
-  if (ctx.effectiveIsGm) return true;
-  if (layer === 'gm') return false;
-  const owner = (token.owner ?? '').trim();
-  const pid = (ctx.playerId ?? '').trim();
-  if (!owner) return !pid;
-  if (owner === '__GM__') return false;
-  if (pid) {
-    return owner.toLowerCase() === pid.toLowerCase();
-  }
-  return owner.toLowerCase() === ctx.userName.trim().toLowerCase();
+  return canControlTokenInClient(token, {
+    effectiveIsGm: ctx.effectiveIsGm,
+    playerId: ctx.playerId,
+    layersState: ctx.layersState,
+    gmBypassesLayerLock: false,
+  });
 }
 
 /**

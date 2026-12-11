@@ -7,8 +7,10 @@
     BOARD_MIN_ZOOM,
     BOARD_ZOOM_STEP,
     cancelTemporaryInteraction,
+    canControlTokenInClient,
     clampBoardZoom,
     computeFitCamera,
+    isTokenOwnedByPlayer,
     shouldRebuildTokenSprite,
     type TemporaryInteractionState,
   } from '../lib/board2d';
@@ -869,7 +871,7 @@
     redrawSpawnZone(spawnZone, isGm);
     syncTokens(tokens, selectedTokenId, selectedTokenIds, activeTurnId);
     redrawWallsAndDoors(walls, isGm);
-    redrawFog(fogEnabled, fogExplorer, fogReveals, walls, tokens, props, isGm, userName);
+    redrawFog(fogEnabled, fogExplorer, fogReveals, walls, tokens, props, isGm, playerId);
     camX = Math.max(200, pixiApp.screen.width / 2);
     camY = Math.max(180, pixiApp.screen.height / 2);
     applyCameraTransform();
@@ -1786,16 +1788,12 @@
   }
 
   function canControlToken(tok: Token): boolean {
-    if (isLayerLocked(tok.layer, layersState)) return false;
-    if (isGm) return true;
-    const owner = (tok.owner ?? '').trim();
-    if (!owner) return false;
-    if (owner === '__GM__') return false;
-    const pid = (playerId ?? '').trim();
-    if (pid) {
-      return owner.toLowerCase() === pid.toLowerCase();
-    }
-    return owner.toLowerCase() === userName.trim().toLowerCase();
+    return canControlTokenInClient(tok, {
+      effectiveIsGm: isGm,
+      playerId,
+      layersState,
+      gmBypassesLayerLock: false,
+    });
   }
 
   function redrawFog(
@@ -1806,7 +1804,7 @@
     tokenList: Token[],
     propList: MapProp[],
     gmMode: boolean,
-    playerName: string
+    activePlayerId: string | null
   ) {
     if (!fogSprite || !fogCanvas || !fogCtx || !fogTexture || !exploredCanvas || !exploredCtx)
       return;
@@ -1817,19 +1815,13 @@
     const cw = fogCanvas.width;
     const ch = fogCanvas.height;
 
-    const normalizedPid = (playerId ?? '').trim().toLowerCase();
-    const normalizedPlayer = playerName.trim().toLowerCase();
     const visibleLayerTokens = tokenList.filter((t) => {
       const l = normalizeLayer(t.layer);
       return l !== 'gm' && !layersState[l]?.hidden;
     });
-    const ownedTokens =
-      !gmMode && (normalizedPid || normalizedPlayer)
-        ? visibleLayerTokens.filter((t) => {
-            const owner = (t.owner ?? '').trim().toLowerCase();
-            return normalizedPid ? owner === normalizedPid : owner === normalizedPlayer;
-          })
-        : [];
+    const ownedTokens = !gmMode
+      ? visibleLayerTokens.filter((t) => isTokenOwnedByPlayer(t.owner, activePlayerId))
+      : [];
     const playerTeams = new Set(
       ownedTokens.length > 0 ? ownedTokens.map(resolveTokenTeam) : ['players']
     );
@@ -2736,7 +2728,7 @@
     applyLayersVisibility(isGm, activeLayer, layersState);
     redrawProps(props, isGm);
     syncTokens(tokens, selectedTokenId, selectedTokenIds, activeTurnId);
-    redrawFog(fogEnabled, fogExplorer, fogReveals, walls, tokens, props, isGm, userName);
+    redrawFog(fogEnabled, fogExplorer, fogReveals, walls, tokens, props, isGm, playerId);
   });
 
   $effect(() => {
