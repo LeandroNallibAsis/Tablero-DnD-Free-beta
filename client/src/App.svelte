@@ -30,10 +30,13 @@
   import {
     DEFAULT_AUDIO_STATE,
     DEFAULT_GRID_CONFIG,
+    clearRoomSessionToken,
     createCleanCampaignSessionState,
     createDefaultCampaignInfo,
     createInitialSystemMessages,
     isCampaignLoading,
+    loadRoomSessionToken,
+    saveRoomSessionToken,
   } from './lib/campaignSession';
   import type { MiniatureSpec } from './lib/models3d/miniaturesCatalog';
   import { sanitizeMediaUrl } from './lib/security';
@@ -47,6 +50,8 @@
     type CampaignInfo,
     type CharacterSheet,
     type CompendiumEntry,
+    type CreateCampaignResponse,
+    type CreateInviteResponse,
     type DiagonalRule,
     type DiceRollResult,
     type DrawPoint,
@@ -160,6 +165,12 @@
   let userName = $state('Aventurero');
   let isGm = $state(false);
   let gmSecret = $state('');
+  let sessionToken = $state<string | null>(null);
+  let sessionId = $state<string | null>(null);
+  let playerId = $state<string | null>(null);
+  let inviteCode = $state('');
+  let authError = $state<string | null>(null);
+  let createdHostCredentialBanner = $state<{ roomId: string; credential: string } | null>(null);
   let campaignReady = $state(false);
   let status = $state<ConnectionStatus>('disconnected');
   let latencyMs = $state<number | null>(null);
@@ -242,7 +253,9 @@
   onMount(() => {
     fetchCompendium();
     if (typeof window !== 'undefined') {
-      const urlRoom = new URLSearchParams(window.location.search).get('room')?.trim();
+      const params = new URLSearchParams(window.location.search);
+      const urlRoom = params.get('room')?.trim();
+      const urlInvite = params.get('invite')?.trim();
       if (urlRoom) {
         roomId = urlRoom;
         campaign = createDefaultCampaignInfo(urlRoom);
@@ -254,6 +267,22 @@
             system: true,
           },
         ];
+      }
+      if (urlInvite) {
+        inviteCode = urlInvite;
+        params.delete('invite');
+        const qs = params.toString();
+        const cleanUrl = `${window.location.pathname}${qs ? `?${qs}` : ''}${window.location.hash}`;
+        window.history.replaceState({}, '', cleanUrl);
+      } else {
+        const savedToken = loadRoomSessionToken(roomId);
+        if (savedToken) {
+          sessionToken = savedToken;
+          lastConnectedRoomId = roomId;
+          socket.connect(roomId, userName.trim() || 'Aventurero', false, '', {
+            sessionToken: savedToken,
+          });
+        }
       }
     }
   });
@@ -465,6 +494,54 @@
             ...messages,
             { sender: 'Sistema', text: `Conectado a campaña "${msg.campaign?.name ?? msg.room_id}"`, system: true },
           ];
+          break;
+        case 'auth_result':
+          isGm = msg.is_gm;
+          if (!msg.is_gm) {
+            viewAsPlayer = false;
+          }
+          if (msg.user_name) {
+            userName = msg.user_name;
+          }
+          sessionId = msg.session_id;
+          playerId = msg.player_id;
+          authError = null;
+          if (msg.session_token) {
+            sessionToken = msg.session_token;
+            saveRoomSessionToken(msg.room_id, msg.session_token);
+          }
+          gmSecret = '';
+          inviteCode = '';
+          break;
+        case 'auth_error':
+          authError = msg.message;
+          messages = [...messages, { sender: 'Autenticación', text: msg.message, system: true }];
+          if (
+            msg.code === 'invalid_session' ||
+            msg.code === 'session_expired' ||
+            msg.code === 'session_revoked' ||
+            msg.code === 'logged_out'
+          ) {
+            clearRoomSessionToken(roomId);
+            sessionToken = null;
+            sessionId = null;
+            playerId = null;
+            isGm = false;
+            viewAsPlayer = false;
+            campaignReady = false;
+          }
+          if (
+            !campaignReady ||
+            msg.code === 'session_expired' ||
+            msg.code === 'session_revoked' ||
+            msg.code === 'session_replaced' ||
+            msg.code === 'logged_out'
+          ) {
+            isGm = false;
+            viewAsPlayer = false;
+            lastConnectedRoomId = null;
+            socket.disconnect();
+          }
           break;
         case 'join_result':
           isGm = msg.is_gm;
@@ -702,6 +779,11 @@
     const clean = createCleanCampaignSessionState(targetRoomId);
     // Privilegios y metadatos de sesión
     gmSecret = clean.gmSecret;
+    sessionToken = clean.sessionToken;
+    sessionId = clean.sessionId;
+    playerId = clean.playerId;
+    inviteCode = clean.inviteCode;
+    authError = clean.authError;
     isGm = clean.isGm;
     viewAsPlayer = clean.viewAsPlayer;
     secretRoll = clean.secretRoll;
@@ -817,9 +899,21 @@
     if (lastConnectedRoomId !== null && lastConnectedRoomId !== targetRoom) {
       resetCampaignSessionState(targetRoom);
     }
+    const cleanSecret = gmSecret.trim();
+    const cleanInvite = inviteCode.trim();
+    const savedTok = !cleanSecret && !cleanInvite ? sessionToken || loadRoomSessionToken(targetRoom) : null;
+    if (!cleanSecret && !cleanInvite && !savedTok) {
+      authError = 'Ingresa tu credencial de anfitrión (DM) o un código de invitación para conectarte.';
+      messages = [...messages, { sender: 'Autenticación', text: authError, system: true }];
+      return;
+    }
+    authError = null;
     campaignReady = false;
     lastConnectedRoomId = targetRoom;
-    socket.connect(targetRoom, userName.trim(), isGm, gmSecret);
+    socket.connect(targetRoom, userName.trim(), false, cleanSecret, {
+      sessionToken: savedTok ?? undefined,
+      inviteCode: cleanInvite || undefined,
+    });
     openMenu = null;
   }
 
@@ -835,12 +929,36 @@
     socket.disconnect();
     resetCampaignSessionState(nextRoomId);
     roomId = nextRoomId;
-    if (userName.trim()) {
+    const savedTok = loadRoomSessionToken(nextRoomId);
+    if (savedTok && userName.trim()) {
+      sessionToken = savedTok;
       lastConnectedRoomId = nextRoomId;
-      socket.connect(nextRoomId, userName.trim(), false, '');
+      socket.connect(nextRoomId, userName.trim(), false, '', { sessionToken: savedTok });
     } else {
       lastConnectedRoomId = null;
     }
+  }
+
+  function handleCampaignCreated(created: CreateCampaignResponse) {
+    saveRoomSessionToken(created.id, created.session_token);
+    if (created.host_credential) {
+      createdHostCredentialBanner = {
+        roomId: created.id,
+        credential: created.host_credential,
+      };
+    } else {
+      createdHostCredentialBanner = null;
+    }
+    socket.disconnect();
+    resetCampaignSessionState(created.id);
+    roomId = created.id;
+    sessionToken = created.session_token;
+    sessionId = created.session_id;
+    playerId = created.player_id;
+    lastConnectedRoomId = created.id;
+    socket.connect(created.id, userName.trim() || 'DM', false, '', {
+      sessionToken: created.session_token,
+    });
   }
 
   function handleUpdateCampaign(
@@ -890,6 +1008,26 @@
   }
 
   function handleDisconnect() {
+    socket.disconnect();
+    lastConnectedRoomId = null;
+    const preservedToken = sessionToken;
+    resetCampaignSessionState(roomId);
+    sessionToken = preservedToken;
+  }
+
+  async function handleLogout() {
+    const tok = sessionToken || loadRoomSessionToken(roomId);
+    if (tok) {
+      try {
+        await fetch(`${getApiBase()}/api/auth/logout`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${tok}` },
+        });
+      } catch {
+        // ignore network errors on logout
+      }
+    }
+    clearRoomSessionToken(roomId);
     socket.disconnect();
     lastConnectedRoomId = null;
     resetCampaignSessionState(roomId);
@@ -1791,17 +1929,56 @@
   async function handleInviteLink() {
     openMenu = null;
     if (typeof window === 'undefined') return;
-    const url = `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(roomId)}`;
-    try {
-      await navigator.clipboard.writeText(url);
+    const tok = sessionToken || loadRoomSessionToken(roomId);
+    if (status !== 'connected' || !isGm || !tok) {
       messages = [
         ...messages,
-        { sender: 'Sala', text: `🔗 Enlace de invitación copiado: ${url}`, system: true },
+        {
+          sender: 'Invitación',
+          text: 'Solo un DM autenticado en la sala puede generar enlaces de invitación.',
+          system: true,
+        },
       ];
-    } catch {
+      return;
+    }
+    try {
+      const res = await fetch(`${getApiBase()}/api/rooms/${encodeURIComponent(roomId)}/invites`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${tok}`,
+        },
+        body: JSON.stringify({ max_uses: 5, ttl_secs: 3600 }),
+      });
+      if (!res.ok) {
+        throw new Error('No se pudo crear la invitación');
+      }
+      const created = (await res.json()) as CreateInviteResponse;
+      const url = `${window.location.origin}${window.location.pathname}?room=${encodeURIComponent(roomId)}&invite=${encodeURIComponent(created.invite_code)}`;
+      try {
+        await navigator.clipboard.writeText(url);
+        messages = [
+          ...messages,
+          {
+            sender: 'Sala',
+            text: `🔗 Invitación (máx. ${created.invite.max_uses} usos, 1 h) copiada: ${url}`,
+            system: true,
+          },
+        ];
+      } catch {
+        messages = [
+          ...messages,
+          { sender: 'Sala', text: `🔗 Comparte este enlace de invitación: ${url}`, system: true },
+        ];
+      }
+    } catch (err) {
       messages = [
         ...messages,
-        { sender: 'Sala', text: `🔗 Comparte este enlace: ${url}`, system: true },
+        {
+          sender: 'Invitación',
+          text: err instanceof Error ? err.message : 'Error generando enlace de invitación.',
+          system: true,
+        },
       ];
     }
   }
@@ -2088,6 +2265,10 @@
       {roomId}
       {userName}
       {gmSecret}
+      {inviteCode}
+      {authError}
+      hasSavedSession={Boolean(sessionToken)}
+      {createdHostCredentialBanner}
       {isGm}
       {status}
       {tokens}
@@ -2104,11 +2285,14 @@
       onUpdateUserName={(v) => (userName = v)}
       onUpdateRoomId={handleRoomIdChange}
       onUpdateGmSecret={(v) => (gmSecret = v)}
-      onToggleGm={(v) => (isGm = v)}
+      onUpdateInviteCode={(v) => (inviteCode = v)}
+      onDismissHostBanner={() => (createdHostCredentialBanner = null)}
       onConnect={handleConnect}
       onDisconnect={handleDisconnect}
+      onLogout={handleLogout}
       onEnterBoard={handleEnterBoard}
       onSelectCampaign={handleSelectCampaign}
+      onCampaignCreated={handleCampaignCreated}
       onSelectScene={handleSwitchScene}
       onOpenSheet={(tokenId) => (openSheetTokenId = tokenId)}
       onOpenCreator={() => (showCharCreator = true)}
@@ -3304,18 +3488,22 @@
                     <span>Tu Nombre</span>
                     <input type="text" bind:value={userName} disabled={status === 'connected'} />
                   </label>
-                  <label class="checkbox-field">
-                    <input type="checkbox" bind:checked={isGm} disabled={status === 'connected'} />
-                    <span>Modo DM (ver capa oculta)</span>
-                  </label>
-                  {#if isGm && status !== 'connected'}
+                  {#if status !== 'connected'}
                     <label class="field">
-                      <span>PIN de DM (si la campaña tiene)</span>
-                      <input type="password" bind:value={gmSecret} placeholder="Opcional" />
+                      <span>Credencial de DM (opcional)</span>
+                      <input type="password" bind:value={gmSecret} placeholder="Solo para anfitrión" />
                     </label>
+                    <label class="field">
+                      <span>Código de invitación</span>
+                      <input type="text" bind:value={inviteCode} placeholder="inv_..." />
+                    </label>
+                  {/if}
+                  {#if authError}
+                    <small style="color:#f87171;">{authError}</small>
                   {/if}
                   {#if status === 'connected'}
                     <button class="btn danger full" onclick={handleDisconnect}>Desconectar</button>
+                    <button class="btn full" onclick={handleLogout}>Cerrar sesión</button>
                   {:else}
                     <button class="btn primary full" onclick={handleConnect}>Conectar</button>
                   {/if}
@@ -4266,6 +4454,7 @@
     connected={status === 'connected'}
     onClose={() => (showCampaigns = false)}
     onSelectCampaign={handleSelectCampaign}
+    onCampaignCreated={handleCampaignCreated}
     onUpdateCampaign={handleUpdateCampaign}
   />
 {/if}

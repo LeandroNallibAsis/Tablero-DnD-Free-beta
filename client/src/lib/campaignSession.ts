@@ -106,6 +106,11 @@ export interface CleanCampaignSessionState {
   // Group A: Privileges, connection & campaign/room data
   isGm: boolean;
   gmSecret: string;
+  sessionToken: string | null;
+  sessionId: string | null;
+  playerId: string | null;
+  inviteCode: string;
+  authError: string | null;
   viewAsPlayer: boolean;
   secretRoll: boolean;
   campaignReady: boolean;
@@ -200,6 +205,11 @@ export function createCleanCampaignSessionState(roomId: string): CleanCampaignSe
   return {
     isGm: false,
     gmSecret: '',
+    sessionToken: null,
+    sessionId: null,
+    playerId: null,
+    inviteCode: '',
+    authError: null,
     viewAsPlayer: false,
     secretRoll: false,
     campaignReady: false,
@@ -288,4 +298,37 @@ export function createCleanCampaignSessionState(roomId: string): CleanCampaignSe
     sessionModalMode: null,
     showMacroForm: false,
   };
+}
+
+const SESSION_STORAGE_PREFIX = 'vtt_session_token_v1:';
+
+export function saveRoomSessionToken(roomId: string, token: string): void {
+  const cleanRoom = roomId.trim();
+  const cleanTok = token.trim();
+  if (!cleanRoom || !cleanTok || typeof sessionStorage === 'undefined') return;
+  try {
+    sessionStorage.setItem(`${SESSION_STORAGE_PREFIX}${cleanRoom}`, cleanTok);
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function loadRoomSessionToken(roomId: string): string | null {
+  const cleanRoom = roomId.trim();
+  if (!cleanRoom || typeof sessionStorage === 'undefined') return null;
+  try {
+    return sessionStorage.getItem(`${SESSION_STORAGE_PREFIX}${cleanRoom}`) || null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearRoomSessionToken(roomId: string): void {
+  const cleanRoom = roomId.trim();
+  if (!cleanRoom || typeof sessionStorage === 'undefined') return;
+  try {
+    sessionStorage.removeItem(`${SESSION_STORAGE_PREFIX}${cleanRoom}`);
+  } catch {
+    // ignore storage errors
+  }
 }

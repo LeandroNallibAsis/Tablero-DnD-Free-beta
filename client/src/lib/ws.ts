@@ -26,7 +26,13 @@ export class VttSocket {
     this.callbacks = callbacks;
   }
 
-  connect(roomId: string, userName: string, isGm = false, gmSecret = '') {
+  connect(
+    roomId: string,
+    userName: string,
+    isGm = false,
+    gmSecret = '',
+    opts?: { sessionToken?: string; inviteCode?: string }
+  ) {
     this.disconnect();
     const seq = ++this.connectionSeq;
     this.callbacks.onStatusChange?.('connecting');
@@ -49,6 +55,8 @@ export class VttSocket {
         user_name: userName,
         is_gm: isGm,
         gm_secret: gmSecret || undefined,
+        session_token: opts?.sessionToken || undefined,
+        invite_code: opts?.inviteCode || undefined,
       });
       this.sendPing();
       this.pingInterval = window.setInterval(() => this.sendPing(), 3000);
