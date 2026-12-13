@@ -6,20 +6,20 @@
 
 | Plataforma | Capturas en Git | Videos | Tamaño | Observaciones |
 |---|---|---|---|---|
-| nivel20 | 69 | 0 | 11.52 MB | 36 web (sesión propia) + 33 Tablero Virtual en vivo (sala descartable VBDOSKQ8) |
+| nivel20 | 68 | 0 | 11.41 MB | 36 web (sesión propia) + 32 Tablero Virtual en vivo (sala independiente de prueba) |
 | roll20 | 34 | 0 | 8.8 MB | VTT bloqueado por Cloudflare; ver roll20_step_14_shot_1.png |
-| quarkmat | 34 | 0 | 19.58 MB | Curadas 34 capturas clave de sala en vivo ?room=WIOqJa-Ir, jugador y YouTube |
-| crosshead | 25 | 0 | 8.56 MB | Sin demo web; Nimblehold tras Patreon |
-| dungeondraft | 36 | 0 | 5.22 MB | Sitio y documentación oficial (API/Wiki) |
-| **Total** | **198** | **0** | **53.68 MB** | |
+| quarkmat | 32 | 0 | 18.86 MB | 32 capturas clave de sala 3D en vivo, vista jugador y YouTube |
+| crosshead | 23 | 0 | 7.51 MB | Sin demo web; Nimblehold tras Patreon |
+| dungeondraft | 32 | 0 | 4.85 MB | Sitio y documentación oficial (API/Wiki) |
+| **Total** | **189** | **0** | **51.43 MB** | |
 
-## Archivos fuera de Git
+## Evidencias fuera de Git
 
-Para mantener el repositorio por debajo de 55 MB sin pérdida de cobertura funcional, se conservó en Git un subconjunto curado de las sesiones en vivo y se excluyeron los archivos redundantes/intermedios:
+Para mantener el repositorio por debajo de 55 MB y evitar duplicados exactos o capturas intermedias redundantes, se conservó en Git un subconjunto curado de 189 capturas únicas:
 
-- **QuarkMat (`quarkmat`):** 79 capturas adicionales permanecen en `C:\Users\Usuario\.gemini\antigravity\brain\d83d326f-1773-44ba-90e5-28b339deedd4\browser_sandbox\screenshots\` y la exportación JSON `wioqja-ir-2026-12-13.qmtable.json` (15.538 bytes) permanece en `C:\Users\Usuario\.gemini\antigravity\brain\dbd4fcd5-44f9-421e-b32c-a98713e24090\browser_sandbox\downloads\`.
-- **Nivel20 Tablero Virtual (`nivel20_vtt_*`):** 107 capturas intermedias adicionales permanecen en `C:\Users\Usuario\.gemini\antigravity\brain\5ed37256-efa5-435b-8c03-422648ac89e9\browser_sandbox\screenshots\`.
-- **Sesiones previas (2026-12-11):** los PNG originales sin deduplicar de las sesiones iniciales permanecen en `C:\Users\Usuario\.gemini\antigravity\brain\<id>\browser_sandbox\screenshots\`.
+- **Capturas intermedias excluidas:** las capturas adicionales paso a paso de las sesiones en vivo (QuarkMat y Nivel20 VTT) y las capturas sin deduplicar de la primera pasada permanecen únicamente en el almacenamiento local temporal del entorno de pruebas, fuera del repositorio.
+- **Exportación de prueba:** el archivo JSON de exportación de mesa de prueba generado durante la sesión de QuarkMat (15.538 bytes) permanece fuera del repositorio en el directorio temporal de descargas del entorno de pruebas.
+- **Duplicados exactos eliminados:** 9 archivos PNG con hash SHA-256 idéntico dentro de `evidence/` fueron descartados conservando una copia única por interacción.
 - **Videos:** ninguno grabado (el navegador automatizado no exporta video; se utilizaron secuencias de capturas).
 
 ## Listado completo en Git por plataforma
@@ -62,7 +62,6 @@ Para mantener el repositorio por debajo de 55 MB sin pérdida de cobertura funci
 - `evidence/nivel20/nivel20_step_58_shot_1.png` (389 KB)
 - `evidence/nivel20/nivel20_step_58_shot_2.png` (183 KB)
 - `evidence/nivel20/nivel20_step_9_shot_1.png` (381 KB)
-- `evidence/nivel20/nivel20_vtt_step_10_shot_1_menu_jugar.png` (118 KB)
 - `evidence/nivel20/nivel20_vtt_step_10_shot_3_menu_tablero.png` (125 KB)
 - `evidence/nivel20/nivel20_vtt_step_13_shot_1_menu_vista.png` (119 KB)
 - `evidence/nivel20/nivel20_vtt_step_13_shot_3_menu_sala.png` (135 KB)
@@ -139,8 +138,6 @@ Para mantener el repositorio por debajo de 55 MB sin pérdida de cobertura funci
 - `evidence/quarkmat/quarkmat_step_22_shot_2_panel_chat.png` (345 KB)
 - `evidence/quarkmat/quarkmat_step_22_shot_4_panel_dice.png` (315 KB)
 - `evidence/quarkmat/quarkmat_step_32_shot_1_map_editor_presets.png` (368 KB)
-- `evidence/quarkmat/quarkmat_step_32_shot_2_map_section_generar_con_ia.png` (368 KB)
-- `evidence/quarkmat/quarkmat_step_32_shot_7_terrain_bandit_camp_loaded.png` (368 KB)
 - `evidence/quarkmat/quarkmat_step_34_shot_1_object_library_modal.png` (542 KB)
 - `evidence/quarkmat/quarkmat_step_36_shot_1_tokens_biblioteca.png` (444 KB)
 - `evidence/quarkmat/quarkmat_step_41_shot_2_board_with_two_tokens.png` (463 KB)
@@ -187,12 +184,10 @@ Para mantener el repositorio por debajo de 55 MB sin pérdida de cobertura funci
 - `evidence/crosshead/crosshead_step_38_shot_2.png` (32 KB)
 - `evidence/crosshead/crosshead_step_38_shot_3.png` (35 KB)
 - `evidence/crosshead/crosshead_step_38_shot_4.png` (392 KB)
-- `evidence/crosshead/crosshead_step_4_shot_1.png` (436 KB)
 - `evidence/crosshead/crosshead_step_46_shot_1.png` (518 KB)
 - `evidence/crosshead/crosshead_step_46_shot_2.png` (653 KB)
 - `evidence/crosshead/crosshead_step_46_shot_3.png` (776 KB)
 - `evidence/crosshead/crosshead_step_46_shot_4.png` (656 KB)
-- `evidence/crosshead/crosshead_step_50_shot_1.png` (640 KB)
 - `evidence/crosshead/crosshead_step_54_shot_1.png` (635 KB)
 - `evidence/crosshead/crosshead_step_54_shot_2.png` (330 KB)
 - `evidence/crosshead/crosshead_step_64.png` (406 KB)
@@ -203,7 +198,6 @@ Para mantener el repositorio por debajo de 55 MB sin pérdida de cobertura funci
 - `evidence/dungeondraft/dungeondraft_step_10.png` (73 KB)
 - `evidence/dungeondraft/dungeondraft_step_112_shot_1_quick_guide.png` (117 KB)
 - `evidence/dungeondraft/dungeondraft_step_114_shot_1_modding_api_exporter.png` (75 KB)
-- `evidence/dungeondraft/dungeondraft_step_12_shot_1.png` (75 KB)
 - `evidence/dungeondraft/dungeondraft_step_14.png` (76 KB)
 - `evidence/dungeondraft/dungeondraft_step_16.png` (76 KB)
 - `evidence/dungeondraft/dungeondraft_step_18.png` (72 KB)
@@ -216,7 +210,6 @@ Para mantener el repositorio por debajo de 55 MB sin pérdida de cobertura funci
 - `evidence/dungeondraft/dungeondraft_step_30.png` (66 KB)
 - `evidence/dungeondraft/dungeondraft_step_32_shot_1.png` (119 KB)
 - `evidence/dungeondraft/dungeondraft_step_34_shot_1.png` (95 KB)
-- `evidence/dungeondraft/dungeondraft_step_39.png` (95 KB)
 - `evidence/dungeondraft/dungeondraft_step_4_shot_1.png` (294 KB)
 - `evidence/dungeondraft/dungeondraft_step_4_shot_2.png` (201 KB)
 - `evidence/dungeondraft/dungeondraft_step_4_shot_3.png` (201 KB)
@@ -232,7 +225,5 @@ Para mantener el repositorio por debajo de 55 MB sin pérdida de cobertura funci
 - `evidence/dungeondraft/dungeondraft_step_66.png` (478 KB)
 - `evidence/dungeondraft/dungeondraft_step_68_shot_1_faq_modal.png` (294 KB)
 - `evidence/dungeondraft/dungeondraft_step_70.png` (108 KB)
-- `evidence/dungeondraft/dungeondraft_step_72.png` (108 KB)
-- `evidence/dungeondraft/dungeondraft_step_74.png` (108 KB)
 - `evidence/dungeondraft/dungeondraft_step_8_shot_1.png` (328 KB)
 - `evidence/dungeondraft/dungeondraft_step_8_shot_2.png` (171 KB)

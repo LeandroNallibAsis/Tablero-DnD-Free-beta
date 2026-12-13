@@ -1,17 +1,17 @@
 # Ingeniería inversa — QuarkMat
 
 > Fecha de exploración en vivo: 2026-12-13. Navegador base: viewport 1280×800 (`1728×864`, `1024×768` y `850×700` en responsive).
-> Evidencia curada en Git: `evidence/quarkmat/` (34 capturas clave, prefijo `quarkmat_step_N_shot_*.png`). Otras 79 capturas locales y la exportación `.qmtable.json` quedan documentadas en [EVIDENCE_INDEX.md](./EVIDENCE_INDEX.md). Sin videos (se usaron secuencias de capturas y verificación de títulos en `@QuarkMat`).
+> Evidencia curada en Git: `evidence/quarkmat/` (32 capturas clave, prefijo `quarkmat_step_N_shot_*.png`). Las capturas redundantes excluidas permanecen descritas de forma genérica en [EVIDENCE_INDEX.md](./EVIDENCE_INDEX.md). Sin videos (se usaron secuencias de capturas y verificación de títulos en `@QuarkMat`).
 
 ## 0. Reconocimiento inicial y flujo de acceso
 
 | Aspecto | Observación directa |
 |---|---|
 | Landing comercial | `https://quarkmat.com/` → `https://www.quarkmat.com/` (`200 OK`, ES/EN conmutables). Enlaces: `Cómo funciona`, `Mapas`, `Minis`, `Funciones`, CTA `Jugar ahora` (`https://app.quarkmat.com/play`) |
-| Flujo de entrada (nick público) | `app.quarkmat.com` muestra tarjeta centrada sin registro ni CAPTCHA ni paywall: insignia `GM`, título `"Bienvenido, Game Master"`, campo `Tu nombre` (se usó `ResearchTest01`), `Omitir` y `Unirse` |
-| Creación de sala | `POST https://ws.quarkmat.com/matchmake/create/table` (`200 OK`) → sala efímera propia `https://app.quarkmat.com/?room=WIOqJa-Ir` |
+| Flujo de entrada (nick público) | `app.quarkmat.com` muestra tarjeta centrada sin registro ni CAPTCHA ni paywall: insignia `GM`, título `"Bienvenido, Game Master"`, campo `Tu nombre` (se usó un nick de prueba propio), `Omitir` y `Unirse` |
+| Creación de sala | `POST https://ws.quarkmat.com/matchmake/create/table` (`200 OK`) → sala efímera propia `https://app.quarkmat.com/?room=<id-sala>` |
 | Asistente inicial GM | Modal `"Configura tu tablero"` con 3 opciones: `Terreno 3D`, `Tapete de combate`, `Lo configuraré más tarde` |
-| Entrada como jugador | Abrir `?room=WIOqJa-Ir` en otra pestaña muestra la misma tarjeta con rol `Jugador` (sin insignia GM) y entra tras confirmar nick |
+| Entrada como jugador | Abrir `?room=<id-sala>` en otra pestaña muestra la misma tarjeta con rol `Jugador` (sin insignia GM) y entra tras confirmar nick |
 | Restricciones / paywall | Ningún paywall ni cuenta requerida para crear sala, usar 25 presets 3D, tapetes, objetos, tokens, dados 3D, chat, niebla, dibujo, audio, exportación JSON o multijugador |
 | Limitación no ejecutada | `Generar con IA` es visible sin muro previo en UI, pero **no se ejecutó generación** para evitar consumo externo (estado: `OBSERVADA_PARCIALMENTE`) |
 
@@ -40,15 +40,15 @@
 | Dock central (`46×46`, `y=738`) | `Niebla de guerra` (**solo GM**; **no abre barra sobre tablero vacío** hasta cargar mapa/terreno), `Dibujar` (`Navegar`, `Línea` + `Inclinada`, `Círculo`, `Cono`, `Cuadrado`, `Lápiz`, `Borrar`, `Mantener`, `Borrar lo mío`/`Borrar todo`), `Música y ambiente` (18 pistas en 5 categorías + fuente externa Beta + 3 bucles ambiente), `Voz` (chat de voz opcional + selector `Voz de personaje: Natural`) | `quarkmat_step_63_shot_1..4`, `step_65_shot_3` |
 | Dial de cámara (`x~1234, y~725`) | Dial circular (órbita/pan/inclinación), `+ Acercar`, `- Alejar`, `? Cómo mover la cámara` (`WASD`/flechas, rueda, `Home`/doble clic, `Espacio+arrastrar`, color del dial `Medianoche`/`Acero`/`Latón`), `Ocultar el dial`. **Se colapsa automáticamente** al abrir drawers derechos o en `850×700`. | `quarkmat_step_90_shot_4` |
 
-### C. Drawers de edición y configuración
-- **Editor de mapas:** alterna `Terreno 3D` ↔ `Tapete de combate` (imagen 2D plana + soporte `.glb`). En `Terreno 3D`: **25 presets** en 7 categorías (`S 20×20`, `M 32×32`, `L 48×48`), `Generar con IA` (prompt + 5 chips + tamaño `Automático/S/M/L/XL`), `Esculpir terreno` (Suelo: subir/bajar/aplanar/suavizar/pintar; Agua: inundar/tallar/nivel/borrar), `Objetos y construcción` (barra flotante + biblioteca con **17 kits**, **11 categorías** y muros automáticos con esquinas/cruces), `Luz y niebla` (**17 presets** + `Avanzado`), `Base del mapa` (`Ninguna`, `Roca`, `Roca + bandeja`, `Isla flotante`), `Importar…`. (`step_32_shot_1..2`, `step_32_shot_7`, `step_34_shot_1`, `step_88_shot_2`)
+### C. Drawers de edición y configuración (interfaz observada)
+- **Editor de mapas:** alterna `Terreno 3D` ↔ `Tapete de combate` (imagen 2D plana + soporte `.glb`). En `Terreno 3D`: **25 presets** en 7 categorías (`S 20×20`, `M 32×32`, `L 48×48`), `Generar con IA` (prompt + 5 chips + tamaño `Automático/S/M/L/XL`), `Esculpir terreno` (Suelo: subir/bajar/aplanar/suavizar/pintar; Agua: inundar/tallar/nivel/borrar), `Objetos y construcción` (barra flotante + biblioteca con **17 kits**, **11 categorías** y muros automáticos con esquinas/cruces), `Luz y niebla` (**17 presets** + `Avanzado`), `Base del mapa` (`Ninguna`, `Roca`, `Roca + bandeja`, `Isla flotante`), `Importar…`. (`step_32_shot_1`, `step_34_shot_1`, `step_88_shot_2`)
 - **Personajes y fichas:** `Mis fichas`, `Biblioteca` (`Modelos 3D` y `Recortables`), `Importar`; modal `Nombra esta ficha` al añadir (`step_36_shot_1`).
 - **Reglas de mesa:** pestañas `Resumen`, `Dados`, `Tiradas`, `Fichas`, `Jugadores`; presets `Estándar`, `Reserva de dados`, `Mínima`; toggles de `Conteo de éxitos`, `Tiradas rápidas`, `Listas de tiradas`, `Puntos de golpe`, `Condiciones`, `Contadores`.
 - **Configuración:** 5 acordeones (`Idioma`, `Gráficos` [calidad, densidad bosque, techos, `Ctrl+Shift+P`], `Atajos de teclado`, `Sonido y voz`, `Acerca de`).
 
 ## 2. Auditoría de interacciones reproducibles (tablero 3D)
 
-1. **Terreno, grilla hex y presets de luz:** Cargar `S · 20 × 20 Bandit Camp` → cambiar grilla a `Hex` con `Seguir terreno` → los hexágonos se adaptan al relieve 3D; cambiar `Luz y niebla` a `Noche` → cambia iluminación/atmósfera al instante (`step_32_shot_7`, `step_80_shot_1`, `step_88_shot_2`).
+1. **Terreno, grilla hex y presets de luz:** Cargar `S · 20 × 20 Bandit Camp` → cambiar grilla a `Hex` con `Seguir terreno` → los hexágonos se adaptan al relieve 3D; cambiar `Luz y niebla` a `Noche` → cambia iluminación/atmósfera al instante (`step_41_shot_2`, `step_80_shot_1`, `step_88_shot_2`).
 2. **Cámara y métricas WebGL:** Órbita (arrastre izq.), pan (arrastre der.), zoom (rueda/`+`/`-`), `Restablecer vista`, `Ctrl+Shift+P` → muestra overlay en tiempo real (`65 FPS`, draw calls, triángulos, ping, DPR, GPU) (`step_82_shot_2`).
 3. **Tokens, menú contextual, PG, condiciones, escala y ocultación:**
    - Añadir `TestWizard` (`Elf Wizard (M)`) y `TestBandit` (`Bandit`) → habilita `Deshacer` y `Tiradas rápidas` (`step_41_shot_2`).
@@ -66,12 +66,12 @@
    - Cada forma fijada tiene icono `Unpin this drawing`; `Borrar dibujos` distingue `Borrar lo mío` / `Borrar todo` (con modal de confirmación).
 6. **Niebla de guerra:** activada sobre `Bandit Camp`, pincel `1/3/5 casillas`, `Revelar`/`Ocultar`, `Aspecto de la niebla`, `Ver como jugador` (`step_65_shot_3`, `step_73_shot_2`).
 7. **Dados 3D, Chat, Tiradas rápidas e Iniciativa:** tirar `d20` lanzó dado físico 3D y publicó `13` en chat (`step_53_shot_2`); tiradas rápidas de `Iniciativa` (`TestBandit 14`, `TestWizard 16`) poblaron y ordenaron `Listas de tiradas → Iniciativa` (`step_57_shot_1`).
-8. **Multiescena y exportación:** crear `Scenario 2` mostró banner amarillo `Viendo "Scenario 2" — los jugadores están en "Scenario 1"` con `Traer jugadores aquí` y `Volver a en vivo` (`step_86_shot_2`). `Guardar mesa` exportó `wioqja-ir-2026-12-13.qmtable.json` (15.538 bytes).
+8. **Multiescena y exportación:** crear `Scenario 2` mostró banner amarillo `Viendo "Scenario 2" — los jugadores están en "Scenario 1"` con `Traer jugadores aquí` y `Volver a en vivo` (`step_86_shot_2`). `Guardar mesa` descargó un archivo `<sala-prueba>-2026-12-13.qmtable.json` (15.538 bytes).
 9. **Recarga (`page.reload`):** persistieron terreno `Bandit Camp`, historial de chat e iniciativa; en la lectura DOM inmediata inicial antes de reconectar el estado de tokens marcó `false`, pero al conectar una 2.ª pestaña ambos tokens seguían presentes en la sala.
 
 ## 3. Comparativa DM vs Jugador (probado con 2 pestañas en vivo)
 
-| Elemento / capacidad | GM (`ResearchTest01`) | Jugador (`ResearchTest01P`) |
+| Elemento / capacidad | GM (`nick de prueba GM`) | Jugador (`nick de prueba Jugador`) |
 |---|---|---|
 | `Editor de mapas`, selector `Scenario` / `Traer jugadores aquí` | Visible | **Oculto** |
 | `Grilla`, candado edición de fichas ajenas, `Niebla de guerra` | Visible | **Oculto** |
@@ -83,29 +83,37 @@
 ## 4. Pruebas Responsive (4 viewports)
 
 - **Entrada (`app.quarkmat.com/`):** tarjeta centrada estable (`278 px` de input) sin desbordes en los 4 tamaños.
-- **Tablero 3D (`?room=WIOqJa-Ir`):**
+- **Tablero 3D (`?room=<id-sala>`):**
   - `1728×864`: barra superior en 1 fila (`30–32 px`), dial desplegado (`step_90_shot_1`).
   - `1280×800`: botones principales en 2 líneas (`46 px`), dial desplegado (`step_90_shot_2`).
   - `1024×768`: compresión horizontal (`Copiar enlace de sala` `78 px` alto), docks inferiores estables (`step_90_shot_3`).
   - `850×700`: botones superiores colapsan a **solo-icono** (`36×28–32 px`), texto de marca oculto y dial de cámara colapsado a botón `40×40` (`step_90_shot_4`).
 
-## 5. YouTube oficial (`@QuarkMat`) y clasificación de evidencias
+## 5. YouTube oficial (`@QuarkMat`) y clasificación estricta (ejecutadas vs solo UI observada)
 
 En `https://www.youtube.com/@QuarkMat` (`step_98_shot_2`) se verificaron 8 videos y 2 Shorts (#1–#4 en EN/ES sobre creación de mesa 3D en 60s, monstruos/sorpresas ocultas, iniciativa/dados/pings/hechizos y terreno con IA).
 
-| Función | Clasificación | Evidencia / explicación | Estado en Tablero D&D |
-|---|---|---|---|
-| Entrada por nick sin cuenta + rol jugador por URL | CONFIRMADA_DIRECTAMENTE | `app.quarkmat.com` → `?room=WIOqJa-Ir` | Parcial (`?room=` + invitado en CAM-001; falta flujo nick rápido sin modal pesado) |
-| Tablero 3D WebGL, cámara orbital, `Restablecer vista` y overlay FPS | CONFIRMADA_DIRECTAMENTE | `step_82_shot_2` | Implementado básico (B3D-001); sin dial táctil ni overlay FPS |
-| Terrenos 3D preajustados (25), esculpir suelo/agua, base y objetos (17 kits) | CONFIRMADA_DIRECTAMENTE | `step_32_shot_1`, `step_32_shot_7`, `step_34_shot_1` | No existe (Etapas 4/6) |
-| Terreno 3D generado por IA (prompt) | OBSERVADA_PARCIALMENTE (UI visible, sin ejecutar) / ANUNCIADA (YouTube #4) | `step_32_shot_2`, `step_98_shot_2` | No existe — **no conviene por ahora** (coste/dependencia externa) |
-| Cuadrícula cuadrada y hexagonal siguiendo relieve 3D | CONFIRMADA_DIRECTAMENTE | `step_80_shot_1` | Cuadrada parcial en 3D (B3D-002); hex no existe (B2D-004) |
-| Medición simultánea (`pies`/`m`/`cas`) y AoE 3D (`Línea`, `Círculo`, `Cono`, `Cuadrado`) con pin | CONFIRMADA_DIRECTAMENTE | `step_63_shot_1..4` | Parcial en 2D; **no existe en 3D** (B3D-003) |
-| Tokens 3D/recortables, PG, condiciones, tamaño/escala, rotación `Q/E`, ocultación a jugadores | CONFIRMADA_DIRECTAMENTE | `step_41_shot_2`, `step_45_shot_4`, `step_49_shot_1..2`, `step_92_shot_2` | Existe/parcial (TOK-001..004; falta ocultación filtrada en servidor S2) |
-| Multiselección de tokens (`Shift+Click`) | CONFIRMADA_DIRECTAMENTE (no soportada) | Deseleccionó la ficha actual | Existe en 2D (MOV-002); falta en 3D |
-| Niebla de guerra 3D en tiempo real, pincel 1/3/5 y `Ver como jugador` | CONFIRMADA_DIRECTAMENTE | `step_65_shot_3`, `step_73_shot_2` | Experimental en 3D (B3D-004) |
-| Dados físicos 3D, tiradas rápidas 1-clic, listas de iniciativa (`Pedir tirada`) | CONFIRMADA_DIRECTAMENTE | `step_53_shot_2`, `step_57_shot_1` | Dados/chat existen (DAD-001); sin física 3D ni `Pedir tirada` grupal (INI-002) |
-| Multiescena + `Traer jugadores aquí` + failover automático de GM | CONFIRMADA_DIRECTAMENTE | `step_86_shot_2`, `step_96_shot_1` | Parcial (`focus_camera` B2D-007; sin failover de GM) |
-| Exportación/importación de mesa `.qmtable.json` | CONFIRMADA_DIRECTAMENTE | `wioqja-ir-2026-12-13.qmtable.json` | Parcial (escenas en SQLite; sin exportador completo de mesa) |
-| Formato interno de importación de modelos propios (`Importar`) | OBSERVADA_PARCIALMENTE (pestaña + mención `.glb` en tapete) | `step_36_shot_1` | No existe (B3D-005) |
-| Música, loops de ambiente y chat de voz integrado | CONFIRMADA_DIRECTAMENTE (UI) | Observado en UI (`Music` 18 pistas, `Voz`) | Jukebox/SFX parcial (SYN-003); sin chat de voz |
+### A. Funciones ejecutadas y verificadas en vivo (`CONFIRMADA_DIRECTAMENTE`)
+| Función | Evidencia | Estado en Tablero D&D |
+|---|---|---|
+| Entrada por nick sin cuenta + rol jugador por URL | `?room=<id-sala>`, `step_92_shot_2` | Parcial (`?room=` + invitado en CAM-001; falta flujo nick rápido sin modal pesado) |
+| Tablero 3D WebGL, cámara orbital, `Restablecer vista` y overlay FPS (`Ctrl+Shift+P`) | `step_82_shot_2` | Implementado básico (B3D-001); sin dial táctil ni overlay FPS |
+| Carga de terrenos 3D preajustados (`Bandit Camp`) y presets de luz (`Día`/`Noche`) | `step_41_shot_2`, `step_88_shot_2` | No existe en 3D (Etapas 4/6) |
+| Cuadrícula cuadrada y hexagonal siguiendo relieve 3D | `step_80_shot_1` | Cuadrada parcial en 3D (B3D-002); hex no existe (B2D-004) |
+| Medición simultánea (`pies`/`m`/`cas`) y AoE 3D (`Línea`, `Círculo`, `Cono`, `Cuadrado`) con pin | `step_63_shot_1..4` | Parcial en 2D; **no existe en 3D** (B3D-003) |
+| Tokens 3D, PG, condiciones, tamaño/escala, rotación `Q/E`, ping `Alt+Click` y ocultación a jugadores | `step_41_shot_2`, `step_45_shot_4..5`, `step_49_shot_1..2`, `step_92_shot_2` | Existe/parcial (TOK-001..004; filtrado servidor pendiente en **Hito S2**) |
+| Multiselección de tokens (`Shift+Click` no soportada) | Probado en vivo (deseleccionó la ficha activa) | Existe en 2D (MOV-002); falta en 3D |
+| Niebla de guerra 3D en tiempo real, pincel 1/3/5 y `Ver como jugador` | `step_65_shot_3`, `step_73_shot_2` | Experimental en 3D (B3D-004); filtrado servidor en **Hito S2** |
+| Dados físicos 3D, chat en tiempo real, `Tiradas rápidas` 1-clic, lista `Iniciativa` | `step_53_shot_2`, `step_57_shot_1` | Dados/chat existen (DAD-001); sin física 3D |
+| Multiescena (`Scenario 2`) + `Traer jugadores aquí` + failover automático de GM | `step_86_shot_2`, `step_96_shot_1` | Parcial (`focus_camera` B2D-007; sin failover de GM) |
+| Exportación de mesa a JSON (`.qmtable.json`) | Archivo exportado en sesión (15.538 bytes) | Parcial (escenas en SQLite; sin exportador completo de mesa) |
+
+### B. Elementos cuya interfaz fue observada pero **NO** ejecutada (`OBSERVADA_PARCIALMENTE`)
+| Elemento | Qué se observó / qué faltó ejecutar | Estado en Tablero D&D |
+|---|---|---|
+| `Generar con IA` (terreno por prompt) | Formulario y 5 chips visibles sin paywall previo (`step_32_shot_1`); **no ejecutado** para evitar consumo externo (también `ANUNCIADA` en YouTube #4) | No existe — **no conviene implementarla** ahora (coste/dependencia externa) |
+| `Esculpir terreno` (suelo/agua) y colocación de `Objetos y construcción` (17 kits) | Menús, botones y modal de biblioteca abiertos (`step_34_shot_1`); **no se esculpió ni construyó un mapa manualmente** | No existe (Etapas 4/6) |
+| `Importar` modelos/tapetes propios y `Cargar mesa…` | Pestaña/botón visibles (mención `.glb` en tapete); **no se subió archivo ni se importó `.qmtable.json`** | No existe cargador GLB/GLTF (B3D-005) |
+| `Pedir tirada` (botón) y `Secreta` en dados/tiradas rápidas | Controles observados en `Listas de tiradas` y `Dados` (`step_22_shot_1`, `step_22_shot_4`); la iniciativa se probó desde `Tiradas rápidas` del GM, no respondiendo como jugador a `Pedir tirada` | `Pedir tirada` parcial (INI-002); `/gmroll` implementado en `main` (`S1-D`) |
+| `Música y ambiente` (18 pistas, fuente externa Beta) y `Voz` (micrófono/voz de personaje) | Paneles y listas desplegados; **no se reprodujo audio ni se abrió sesión de voz** | Jukebox/SFX parcial (SYN-003); sin chat de voz |
+| `Reglas de mesa` (presets/toggles) y `Grabar clip` | Modal/opción visibles; **no se alteraron presets en partida ni se grabó clip** | No existe preset de reglas de mesa |
