@@ -1,142 +1,119 @@
 # Especificación Maestra de Referencia — Fase 1
 
-> Fecha: 2026-12-11. Base: `origin/main` @ `4f2c1d1`. Documentos fuente: [Nivel20](./REVERSE_ENGINEERING_NIVEL20.md) · [Roll20](./REVERSE_ENGINEERING_ROLL20.md) · [QuarkMat](./REVERSE_ENGINEERING_QUARKMAT.md) · [Crosshead/Nimblehold](./REVERSE_ENGINEERING_CROSSHEAD.md) · [Dungeondraft](./REVERSE_ENGINEERING_DUNGEONDRAFT.md) · [Índice de evidencias](./EVIDENCE_INDEX.md).
-> Comparado contra `docs/MASTER_FEATURE_CATALOG.md` y `docs/PHASE_ROADMAP.md` (sin modificarlos). El estado "en Tablero D&D" proviene del catálogo, **no se re-auditó el código** en esta fase; hay que validarlo antes de planificar.
+> Fecha: 2026-12-13. Base: `origin/main` @ `4f2c1d1`. Documentos fuente: [Nivel20](./REVERSE_ENGINEERING_NIVEL20.md) · [Roll20](./REVERSE_ENGINEERING_ROLL20.md) · [QuarkMat](./REVERSE_ENGINEERING_QUARKMAT.md) · [Crosshead/Nimblehold](./REVERSE_ENGINEERING_CROSSHEAD.md) · [Dungeondraft](./REVERSE_ENGINEERING_DUNGEONDRAFT.md) · [Índice de evidencias](./EVIDENCE_INDEX.md).
+> Comparado contra `docs/MASTER_FEATURE_CATALOG.md` y `docs/PHASE_ROADMAP.md` (sin modificarlos). El estado "en Tablero D&D" proviene del catálogo, **no se re-auditó el código** en esta fase.
 
-## 0. Nivel real de evidencia (advertencia clave)
+## 0. Techo real de evidencia tras la exploración completa
 
 | Plataforma | Acceso logrado | Techo de evidencia |
 |---|---|---|
-| Nivel20 | Sitio/compendio/ficha/campaña/sala de registro con sesión propia del usuario | Directa para UI web; **tablero en vivo no probado** |
-| Roll20 | Solo sitio público y herramientas públicas; **VTT bloqueado por Cloudflare** | Documentación oficial |
-| QuarkMat | **Ninguno** (cuota del subagente agotada) | Solo fuentes secundarias → ANUNCIADA/NO_VERIFICADA |
-| Nimblehold | Sitio público; software tras Patreon | Documental/anunciada |
-| Dungeondraft | Sitio + docs oficiales; no se instaló | Documentación oficial |
-
-**Ninguna función de tablero (2D/3D) fue probada en vivo en ninguna plataforma.** Esta fase no basta para fijar criterios de aceptación de interacción fina (atajos, latencia, gestos). Ver §11.
+| **Nivel20** | Sitio, compendio, ficha, campañas, `tracking_log` **y Tablero Virtual en vivo (`/tabletop/VBDOSKQ8`)** con sesión propia (`LeandroNA`) | **Directa en UI web y en VTT 3D/2D en vivo** (galerías 3D tras Oro; vista jugador/iniciativa en campaña VTT no probadas) |
+| **QuarkMat** | Landing, entrada por nick sin cuenta (`ResearchTest01`), **sala 3D propia en vivo (`?room=WIOqJa-Ir`)**, 2.ª pestaña como Jugador y YouTube `@QuarkMat` | **Directa en tablero 3D en vivo y comparativa GM vs Jugador** (Generar con IA no ejecutado para evitar consumo externo) |
+| **Roll20** | Sitio público, `dice-roller`, `token-maker` y `help.roll20.net`; **VTT bloqueado por Cloudflare (403)** | Directa en herramientas públicas; **documental** en VTT |
+| **Crosshead / Nimblehold** | Sitio público, packs Dungeondraft y devlogs; software Nimblehold tras Patreon ($20/mes) | Directa en web; **documental/anunciada** en Nimblehold |
+| **Dungeondraft** | Sitio público, Modding API, Wiki y esquema `.dd2vtt` | **Documentación oficial** (editor de escritorio no instalado) |
 
 ## 1. Comparativa funcional
 
-Leyenda: D = CONFIRMADA_DIRECTAMENTE, Doc = CONFIRMADA_DOCUMENTACIÓN, An = ANUNCIADA, P = OBSERVADA_PARCIALMENTE, — = sin evidencia.
+Leyenda: **D** = CONFIRMADA_DIRECTAMENTE, **Doc** = CONFIRMADA_DOCUMENTACIÓN, **P** = OBSERVADA_PARCIALMENTE, **An** = ANUNCIADA, **In** = INACCESIBLE, **—** = sin evidencia o ausente.
 
 | Capacidad | Nivel20 | Roll20 | QuarkMat | Nimblehold | Dungeondraft | Tablero D&D (catálogo) |
 |---|---|---|---|---|---|---|
-| Tablero 2D | An | Doc | — | — | — | Implementado (B2D) |
-| Tablero 3D | An (miniaturas 3D) | — | An | — | — | Experimental |
-| Cuadrícula hex | — | Doc | An | — | — | Pendiente |
+| Tablero 2D | D (vista cenital 2D) | Doc | D (tapete combate) | — | — | Implementado (B2D) |
+| Tablero 3D | D (WebGL + calidades) | — | D (WebGL + terreno 3D) | — | — | Experimental (B3D) |
+| Cuadrícula cuadrada / hex | Cuadrada D | Doc (Square + Hex) | **D (Square + Hex + seguir relieve)** | — | — | Cuadrada impl.; **Hex pendiente** |
 | Reglas diagonales | — | Doc | — | — | — | Implementado (MED-002) |
-| Capas | An | Doc | — | — | Doc | Parcial |
-| Niebla de guerra | An (por equipos) | Doc | An | — | — | Parcial |
-| Iluminación dinámica | — | Doc (pago) | An | An | Doc | Parcial |
-| Bright/dim, visión nocturna | — | Doc | — | — | — | Pendiente |
-| Barreras unidireccionales/cerraduras | — | Doc | — | — | — | Pendiente |
-| Medición / plantillas AoE | — | — | An | — | Doc (medición) | Parcial |
-| Tokens (barras, marcadores, auras) | An | Doc | An | — | — | Parcial |
-| Fichas | D (UI) | Doc | — | — | — | Implementado |
-| Creación asistida de PJ | P | Doc | — | — | — | Implementado |
-| Compendio / bestiario | D | Doc | — | — | — | Parcial |
-| Iniciativa / turnos | D (UI) | Doc | An | — | — | Parcial |
-| Daño/curación aplicado desde tarjeta de chat | D (UI) | — | — | — | — | Parcial (manual) |
-| Chat: susurros y tiradas secretas | An | Doc | An | — | — | Parcial |
-| Macros / token actions | An | Doc | — | — | — | Parcial |
-| Dibujo | — | Doc | — | — | — | Parcial |
-| Biblioteca de recursos | — | Doc | An | An | Doc | Parcial |
-| Editor de mapas | — | (vía Dungeon Scrawl) | — | An | Doc | Pendiente |
-| Exportar `.dd2vtt` / UVTT | — | Doc (import) | — | — | Doc | Importa; no exporta |
-| Mapas animados | — | — | — | An | — | Pendiente |
+| Capas | D (7: `Tejados..Oculta`) | Doc (5 capas) | — (por terreno/objetos) | — | Doc (niveles/capas) | Parcial (7 capas, CAP-001) |
+| Niebla de guerra | D (equipos + exploradas) | Doc (Hide/Reveal gratis) | D (pincel 1/3/5 + ver como jugador) | — | — | Parcial (FOG-001) |
+| Iluminación dinámica | D (emisión en token + sombras) | Doc (Plus/Pro: bright/dim) | D (17 presets luz/atmósfera) | An (interior + sombras) | Doc (`Light2D` + LOS) | Parcial (ILU-001) |
+| Paredes / barreras / cerraduras | D (`Editar muros`) | Doc (One-Way, Secret, Locked) | D (muros con kits en editor) | An | Doc (`Wall`, `Portal`) | Parcial (sin one-way ni lock) |
+| Medición / plantillas AoE | D (Medir, AoE círculo, Señalar) | Doc (medición) | **D (Línea/Círculo/Cono/Cuadrado con pin y ft/m/cas)** | — | Doc (medición) | Parcial en 2D; **no en 3D** |
+| Tokens (PG, estados, tamaño, ocultar) | D (tamaño, capa, ocultar, peana, orientación 2D) | Doc (3–4 barras, 40+ markers, auras) | D (PG, condiciones, tamaño/escala, rotar Q/E, oculto invisible al jugador) | — | — | Parcial (TOK-001..004) |
+| Multiselección de tokens | — | Doc | D (no soportada con Shift+Click) | — | Doc (`SelectTool`) | Parcial en 2D (MOV-002) |
+| Fichas y creación de PJ | D (ficha) / P (setup) | Doc | — (solo PG/condiciones/tiradas) | — | — | Implementado (PER-001/002) |
+| Compendio / bestiario | D | Doc | — | — | — | Parcial (CMP-001, BES-001) |
+| Iniciativa / turnos | D (`tracking_log` + timer) | Doc (Turn Tracker) | **D (Listas `Iniciativa` + `Pedir tirada`)** | — | — | Parcial (INI-001/002) |
+| Daño/curación desde tarjeta de chat | D (`tracking_log`) | — | — | — | — | Parcial (EFE-003 manual) |
+| Chat: susurros y tiradas secretas | D (visibilidad 4 modos) | Doc (`/w`, `/gmroll`, `/sr`, `/ssr`) | D (`Secreta` en dados y tiradas rápidas) | — | — | Parcial (sin `/w`; S1-D `/gmroll`) |
+| Macros / tiradas rápidas | D (`Acciones` en ficha) | Doc (`%{}`/`@{}`, barra) | D (`Tiradas rápidas` 1-clic por ficha) | — | — | Parcial (DAD-002) |
+| Dibujo libre en mapa | D (ausente en VTT) | Doc (Freehand, formas, texto) | D (`Lápiz` + formas 3D + limpiar) | — | — | Parcial (DIB-001; DIB-002 pend.) |
+| Biblioteca de recursos / galerías 3D | D (48+78 tras **Oro**) | Doc (Art Library) | D (biblioteca minis + 17 kits objetos) | An (1350 modulares) | Doc (`.dungeondraft_pack`) | **Implementado gratis** (48+78) |
+| Editor de mapas / terreno | — | (vía Dungeon Scrawl) | D (esculpir suelo/agua, presets, IA UI) | An (laderas, ríos, edificios) | Doc (tiling, cuevas, dispersión) | Pendiente (Etapa 4) |
+| Exportar / importar | D (PDF ficha, escenas) | Doc (importa UVTT) | D (exporta/importa `.qmtable.json`) | An (mapas animados) | Doc (PNG/`.dd2vtt`) | Importa `.dd2vtt`; no exporta |
 
-## 2. Comparativa visual
+## 2. Comparativa visual (tableros reales observados en vivo)
 
-| Aspecto | Nivel20 | Roll20 | QuarkMat | Crosshead |
-|---|---|---|---|---|
-| Layout | Web tradicional 2 columnas; sala = 2 paneles a pantalla completa (personajes | chat/dados) | VTT: barra de capas izq., Journal/Chat/Library der., toolbar (según gráfico y docs) | Sin evidencia | Sitio de marketing |
-| Responsive | No colapsa hasta 850 px | Web: hamburguesa ≤1024 | Sin evidencia | Header rompe en 1280/1024 |
-| Publicidad | Sí (AdSense, interstitial) | No en sitio público | Sin evidencia | No |
-| Tema | Oscuro | Oscuro | Sin evidencia | Oscuro/artístico |
-
-Comparativa visual del tablero real: **NO_VERIFICADA** (ninguno observado en vivo).
-
-## 3. Inventario de herramientas
-Ver las tablas de cada informe. Resumen de familias: navegación y cámara; cuadrícula; capas; tokens; medición/AoE; dibujo; iluminación/visión/niebla; paredes/puertas/ventanas/barreras; chat/dados/macros; fichas/combate/iniciativa; biblioteca; gestión de páginas; edición de mapas (terreno, agua, caminos, edificios, objetos, prefabs, export).
-
-## 4. Diferencias DM vs jugador (solo documentadas; no observadas en vivo)
-
-| Función | DM | Jugador | Fuente |
+| Aspecto | Nivel20 VTT (`VBDOSKQ8`) | QuarkMat (`?room=WIOqJa-Ir`) | Roll20 (gráfico/docs) |
 |---|---|---|---|
-| Capa GM / notas | Ve y edita | No ve | Roll20 Doc |
-| Turn Tracker | Abre y ordena | Lo ve | Roll20 Doc |
-| Mover grupo / dividir (Party Toolbox) | Sí | No | Roll20 Doc |
-| Puertas secretas/bloqueadas | Configura | Las ve cuando se descubren | Roll20 Doc |
-| Tiradas secretas | Recibe | Emite `/sr`, `/gmroll` | Roll20 Doc |
-| Invitar, equipos, combate | Sí | Limitado | Nivel20 (UI vista como propietario) |
-| Niebla por equipos | Configura | Ve su equipo | Nivel20 An |
+| Estructura | Barra superior densa (9 bloques + submenús) + barra ayuda contextual + panel lateral derecho colapsable (`Chat y dados` / `Ajustes`) + panel selección arriba izq. | Canvas 3D limpio a pantalla completa: barra superior compacta + 2 docks inferiores (izq. 4 botones, centro 4 botones) + dial de cámara abajo der. + drawers derechos al abrir editor/fichas | Barra izq. de herramientas/capas + panel derecho fijo (Chat/Library/Journal) |
+| Responsive ≤1024 / 850 px | A 1024/850 colapsa menú en `... Más`; con chat abierto (~570 px en 850×700) deja lienzo estrecho | A 850×700 colapsa barra superior a **solo-icono** (36 px) y repliega el dial de cámara a botón 40×40 | Web pública colapsa a hamburguesa ≤1024; VTT inaccesible |
+| Tema y fricción | Claro/Oscuro; galerías 3D bajo muro `Oro`; publicidad en web/lobby | Oscuro; sin cuenta ni anuncios ni paywall en flujo base; failover automático si cae el GM | Oscuro; funciones de luz/capas tras suscripción |
 
-## 5. Flujos de interacción clave
-1. **Tirada → daño** (Nivel20): tarjeta de tirada con botón "Aplicar X como daño/curación" sobre objetivo seleccionado. Hoy: manual.
-2. **Ficha → acción rápida** (Nivel20/Roll20): clic en ataque en ficha/barra lanza tirada con modificadores.
-3. **Party Toolbox** (Roll20): mover o dividir el grupo entre páginas.
-4. **Suelo → muros → luz automáticos** (Dungeondraft): trazar forma genera suelo con tiling, muros y oclusores.
-5. **Exportar `.dd2vtt`** (Dungeondraft): imagen + LOS + portales + luces en un JSON.
+## 3. Inventario de herramientas (consolidado)
+Cámara/zoom (dial táctil + WASD/QE + `Restablecer vista` + `Vista 3D`), cuadrícula (cuadrada/hex + `Seguir terreno`), capas (`Tejados..Oculta`), tokens (PG, condiciones, tamaño/escala, rotación, orientación 2D, ocultar, duplicar, bloquear), medición multi-unidad (`ft/m/cas`), AoE fijables, dibujo 3D (`Lápiz`), pings (`Alt+Click`, `Señalar`), niebla (`Ver como jugador`, pinceles 1/3/5, zonas exploradas, muros), iluminación/ambiente (presets, lluvia/nieve/viento/relámpagos, calidad FPS), chat/dados 3D/secretos/iniciativa (`Pedir tirada`), audio/voz, multiescena (`Traer jugadores aquí`, `Zona de reaparición`) y editor de terreno/objetos/edificios/exportación.
 
-## 6. Funciones diferenciales
-- Nivel20: combate + chat/dados en una vista; aplicar daño desde el chat; modelo gratuito.
-- Roll20: ecosistema de macros/`%{}`; barreras one-way; Foreground/techos ocultables.
-- QuarkMat (anunciado): sin cuenta para jugadores; terreno por IA; 3D en navegador.
-- Nimblehold (anunciado): cascadas/puentes automáticos; recolor modular; sombras por altura.
-- Dungeondraft: tiling inteligente, dispersión procedural, formato abierto.
+## 4. Diferencias DM vs Jugador (observadas en vivo en QuarkMat y documentadas en Roll20/Nivel20)
 
-## 7. Ventajas y desventajas (observadas o documentadas)
-- Nivel20: + gratis, flujo combate-chat; − anuncios, 404 de rutas, parciales sin estilo, no colapsa.
-- Roll20: + madurez, docs; − iluminación y foreground de pago, VTT tras Cloudflare/cuenta.
-- QuarkMat: + sin instalación (anunciado); − sin evidencia propia.
-- Nimblehold: + visión integrada; − beta privada, sin demo, sin multinivel/techos aún.
-- Dungeondraft: + estable y abierto; − pago, escritorio, sin montañas dedicadas.
+| Función | DM / GM | Jugador | Evidencia |
+|---|---|---|---|
+| Editor de mapas, grilla, niebla de guerra, multiescena (`Traer jugadores aquí`), reglas de mesa y exportar mesa | Sí | **Oculto en UI** | QuarkMat `D` (`step_92_shot_2`, `step_94_shot_1`) |
+| Tokens marcados `Oculta a los jugadores` / capa GM | Semitransparente / visible | **Invisible en escena y DOM** | QuarkMat `D` (`step_49_shot_2`, `step_92_shot_2`) + Roll20 `Doc` |
+| Bloqueo de cámara y límite de tokens por jugador | Configura | Sujeto a límite | Nivel20 `D` + QuarkMat `D` |
+| Party Toolbox / Failover de GM | Mueve/divide grupo | Asume GM si el GM se desconecta (QuarkMat) | Roll20 `Doc` + QuarkMat `D` (`step_96_shot_1`) |
+| Tiradas secretas y visibilidad en chat | Recibe secretos | Emite `Secreta` / `/gmroll` | QuarkMat `D` + Nivel20 `D` + Roll20 `Doc` |
 
-## 8. Oportunidades para Tablero D&D (priorizadas)
+## 5. Flujos de interacción y funciones diferenciales
 
-Decisión de estado: **Existe / Parcial / No existe / Mejorar / No conviene / Decisión de diseño**.
+1. **Entrada sin fricción (QuarkMat):** landing → nick → sala efímera por enlace → el jugador entra con un clic como `Jugador` sin registro.
+2. **Tirada → aplicar daño/curación (Nivel20 `tracking_log`):** botón directo en tarjeta de tirada del chat.
+3. **Medición / AoE en 3D con pin y multi-unidad (QuarkMat):** muestra `ft / m / casillas` a la vez y permite fijar/desfijar por autor.
+4. **Iniciativa por `Pedir tirada` + `Tiradas rápidas` 1-clic (QuarkMat):** el GM solicita tirada y cada ficha tiene su botón rápido de un clic; los resultados ordenan la lista automáticamente.
+5. **Colapsado inteligente de UI en 850×700 (QuarkMat vs Nivel20):** QuarkMat colapsa la barra superior a iconos y oculta el dial de cámara al abrir drawers, evitando dejar sin espacio al tablero (a diferencia de Nivel20 donde el chat de ~570 px comprime el canvas en 850×700).
+6. **Diferenciales adicionales:** `Opciones avanzadas` de FPS/calidad (Nivel20), macro-lenguaje `%{}`/`@{}` y barreras one-way (Roll20), suelo→muros→luz + `.dd2vtt` (Dungeondraft).
+
+## 6. Ventajas y desventajas observadas
+
+- **Nivel20:** + VTT gratuito muy completo (capas, niebla, zonas de reaparición, presets de calidad/FPS, ficha 5e profunda y `tracking_log`); − galerías 3D bloqueadas en Oro, sin dibujo libre en VTT, sin botón de borrar sala, anuncios intrusivos, chat ancho en 850 px.
+- **QuarkMat:** + mejor experiencia 3D inmediata sin cuenta ni paywall, dial de cámara, AoE 3D con multi-unidad, `Pedir tirada`, `Ver como jugador`, exportación `.qmtable.json` y failover de GM; − sin hojas completas 5e, sin multiselección `Shift+Click` de tokens, niebla requiere cargar mapa antes.
+- **Roll20:** + madurez de macros, iluminación bright/dim, barreras one-way y Party Toolbox; − VTT bloqueado tras login/Cloudflare y capacidades clave de pago.
+- **Nimblehold / Dungeondraft:** + flujo rápido suelo→muros→luz, tiling inteligente, dispersión, `.dd2vtt`; − escritorio/pago/beta privada sin demo web.
+
+## 7. Oportunidades priorizadas para Tablero D&D
+
+Veredictos: **Ya existe / Existe parcialmente / No existe / Existe pero necesita mejoras / No conviene implementarla / Requiere decisión de diseño**.
 
 | # | Oportunidad | Estado actual (catálogo) | Veredicto | Complejidad | Dependencias | Prioridad |
 |---|---|---|---|---|---|---|
-| 1 | Aplicar daño/curación desde tarjeta de tirada (individual y lote) | Parcial (EFE-003) | Mejorar | M | S1 (autoridad), Etapa 2A | **Alta** |
-| 2 | Barreras unidireccionales y puertas bloqueadas/secretas | Parcial (PAR-002/003) | No existe (one-way, lock) | M | S1/S2 | Alta |
-| 3 | Luz brillante/tenue + visión nocturna | Pendiente (ILU-002, VIS-002) | No existe | M-A | PAR-001, S2 | Alta |
-| 4 | Cuadrícula hex | Pendiente (B2D-004) | No existe; **decisión de diseño** (afecta medición/AoE) | A | geometry.ts | Media |
-| 5 | Exportar `.dd2vtt` | Parcial (MAP-003) | No existe | B-M | PAR-001, ILU-001 | Media |
-| 6 | Susurros `/w` y tiradas `/sr` `/ssr` | Parcial (CHT-002) | Mejorar | B | S1-D (hecho) | Alta |
-| 7 | Macros sincronizados con `%{}`/`@{}` | Parcial (DAD-002) | **Decisión de diseño** (lenguaje propio mínimo vs. compatibilidad) | A | CHT-001 | Media |
-| 8 | Party Toolbox (mover/dividir grupo) | No existe | No existe | M | CAP-002 | Media |
-| 9 | Editor: suelo+muros+luz automáticos, tiling, dispersión | Pendiente (EDI-001, MAP) | No existe | A | Etapa 4 | Media |
-| 10 | Prefabs, copiar/pegar, undo/redo | Pendiente (MAP-004/005/006) | No existe | M | editor | Media |
-| 11 | Terreno/agua/caminos con elevación (Nimblehold) | Pendiente | No existe; Nimblehold no verificado | MA | Etapa 4/6 | Baja |
-| 12 | Terreno 3D por IA (QuarkMat) | No existe | **No conviene por ahora** (coste, privacidad, dependencia externa) | MA | — | Descartada hasta decisión |
-| 13 | Mapas animados | Pendiente (AMB-003) | Decisión de diseño (assets individuales vs. video) | M | S3 | Baja |
-| 14 | Temporizador de turno | No existe | No existe (poco evidenciado) | B | INI-001 | Baja |
-| 15 | Jugadores sin cuenta por enlace | Parcial | Ya existe parcialmente | — | CAM-001 | — |
+| 1 | Aplicar daño/curación desde tarjeta de tirada | Parcial (EFE-003) | Existe pero necesita mejoras | M | S1, Etapa 2A | **Alta** |
+| 2 | Barreras unidireccionales y puertas bloqueadas/secretas | Parcial (PAR-002/003) | No existe (one-way, lock) | M | S1/S2 | **Alta** |
+| 3 | Luz brillante/tenue + visión nocturna | Pendiente (ILU-002, VIS-002) | No existe | M-A | PAR-001, S2 | **Alta** |
+| 4 | Paridad 3D de regla multi-unidad, AoE fijables, dibujo y pings (`Alt+Click`) | Pendiente en 3D (B3D-003) | No existe en 3D | M-A | B3D-001, MED-001..003 | **Alta** |
+| 5 | Solicitud grupal `Pedir tirada` / iniciativa y failover/control de sesión | Parcial (INI-002) | Existe parcialmente | B-M | INI-001, S1 | **Alta** |
+| 6 | Susurros `/w` y tiradas secretas `/sr` `/ssr` | Parcial (CHT-002) | Existe pero necesita mejoras | B | S1-D (hecho) | **Alta** |
+| 7 | Ocultación autoritativa en servidor + previsualización `Ver como jugador` | Parcial (ADM-001, FOG-002) | Existe pero necesita mejoras | M | **Hito S2** | **Alta** |
+| 8 | Exportar `.dd2vtt` y exportar/importar mesa completa (`.json`) | Parcial (MAP-003) | No existe (export) | B-M | PAR-001, ILU-001 | Media |
+| 9 | Controles de rendimiento/FPS (30/60/100/MAX, calidad 2D/3D) + colapso solo-icono en ≤850 px | Parcial (UX-001) | Existe pero necesita mejoras | B | B3D-001, UX-001 | Media |
+| 10 | Cuadrícula hex (incl. 3D) | Pendiente (B2D-004) | **Requiere decisión de diseño** | A | `geometry.ts` | Media |
+| 11 | Macros sincronizados (`%{}`/`@{}`) / Tiradas rápidas 1-clic | Parcial (DAD-002) | **Requiere decisión de diseño** | A | CHT-001 | Media |
+| 12 | Party Toolbox (mover/dividir grupo entre escenas) | No existe | No existe | M | CAP-002 | Media |
+| 13 | Editor de mapas: suelo+muros+luz, tiling, dispersión, prefabs, undo/redo | Pendiente (Etapa 4) | No existe | A | S1, S3 | Media |
+| 14 | Terreno/agua/caminos con elevación (Nimblehold/QuarkMat) | Pendiente (Etapa 6) | No existe | MA | Etapas 4/6 | Baja |
+| 15 | Mapas animados | Pendiente (AMB-003) | **Requiere decisión de diseño** | M | S3 | Baja |
+| 16 | Terreno 3D generado por IA (QuarkMat) | No existe | **No conviene implementarla** ahora (coste, privacidad, dependencia externa) | MA | — | Descartada |
+| 17 | Galerías 3D gratis (48+78 modelos propios) y dibujo 2D | Implementado (GAL-002, DIB-001) | **Ya existe en Tablero D&D** (ventaja competitiva vs Nivel20 Oro) | — | — | Mantener |
 
 Complejidad: B baja, M media, A alta, MA muy alta (estimaciones preliminares, sin spike).
 
-## 9. Requisitos técnicos sugeridos (a validar)
-- **Daño desde chat**: mensaje `dice_rolled` con `intent` estructurado; endpoint WS `apply_damage {roll_id, target_ids[], mode}` validado en servidor con snapshot para revertir; autorización DM/propietario.
-- **Barreras**: ampliar `Wall.kind` con `one_way{side}`; puertas con `locked`/`secret`; servidor valida colisión (decisión pendiente: bloquear y revertir por defecto).
-- **Luz**: `bright_ft`/`dim_ft` por fuente; `darkvision_ft` en ficha; cálculo reutilizando `computeVisibilityPolygon`.
-- **Hex**: módulo puro `geometry.ts` con coordenadas axiales + tests; medición/AoE/snap parametrizados por tipo de cuadrícula.
-- **Exportador `.dd2vtt`**: serializar con el esquema documentado (imagen, resolución, LOS, portales, luces); prueba de ida y vuelta con el importador existente.
-- **Editor**: workspace separado, modelo JSON con capas, historial de comandos (≥50 pasos), guardado autorizado tras S1/S3.
+## 8. Requisitos técnicos sugeridos y criterios de aceptación
 
-## 10. Criterios de aceptación (propuestos)
-1. Daño desde tarjeta: el servidor aplica PG con temp HP y resistencias; el DM revierte el lote; sin RNG en cliente.
-2. One-way: un token no cruza de lado bloqueado; la visión pasa solo en el sentido permitido; test de integración WS.
-3. Bright/dim: un jugador con darkvision 60 ve en gris a ≤60 ft sin luz.
-4. Hex: regla, plantillas y snap coinciden con pruebas unitarias para ambos modos.
-5. `.dd2vtt`: exportar→importar conserva dimensiones, rejilla, paredes, puertas y luces.
-6. Responsive en 1728×864, 1280×800, 1024×768, 850×700, ambos temas.
-Prioridades y dependencias respetan los hitos S1/S2/S3 del roadmap vigente.
+- **Daño desde chat:** `dice_rolled` con `intent` estructurado + WS `apply_damage {roll_id, target_ids[], mode}` en servidor con snapshot reversible y autorización DM/propietario. *Aceptación:* deduce temp HP + resistencias en servidor; el DM revierte el lote; 0 RNG en cliente.
+- **Paridad 3D (regla, AoE, ping, niebla):** raycast plano/relieve en `VttBoard3D.svelte` usando las mismas fórmulas que 2D (`geometry.ts` / `aoe.ts`), con pines individuales y desbloqueo de botones en tablero vacío o mensaje claro. *Aceptación:* medir y dibujar AoE en 3D devuelve exactos `ft/m/cas` y captura los mismos tokens que 2D.
+- **Calidad/FPS y responsive ≤850 px:** selector de calidad/FPS en Three.js + barra colapsable a solo-icono en `850×700` sin comprimir el lienzo bajo un chat ancho. *Aceptación:* `npm run check`, `npm run build`, pruebas en `1728×864`, `1280×800`, `1024×768` y `850×700` en temas claro y oscuro.
+- **Barreras, luz, hex y `.dd2vtt`:** `Wall.kind` con `one_way{side}`, puertas `locked`/`secret`, `bright_ft`/`dim_ft`/`darkvision_ft`, coordenadas axiales hex y serializador `.dd2vtt` con test de ida y vuelta frente al importador existente. Todas las mutaciones respetan los **Hitos S1, S2 y S3** del roadmap vigente.
 
-## 11. Limitaciones y segunda fase
-- Repetir QuarkMat con acceso directo (nick, sala propia, cámara, medición, AoE, dados, chat, DM vs jugador).
-- Nivel20: probar tablero en vivo en una campaña propia (tokens, niebla, miniaturas 3D, flujo de combate) y vista de jugador.
-- Roll20: si el usuario aporta cuenta gratuita, probar el VTT; de lo contrario, mantener documental.
-- Nimblehold: revisar videos de YouTube enlazados (visualización, no descarga); evaluar si el usuario es mecenas.
-- Dungeondraft: si el usuario lo posee, grabar flujos de edición reales.
-- Video: ninguno grabado; solo capturas.
+## 9. Tareas restantes para una Segunda Fase
+
+1. **Roll20 VTT en vivo:** solo si el usuario provee una cuenta gratuita para pasar la puerta de login/Cloudflare.
+2. **Nivel20 VTT en campaña vinculada + vista jugador:** probar tracker de iniciativa dentro del VTT y validar qué ve un segundo participante en `VBDOSKQ8` (u otra sala de prueba).
+3. **Nimblehold y Dungeondraft en vivo:** revisar videos de YouTube de Nimblehold o probar ejecutable si hay acceso Patreon; grabar flujos en Dungeondraft si el usuario posee licencia.
+4. **Grabación de videos:** capturar recorridos en video real si el entorno de pruebas habilita grabador (en Fase 1 solo hubo secuencias de capturas).

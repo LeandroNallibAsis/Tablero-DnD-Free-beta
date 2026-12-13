@@ -1,24 +1,28 @@
 # Índice de evidencias
 
-> Fecha de captura: 2026-12-11. Resolución por defecto: viewport 1280×800, salvo capturas de pruebas responsive (`*_shot_N` de los pasos de responsive: 1728×864, 1280×800, 1024×768, 850×700 en ese orden; ver informes). Capturas generadas por subagentes de navegador; sin videos.
+> Fechas de captura: 2026-12-11 (web Nivel20, Roll20, Crosshead, Dungeondraft) y 2026-12-13 (QuarkMat en vivo y Nivel20 Tablero Virtual en vivo). Resolución por defecto: viewport 1280×800, salvo capturas responsive (1728×864, 1280×800, 1024×768, 850×700). Sin videos (se usaron secuencias de capturas).
 
 ## Resumen
 
-| Plataforma | Capturas | Videos | Observaciones |
-|---|---|---|---|
-| nivel20 | 36 | 0 | Sesión propia del usuario; incluye datos de su cuenta (personajes/campañas propias) |
-| roll20 | 34 | 0 | VTT bloqueado por Cloudflare; ver step_14 |
-| quarkmat | 0 | 0 | 0 capturas: cuota del subagente agotada (429) |
-| crosshead | 25 | 0 | Sin demo; Nimblehold tras Patreon |
-| dungeondraft | 36 | 0 | Solo sitio y documentación oficial |
-| **Total** | **131** | **0** | |
+| Plataforma | Capturas en Git | Videos | Tamaño | Observaciones |
+|---|---|---|---|---|
+| nivel20 | 69 | 0 | 11.52 MB | 36 web (sesión propia) + 33 Tablero Virtual en vivo (sala descartable VBDOSKQ8) |
+| roll20 | 34 | 0 | 8.8 MB | VTT bloqueado por Cloudflare; ver roll20_step_14_shot_1.png |
+| quarkmat | 34 | 0 | 19.58 MB | Curadas 34 capturas clave de sala en vivo ?room=WIOqJa-Ir, jugador y YouTube |
+| crosshead | 25 | 0 | 8.56 MB | Sin demo web; Nimblehold tras Patreon |
+| dungeondraft | 36 | 0 | 5.22 MB | Sitio y documentación oficial (API/Wiki) |
+| **Total** | **198** | **0** | **53.68 MB** | |
 
 ## Archivos fuera de Git
 
-- Los PNG originales (incluidas capturas intermedias duplicadas `step_N.png`) permanecen en las carpetas `browser_sandbox` de los subagentes bajo `C:\Users\Usuario\.gemini\antigravity\brain\<id>\`. No se subieron por ser redundantes.
-- Videos: ninguno grabado (limitación: el subagente de navegador no graba video; se usaron secuencias de capturas).
+Para mantener el repositorio por debajo de 55 MB sin pérdida de cobertura funcional, se conservó en Git un subconjunto curado de las sesiones en vivo y se excluyeron los archivos redundantes/intermedios:
 
-## Listado por plataforma
+- **QuarkMat (`quarkmat`):** 79 capturas adicionales permanecen en `C:\Users\Usuario\.gemini\antigravity\brain\d83d326f-1773-44ba-90e5-28b339deedd4\browser_sandbox\screenshots\` y la exportación JSON `wioqja-ir-2026-12-13.qmtable.json` (15.538 bytes) permanece en `C:\Users\Usuario\.gemini\antigravity\brain\dbd4fcd5-44f9-421e-b32c-a98713e24090\browser_sandbox\downloads\`.
+- **Nivel20 Tablero Virtual (`nivel20_vtt_*`):** 107 capturas intermedias adicionales permanecen en `C:\Users\Usuario\.gemini\antigravity\brain\5ed37256-efa5-435b-8c03-422648ac89e9\browser_sandbox\screenshots\`.
+- **Sesiones previas (2026-12-11):** los PNG originales sin deduplicar de las sesiones iniciales permanecen en `C:\Users\Usuario\.gemini\antigravity\brain\<id>\browser_sandbox\screenshots\`.
+- **Videos:** ninguno grabado (el navegador automatizado no exporta video; se utilizaron secuencias de capturas).
+
+## Listado completo en Git por plataforma
 
 ### nivel20
 
@@ -27,6 +31,7 @@
 - `evidence/nivel20/nivel20_step_13_shot_2.png` (74 KB)
 - `evidence/nivel20/nivel20_step_17_shot_1.png` (128 KB)
 - `evidence/nivel20/nivel20_step_19_shot_1.png` (164 KB)
+- `evidence/nivel20/nivel20_step_2_shot_1.png` (284 KB)
 - `evidence/nivel20/nivel20_step_21_shot_1.png` (91 KB)
 - `evidence/nivel20/nivel20_step_21_shot_2.png` (15 KB)
 - `evidence/nivel20/nivel20_step_25_shot_1.png` (103 KB)
@@ -34,9 +39,11 @@
 - `evidence/nivel20/nivel20_step_29_shot_1.png` (116 KB)
 - `evidence/nivel20/nivel20_step_29_shot_2.png` (53 KB)
 - `evidence/nivel20/nivel20_step_29_shot_3.png` (104 KB)
-- `evidence/nivel20/nivel20_step_2_shot_1.png` (284 KB)
 - `evidence/nivel20/nivel20_step_37_shot_1.png` (184 KB)
 - `evidence/nivel20/nivel20_step_37_shot_2.png` (345 KB)
+- `evidence/nivel20/nivel20_step_4_shot_1.png` (244 KB)
+- `evidence/nivel20/nivel20_step_4_shot_2.png` (289 KB)
+- `evidence/nivel20/nivel20_step_4_shot_3.png` (286 KB)
 - `evidence/nivel20/nivel20_step_40_shot_1.png` (104 KB)
 - `evidence/nivel20/nivel20_step_42_shot_1.png` (116 KB)
 - `evidence/nivel20/nivel20_step_42_shot_2.png` (115 KB)
@@ -49,15 +56,45 @@
 - `evidence/nivel20/nivel20_step_48_shot_5.png` (89 KB)
 - `evidence/nivel20/nivel20_step_48_shot_6.png` (114 KB)
 - `evidence/nivel20/nivel20_step_48_shot_7.png` (102 KB)
-- `evidence/nivel20/nivel20_step_4_shot_1.png` (244 KB)
-- `evidence/nivel20/nivel20_step_4_shot_2.png` (289 KB)
-- `evidence/nivel20/nivel20_step_4_shot_3.png` (286 KB)
 - `evidence/nivel20/nivel20_step_52_shot_1.png` (86 KB)
 - `evidence/nivel20/nivel20_step_54_shot_1.png` (151 KB)
 - `evidence/nivel20/nivel20_step_56.png` (430 KB)
 - `evidence/nivel20/nivel20_step_58_shot_1.png` (389 KB)
 - `evidence/nivel20/nivel20_step_58_shot_2.png` (183 KB)
 - `evidence/nivel20/nivel20_step_9_shot_1.png` (381 KB)
+- `evidence/nivel20/nivel20_vtt_step_10_shot_1_menu_jugar.png` (118 KB)
+- `evidence/nivel20/nivel20_vtt_step_10_shot_3_menu_tablero.png` (125 KB)
+- `evidence/nivel20/nivel20_vtt_step_13_shot_1_menu_vista.png` (119 KB)
+- `evidence/nivel20/nivel20_vtt_step_13_shot_3_menu_sala.png` (135 KB)
+- `evidence/nivel20/nivel20_vtt_step_13_shot_5_side_panel_open.png` (139 KB)
+- `evidence/nivel20/nivel20_vtt_step_183_shot_1_ajustes_avanzadas_expanded.png` (184 KB)
+- `evidence/nivel20/nivel20_vtt_step_187_shot_2_room_after_borrar.png` (194 KB)
+- `evidence/nivel20/nivel20_vtt_step_20_shot_1_ajustes_calidad.png` (105 KB)
+- `evidence/nivel20/nivel20_vtt_step_20_shot_3_dice_roll_3d_and_chat.png` (101 KB)
+- `evidence/nivel20/nivel20_vtt_step_23_shot_6_tablero_ambientaci_n.png` (124 KB)
+- `evidence/nivel20/nivel20_vtt_step_27_shot_1_dialog_listado_capas.png` (139 KB)
+- `evidence/nivel20/nivel20_vtt_step_36_shot_1_escenas_zona_reaparicion.png` (122 KB)
+- `evidence/nivel20/nivel20_vtt_step_43_shot_4_aoe_drawn.png` (134 KB)
+- `evidence/nivel20/nivel20_vtt_step_45_shot_1_medir_active_drag.png` (121 KB)
+- `evidence/nivel20/nivel20_vtt_step_45_shot_2_senalar_click.png` (123 KB)
+- `evidence/nivel20/nivel20_vtt_step_53_shot_1_vista_2d_mode.png` (127 KB)
+- `evidence/nivel20/nivel20_vtt_step_55_shot_1_galeria_miniaturas_open.png` (183 KB)
+- `evidence/nivel20/nivel20_vtt_step_6_shot_1_modal_crear_partida.png` (102 KB)
+- `evidence/nivel20/nivel20_vtt_step_61_shot_1_personajes_nivel20_publica.png` (158 KB)
+- `evidence/nivel20/nivel20_vtt_step_65_shot_2_token_enana_placed.png` (191 KB)
+- `evidence/nivel20/nivel20_vtt_step_67_shot_1_token_selected.png` (193 KB)
+- `evidence/nivel20/nivel20_vtt_step_71_shot_1_token_editar_aspecto.png` (117 KB)
+- `evidence/nivel20/nivel20_vtt_step_71_shot_2_token_editar_partida.png` (134 KB)
+- `evidence/nivel20/nivel20_vtt_step_73_shot_2_token_hidden.png` (196 KB)
+- `evidence/nivel20/nivel20_vtt_step_8_shot_1_vtt_initial_1280x800.png` (118 KB)
+- `evidence/nivel20/nivel20_vtt_step_80_shot_1_token_duplicated.png` (197 KB)
+- `evidence/nivel20/nivel20_vtt_step_82_shot_2_niebla_activa.png` (194 KB)
+- `evidence/nivel20/nivel20_vtt_step_84_shot_3_niebla_editar_muros.png` (166 KB)
+- `evidence/nivel20/nivel20_vtt_step_98_shot_1_after_reload_1280x800.png` (194 KB)
+- `evidence/nivel20/nivel20_vtt_step_98_shot_3_resp_1728x864_panel_open.png` (176 KB)
+- `evidence/nivel20/nivel20_vtt_step_98_shot_4_resp_1280x800_panel_open.png` (144 KB)
+- `evidence/nivel20/nivel20_vtt_step_98_shot_5_resp_1024x768_panel_open.png` (138 KB)
+- `evidence/nivel20/nivel20_vtt_step_98_shot_6_resp_850x700_panel_open.png` (115 KB)
 
 ### roll20
 
@@ -91,23 +128,56 @@
 - `evidence/roll20/roll20_step_54.png` (200 KB)
 - `evidence/roll20/roll20_step_56.png` (88 KB)
 - `evidence/roll20/roll20_step_58.png` (149 KB)
+- `evidence/roll20/roll20_step_6_shot_1.png` (383 KB)
 - `evidence/roll20/roll20_step_60.png` (138 KB)
 - `evidence/roll20/roll20_step_62.png` (134 KB)
-- `evidence/roll20/roll20_step_6_shot_1.png` (383 KB)
 - `evidence/roll20/roll20_step_8_shot_1.png` (488 KB)
 
 ### quarkmat
 
-_Sin archivos._
+- `evidence/quarkmat/quarkmat_step_22_shot_1_panel_roll_lists.png` (339 KB)
+- `evidence/quarkmat/quarkmat_step_22_shot_2_panel_chat.png` (345 KB)
+- `evidence/quarkmat/quarkmat_step_22_shot_4_panel_dice.png` (315 KB)
+- `evidence/quarkmat/quarkmat_step_32_shot_1_map_editor_presets.png` (368 KB)
+- `evidence/quarkmat/quarkmat_step_32_shot_2_map_section_generar_con_ia.png` (368 KB)
+- `evidence/quarkmat/quarkmat_step_32_shot_7_terrain_bandit_camp_loaded.png` (368 KB)
+- `evidence/quarkmat/quarkmat_step_34_shot_1_object_library_modal.png` (542 KB)
+- `evidence/quarkmat/quarkmat_step_36_shot_1_tokens_biblioteca.png` (444 KB)
+- `evidence/quarkmat/quarkmat_step_41_shot_2_board_with_two_tokens.png` (463 KB)
+- `evidence/quarkmat/quarkmat_step_43_shot_3_token_right_click_menu.png` (565 KB)
+- `evidence/quarkmat/quarkmat_step_45_shot_4_token_size_grande_rotated.png` (559 KB)
+- `evidence/quarkmat/quarkmat_step_45_shot_5_board_ping_alt_click.png` (561 KB)
+- `evidence/quarkmat/quarkmat_step_49_shot_1_token_hp_and_condition_applied.png` (561 KB)
+- `evidence/quarkmat/quarkmat_step_49_shot_2_token_hidden_ghost.png` (561 KB)
+- `evidence/quarkmat/quarkmat_step_53_shot_2_dice_3d_roll_result.png` (587 KB)
+- `evidence/quarkmat/quarkmat_step_57_shot_1_initiative_list_populated.png` (567 KB)
+- `evidence/quarkmat/quarkmat_step_63_shot_1_draw_line_measure.png` (734 KB)
+- `evidence/quarkmat/quarkmat_step_63_shot_2_draw_circle_aoe.png` (736 KB)
+- `evidence/quarkmat/quarkmat_step_63_shot_3_draw_cone_aoe.png` (738 KB)
+- `evidence/quarkmat/quarkmat_step_63_shot_4_draw_square_aoe.png` (751 KB)
+- `evidence/quarkmat/quarkmat_step_65_shot_3_fog_partially_revealed.png` (811 KB)
+- `evidence/quarkmat/quarkmat_step_73_shot_2_fog_player_preview.png` (441 KB)
+- `evidence/quarkmat/quarkmat_step_80_shot_1_board_hex_grid.png` (661 KB)
+- `evidence/quarkmat/quarkmat_step_82_shot_2_perf_overlay.png` (747 KB)
+- `evidence/quarkmat/quarkmat_step_86_shot_2_scenario_switcher_2.png` (224 KB)
+- `evidence/quarkmat/quarkmat_step_88_shot_2_lighting_noche_preset.png` (653 KB)
+- `evidence/quarkmat/quarkmat_step_90_shot_1_board_1728x864.png` (469 KB)
+- `evidence/quarkmat/quarkmat_step_90_shot_2_board_1280x800.png` (656 KB)
+- `evidence/quarkmat/quarkmat_step_90_shot_3_board_1024x768.png` (883 KB)
+- `evidence/quarkmat/quarkmat_step_90_shot_4_board_850x700.png` (698 KB)
+- `evidence/quarkmat/quarkmat_step_92_shot_2_player_role_board_1280x800.png` (868 KB)
+- `evidence/quarkmat/quarkmat_step_94_shot_1_player_user_menu.png` (1083 KB)
+- `evidence/quarkmat/quarkmat_step_96_shot_1_connections_after_gm_failover.png` (961 KB)
+- `evidence/quarkmat/quarkmat_step_98_shot_2_youtube_quarkmat_videos.png` (424 KB)
 
 ### crosshead
 
 - `evidence/crosshead/crosshead_step_13.png` (411 KB)
 - `evidence/crosshead/crosshead_step_15.png` (110 KB)
 - `evidence/crosshead/crosshead_step_19.png` (205 KB)
+- `evidence/crosshead/crosshead_step_2_shot_1.png` (37 KB)
 - `evidence/crosshead/crosshead_step_21.png` (190 KB)
 - `evidence/crosshead/crosshead_step_25.png` (156 KB)
-- `evidence/crosshead/crosshead_step_2_shot_1.png` (37 KB)
 - `evidence/crosshead/crosshead_step_31.png` (56 KB)
 - `evidence/crosshead/crosshead_step_33_shot_1.png` (312 KB)
 - `evidence/crosshead/crosshead_step_33_shot_2.png` (436 KB)
@@ -117,11 +187,11 @@ _Sin archivos._
 - `evidence/crosshead/crosshead_step_38_shot_2.png` (32 KB)
 - `evidence/crosshead/crosshead_step_38_shot_3.png` (35 KB)
 - `evidence/crosshead/crosshead_step_38_shot_4.png` (392 KB)
+- `evidence/crosshead/crosshead_step_4_shot_1.png` (436 KB)
 - `evidence/crosshead/crosshead_step_46_shot_1.png` (518 KB)
 - `evidence/crosshead/crosshead_step_46_shot_2.png` (653 KB)
 - `evidence/crosshead/crosshead_step_46_shot_3.png` (776 KB)
 - `evidence/crosshead/crosshead_step_46_shot_4.png` (656 KB)
-- `evidence/crosshead/crosshead_step_4_shot_1.png` (436 KB)
 - `evidence/crosshead/crosshead_step_50_shot_1.png` (640 KB)
 - `evidence/crosshead/crosshead_step_54_shot_1.png` (635 KB)
 - `evidence/crosshead/crosshead_step_54_shot_2.png` (330 KB)
@@ -137,30 +207,30 @@ _Sin archivos._
 - `evidence/dungeondraft/dungeondraft_step_14.png` (76 KB)
 - `evidence/dungeondraft/dungeondraft_step_16.png` (76 KB)
 - `evidence/dungeondraft/dungeondraft_step_18.png` (72 KB)
+- `evidence/dungeondraft/dungeondraft_step_2_shot_1.png` (190 KB)
 - `evidence/dungeondraft/dungeondraft_step_20.png` (62 KB)
 - `evidence/dungeondraft/dungeondraft_step_22.png` (73 KB)
 - `evidence/dungeondraft/dungeondraft_step_24.png` (70 KB)
 - `evidence/dungeondraft/dungeondraft_step_26.png` (65 KB)
 - `evidence/dungeondraft/dungeondraft_step_28.png` (68 KB)
-- `evidence/dungeondraft/dungeondraft_step_2_shot_1.png` (190 KB)
 - `evidence/dungeondraft/dungeondraft_step_30.png` (66 KB)
 - `evidence/dungeondraft/dungeondraft_step_32_shot_1.png` (119 KB)
 - `evidence/dungeondraft/dungeondraft_step_34_shot_1.png` (95 KB)
 - `evidence/dungeondraft/dungeondraft_step_39.png` (95 KB)
-- `evidence/dungeondraft/dungeondraft_step_41.png` (116 KB)
-- `evidence/dungeondraft/dungeondraft_step_43_shot_1_custom_assets.png` (180 KB)
-- `evidence/dungeondraft/dungeondraft_step_45_shot_1_megasploot_repos.png` (88 KB)
 - `evidence/dungeondraft/dungeondraft_step_4_shot_1.png` (294 KB)
 - `evidence/dungeondraft/dungeondraft_step_4_shot_2.png` (201 KB)
 - `evidence/dungeondraft/dungeondraft_step_4_shot_3.png` (201 KB)
+- `evidence/dungeondraft/dungeondraft_step_41.png` (116 KB)
+- `evidence/dungeondraft/dungeondraft_step_43_shot_1_custom_assets.png` (180 KB)
+- `evidence/dungeondraft/dungeondraft_step_45_shot_1_megasploot_repos.png` (88 KB)
 - `evidence/dungeondraft/dungeondraft_step_56.png` (78 KB)
 - `evidence/dungeondraft/dungeondraft_step_58.png` (74 KB)
+- `evidence/dungeondraft/dungeondraft_step_6_shot_1.png` (619 KB)
+- `evidence/dungeondraft/dungeondraft_step_6_shot_2.png` (111 KB)
 - `evidence/dungeondraft/dungeondraft_step_60.png` (201 KB)
 - `evidence/dungeondraft/dungeondraft_step_62_shot_1_fvtt_dd_import_readme.png` (120 KB)
 - `evidence/dungeondraft/dungeondraft_step_66.png` (478 KB)
 - `evidence/dungeondraft/dungeondraft_step_68_shot_1_faq_modal.png` (294 KB)
-- `evidence/dungeondraft/dungeondraft_step_6_shot_1.png` (619 KB)
-- `evidence/dungeondraft/dungeondraft_step_6_shot_2.png` (111 KB)
 - `evidence/dungeondraft/dungeondraft_step_70.png` (108 KB)
 - `evidence/dungeondraft/dungeondraft_step_72.png` (108 KB)
 - `evidence/dungeondraft/dungeondraft_step_74.png` (108 KB)
