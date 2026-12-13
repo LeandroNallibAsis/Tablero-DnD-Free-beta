@@ -26,7 +26,7 @@ Este documento distingue explícitamente tres planos distintos (sin modificar `d
    - **S1-C** (Aislamiento de datos por campaña/sala): **completado y fusionado**.
    - **S1-D** (Enrutamiento de tiradas secretas `/gmroll` al emisor y al DM autenticado): **completado y fusionado** (`4f2c1d1`).
    - **S1-E** (Validación de entradas/acciones en servidor): **pendiente**.
-   - **S1-F** (Cierre integral de S1 / deuda restante de S1): **pendiente**.
+   - **S1-F** (RNG autoritativo del servidor para iniciativa, combate y recargas): **pendiente**.
    - **Hito S1 (global):** **todavía incompleto** (no puede declararse cerrado hasta completar `S1-E` y `S1-F`).
    - **Hito S2** (Filtrado autoritativo de escena DM: capa `gm`, `hide_name`, pines/handouts ocultos y niebla/visibilidad `FOG-002`): **pendiente**.
    - **Hito S3** (Seguridad de recursos y archivos subidos): **pendiente**.
@@ -44,19 +44,19 @@ Leyenda: **D** = `CONFIRMADA_DIRECTAMENTE` (probada/ejecutada en vivo), **Doc** 
 | Capas | D (7: `Tejados..Oculta`) | Doc (5 capas) | — (por terreno/objetos) | — | Doc (niveles/capas) | Parcial (7 capas, CAP-001; filtrado servidor pendiente en **S2**) |
 | Niebla de guerra | D (UI DM; efecto jugador —) | Doc (Hide/Reveal gratis) | D (pincel 1/3/5 + ver como jugador) | — | — | Parcial (FOG-001; filtrado autoritativo pendiente en **S2**) |
 | Iluminación dinámica | D (emisión en token + sombras) | Doc (Plus/Pro: bright/dim) | D (presets luz) | An (interior + sombras) | Doc (`Light2D` + LOS) | Parcial (ILU-001; bright/dim pendiente) |
-| Paredes / barreras / cerraduras | D (`Editar muros`) | Doc (One-Way, Secret, Locked) | P (biblioteca kits muros UI) | An | Doc (`Wall`, `Portal`) | Parcial (sin one-way ni lock; colisión autoritativa requiere cierre de **S1**) |
+| Paredes / barreras / cerraduras | D (`Editar muros`) | Doc (One-Way, Secret, Locked) | P (biblioteca kits muros UI) | An | Doc (`Wall`, `Portal`) | Parcial (sin one-way ni lock; validación autoritativa de colisión/movimiento depende de **S1-E**) |
 | Medición / plantillas AoE | D (Medir, AoE círculo, Señalar) | Doc (medición) | **D (Línea/Círculo/Cono/Cuadrado con pin y ft/m/cas)** | — | Doc (medición) | Parcial en 2D; **no en 3D** |
-| Tokens (PG, estados, tamaño, ocultar) | D (tamaño, capa, ocultar, peana, orientación 2D) | Doc (3–4 barras, 40+ markers, auras) | D (PG, condiciones, tamaño/escala, rotar Q/E, oculto invisible al jugador) | — | — | Parcial (TOK-001..004; filtrado `hide_name` en **S2**; fix `Option<Option<T>>` en **S1-E/S1-F**) |
+| Tokens (PG, estados, tamaño, ocultar) | D (tamaño, capa, ocultar, peana, orientación 2D) | Doc (3–4 barras, 40+ markers, auras) | D (PG, condiciones, tamaño/escala, rotar Q/E, oculto invisible al jugador) | — | — | Parcial (TOK-001..004; filtrado `hide_name` en **S2**; validación de payload y fix `Option<Option<T>>` en **S1-E**) |
 | Multiselección de tokens | — | Doc | D (no soportada con Shift+Click) | — | Doc (`SelectTool`) | Parcial en 2D (MOV-002) |
 | Fichas y creación de PJ | D (ficha) / P (setup) | Doc | — (solo PG/condiciones/tiradas) | — | — | Implementado (PER-001/002) |
 | Compendio / bestiario | D | Doc | — | — | — | Parcial (CMP-001, BES-001) |
 | Iniciativa / turnos | D (`tracking_log` + timer) | Doc (Turn Tracker) | D (lista `Iniciativa`) / P (`Pedir tirada` UI) | — | — | Parcial (INI-001/002) |
-| Daño/curación desde tarjeta de chat | D (`tracking_log`) | — | — | — | — | Parcial (EFE-003 manual; autoridad en servidor requiere cierre de **S1**) |
+| Daño/curación desde tarjeta de chat | D (`tracking_log`) | — | — | — | — | Parcial (EFE-003 manual; validación de daño en servidor (**S1-E**) y RNG autoritativo en combate (**S1-F**)) |
 | Chat: susurros y tiradas secretas | D (visibilidad 4 modos) | Doc (`/w`, `/gmroll`, `/sr`, `/ssr`) | P (`Secreta` en dados/rápidas UI) | — | — | **`/gmroll` implementado en `main` (S1-D)**; `/w`, `/sr` y `/ssr` **pendientes** |
 | Macros / tiradas rápidas | D (`Acciones` en ficha) | Doc (`%{}`/`@{}`, barra) | D (`Tiradas rápidas` 1-clic por ficha) | — | — | Parcial (DAD-002) |
 | Dibujo libre en mapa | D (ausente en VTT) | Doc (Freehand, formas, texto) | D (`Lápiz` + formas 3D + limpiar) | — | — | Parcial (DIB-001; DIB-002 pend.) |
 | Biblioteca de recursos / galerías 3D | P (48+78 tras **Oro**) | Doc (Art Library) | D (minis) / P (17 kits objetos UI) | An (1350 modulares) | Doc (`.dungeondraft_pack`) | **Implementado gratis** (48+78) |
-| Editor de mapas / terreno | — | (vía Dungeon Scrawl) | D (presets) / P (esculpir, IA UI) | An (laderas, ríos, edificios) | Doc (tiling, cuevas, dispersión) | Pendiente (Etapa 4; guardado seguro tras **S1** y **S3**) |
+| Editor de mapas / terreno | — | (vía Dungeon Scrawl) | D (presets) / P (esculpir, IA UI) | An (laderas, ríos, edificios) | Doc (tiling, cuevas, dispersión) | Pendiente (Etapa 4; herramientas locales en Etapa 4; guardado validado en servidor (**S1-E**) y subida segura de archivos (**S3**)) |
 | Audio / voz integrados | D (sonido chat/dados) | Doc (Jukebox) | P (música 18 pistas, voz UI) | — | — | Jukebox/SFX parcial (SYN-003); sin voz |
 | Exportar / importar | D (PDF ficha, escenas) | Doc (importa UVTT) | D (exporta `.qmtable.json`) / P (importar UI) | An (mapas animados) | Doc (PNG/`.dd2vtt`) | Importa `.dd2vtt`; no exporta |
 
@@ -103,20 +103,20 @@ Veredictos: **Ya existe / Existe parcialmente / No existe / Existe pero necesita
 
 | # | Oportunidad | Estado actual (catálogo / `main`) | Veredicto | Complejidad | Dependencias reales de seguridad/etapa | Prioridad |
 |---|---|---|---|---|---|---|
-| 1 | Aplicar daño/curación desde tarjeta de tirada | Parcial (EFE-003) | Existe pero necesita mejoras | M | **Cierre de S1 (`S1-E`, `S1-F`)**, Etapa 2A/3 (`S1-A..D` ya en `main`) | **Alta** |
-| 2 | Barreras unidireccionales y puertas bloqueadas/secretas | Parcial (PAR-002/003) | No existe (one-way, lock, secret) | M | **Cierre de S1 (`S1-E`/`S1-F`)** + **Hito S2** (visibilidad) | **Alta** |
+| 1 | Aplicar daño/curación desde tarjeta de tirada | Parcial (EFE-003) | Existe pero necesita mejoras | M | Etapa 2A/3 + **S1-E** (validación de daño) y **S1-F** (RNG autoritativo de combate) (`S1-A..D` ya en `main`) | **Alta** |
+| 2 | Barreras unidireccionales y puertas bloqueadas/secretas | Parcial (PAR-002/003) | No existe (one-way, lock, secret) | M | **S1-E** (validación de colisión/puertas) + **Hito S2** (visibilidad) | **Alta** |
 | 3 | Luz brillante/tenue + visión nocturna | Pendiente (ILU-002, VIS-002) | No existe | M-A | PAR-001 + **Hito S2** | **Alta** |
-| 4 | Paridad 3D de regla multi-unidad, AoE fijables, dibujo y pings (`Alt+Click`) | Pendiente en 3D (B3D-003) | No existe en 3D | M-A | B3D-001, MED-001..003 (cliente); validación en **S1-E/S1-F** | **Alta** |
-| 5 | Solicitud grupal `Pedir tirada` / iniciativa y failover/control de sesión | Parcial (INI-002) | Existe parcialmente | B-M | INI-001 + **cierre de S1** (`S1-E`/`S1-F`) | **Alta** |
-| 6 | Susurros `/w` y modalidades `/sr` `/ssr` (complementando `/gmroll` ya cubierto por `S1-D`) | `/gmroll` **implementado en `main` (`S1-D`)**; `/w`, `/sr`, `/ssr` **no existen** | Existe parcialmente / necesita ampliación | B | `S1-D` (completado) + validación en **S1-E/S1-F** | **Alta** |
+| 4 | Paridad 3D de regla multi-unidad, AoE fijables, dibujo y pings (`Alt+Click`) | Pendiente en 3D (B3D-003) | No existe en 3D | M-A | B3D-001, MED-001..003 (tarea de cliente/paridad 3D; independiente de S1) | **Alta** |
+| 5 | Solicitud grupal `Pedir tirada` / iniciativa y failover/control de sesión | Parcial (INI-002) | Existe parcialmente | B-M | INI-001 + **S1-F** (RNG autoritativo de iniciativa en servidor) | **Alta** |
+| 6 | Susurros `/w` y modalidades `/sr` `/ssr` (complementando `/gmroll` ya cubierto por `S1-D`) | `/gmroll` **implementado en `main` (`S1-D`)**; `/w`, `/sr`, `/ssr` **no existen** | Existe parcialmente / necesita ampliación | B | Protocolo de chat sobre `S1-D` (completado); validación de entrada en **S1-E** | **Alta** |
 | 7 | Ocultación autoritativa en servidor + previsualización `Ver como jugador` | Parcial (`ADM-001`, `FOG-002`) | Existe pero necesita mejoras | M | **Hito S2** (pendiente) | **Alta** |
-| 8 | Exportar `.dd2vtt` y exportar/importar mesa completa (`.json`) | Parcial (MAP-003) | No existe (export) | B-M | PAR-001, ILU-001; subida/importación segura requiere **Hito S3** | Media |
-| 9 | Controles de rendimiento/FPS (30/60/100/MAX, calidad 2D/3D) + colapso solo-icono en ≤850 px | Parcial (UX-001) | Existe pero necesita mejoras | B | B3D-001, UX-001 (sin bloqueo de seguridad) | Media |
-| 10 | Cuadrícula hex (incl. 3D) | Pendiente (B2D-004) | **Requiere decisión de diseño** | A | `geometry.ts` (Etapa 1A) | Media |
-| 11 | Macros sincronizados (`%{}`/`@{}`) / Tiradas rápidas 1-clic | Parcial (DAD-002) | **Requiere decisión de diseño** | A | CHT-001 + **cierre de S1** (`S1-E`/`S1-F`) | Media |
-| 12 | Party Toolbox (mover/dividir grupo entre escenas) | No existe | No existe | M | CAP-002 (`S1-B`/`S1-C` ya en `main`; validar en **S1-E/S1-F**) | Media |
-| 13 | Editor de mapas: suelo+muros+luz, tiling, dispersión, prefabs, undo/redo | Pendiente (Etapa 4) | No existe | A | **Cierre de S1** + **Hito S3** (assets/archivos) | Media |
-| 14 | Terreno/agua/caminos con elevación (Nimblehold/QuarkMat) | Pendiente (Etapa 6) | No existe | MA | Etapas 4/6 + **S2/S3** | Baja |
+| 8 | Exportar `.dd2vtt` y exportar/importar mesa completa (`.json`) | Parcial (MAP-003) | No existe (export) | B-M | PAR-001, ILU-001 (exportación independiente en cliente; importación/subida segura requiere **Hito S3**) | Media |
+| 9 | Controles de rendimiento/FPS (30/60/100/MAX, calidad 2D/3D) + colapso solo-icono en ≤850 px | Parcial (UX-001) | Existe pero necesita mejoras | B | B3D-001, UX-001 (independiente, sin bloqueo de seguridad) | Media |
+| 10 | Cuadrícula hex (incl. 3D) | Pendiente (B2D-004) | **Requiere decisión de diseño** | A | `geometry.ts` (Etapa 1A; independiente) | Media |
+| 11 | Macros sincronizados (`%{}`/`@{}`) / Tiradas rápidas 1-clic | Parcial (DAD-002) | **Requiere decisión de diseño** | A | CHT-001, DAD-002 (diseño de sintaxis y persistencia; independiente de S1) | Media |
+| 12 | Party Toolbox (mover/dividir grupo entre escenas) | No existe | No existe | M | CAP-002 (sobre `S1-B`/`S1-C` ya en `main`; diseño de vista multi-escena por jugador) | Media |
+| 13 | Editor de mapas: suelo+muros+luz, tiling, dispersión, prefabs, undo/redo | Pendiente (Etapa 4) | No existe | A | Etapa 4 (herramientas locales independientes; guardado validado depende de **S1-E** y subida de assets de **Hito S3**) | Media |
+| 14 | Terreno/agua/caminos con elevación (Nimblehold/QuarkMat) | Pendiente (Etapa 6) | No existe | MA | Etapas 4 y 6 (escena/3D; visibilidad/medios en S2/S3) | Baja |
 | 15 | Mapas animados | Pendiente (AMB-003) | **Requiere decisión de diseño** | M | **Hito S3** (validación de medios) | Baja |
 | 16 | Terreno 3D generado por IA (QuarkMat) | No existe | **No conviene implementarla** ahora (coste, privacidad, dependencia externa) | MA | — | Descartada |
 | 17 | Galerías 3D gratis (48+78 modelos propios) y dibujo 2D | Implementado (GAL-002, DIB-001) | **Ya existe en Tablero D&D** (ventaja competitiva vs Nivel20 Oro) | — | — | Mantener |
@@ -128,7 +128,7 @@ Complejidad: B baja, M media, A alta, MA muy alta (estimaciones preliminares, si
 - **Daño desde chat:** `dice_rolled` con `intent` estructurado + WS `apply_damage {roll_id, target_ids[], mode}` en servidor con snapshot reversible y autorización DM/propietario. *Aceptación:* deduce temp HP + resistencias en servidor; el DM revierte el lote; 0 RNG en cliente.
 - **Paridad 3D (regla, AoE, ping, niebla):** raycast plano/relieve en `VttBoard3D.svelte` usando las mismas fórmulas que 2D (`geometry.ts` / `aoe.ts`), con pines individuales y desbloqueo/aviso claro cuando no hay mapa. *Aceptación:* medir y dibujar AoE en 3D devuelve exactos `ft/m/cas` y captura los mismos tokens que 2D.
 - **Calidad/FPS y responsive ≤850 px:** selector de calidad/FPS en Three.js + barra colapsable a solo-icono en `850×700` sin comprimir el lienzo bajo un chat ancho. *Aceptación:* verificación visual en `1728×864`, `1280×800`, `1024×768` y `850×700` en temas claro y oscuro.
-- **Barreras, luz, hex y `.dd2vtt`:** `Wall.kind` con `one_way{side}`, puertas `locked`/`secret`, `bright_ft`/`dim_ft`/`darkvision_ft`, coordenadas axiales hex y serializador `.dd2vtt` con test de ida y vuelta frente al importador existente, completando antes `S1-E`, `S1-F`, `S2` y `S3` según corresponda.
+- **Barreras, luz, hex y `.dd2vtt`:** `Wall.kind` con `one_way{side}`, puertas `locked`/`secret`, `bright_ft`/`dim_ft`/`darkvision_ft`, coordenadas axiales hex y serializador `.dd2vtt` con test de ida y vuelta frente al importador existente, completando antes los hitos de seguridad que correspondan a cada flujo (**S1-E** para validaciones en servidor, **S1-F** para RNG autoritativo, **S2** para visibilidad/filtrado y **S3** para medios/archivos).
 
 ## 9. Tareas restantes para una Segunda Fase
 
