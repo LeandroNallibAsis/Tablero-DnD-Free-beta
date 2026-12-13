@@ -1,276 +1,320 @@
 # Hoja de Ruta de Desarrollo por Fases — Tablero D&D
 
 > **Repositorio:** `LeandroNallibAsis/Tablero-DnD-Free-beta`<br>
-> **Rama base:** `main` (`ac683ce7543d6674ab55906dd2d75420f9e91340`, con PR #7, PR #8 y PR #9 fusionados)<br>
+> **Última actualización:** 2026-12-13<br>
+> **Rama base:** `main` (`0b523615148904fa30d90c2d41f544b4ff86bef9`, con PR #7, PR #8, PR #9, PR #11 [`S1-A`], `f95669c` [`S1-B`], PR #13 [`S1-C`], PR #14 [`S1-D`] y PR #15 fusionados)<br>
 > **Documento hermano:** [MASTER_FEATURE_CATALOG.md](./MASTER_FEATURE_CATALOG.md)<br>
-> **Estado de ejecución:** Etapa 0 **aprobada y fusionada** en `main` mediante PR #9 (`ac683ce7543d6674ab55906dd2d75420f9e91340`). Los hitos de seguridad **S1, S2 y S3 continúan pendientes**; las subetapas 1B, 2B, Etapa 3, Etapa 5 y el guardado seguro de Etapa 4 permanecen bloqueados hasta cerrar sus hitos correspondientes.
+> **Base comparativa externa (PR #15):** [MASTER_REFERENCE_SPECIFICATION.md](./reverse-engineering/MASTER_REFERENCE_SPECIFICATION.md) · [Nivel20](./reverse-engineering/REVERSE_ENGINEERING_NIVEL20.md) · [Roll20](./reverse-engineering/REVERSE_ENGINEERING_ROLL20.md) · [QuarkMat](./reverse-engineering/REVERSE_ENGINEERING_QUARKMAT.md) · [Crosshead/Nimblehold](./reverse-engineering/REVERSE_ENGINEERING_CROSSHEAD.md) · [Dungeondraft](./reverse-engineering/REVERSE_ENGINEERING_DUNGEONDRAFT.md)<br>
+> **Estado de ejecución:** Etapa 0 **aprobada y fusionada** (PR #9). En la línea paralela de seguridad, **`S1-A`, `S1-B`, `S1-C` y `S1-D` están completados y fusionados**; continúan pendientes **`S1-E`** (validación de entradas/acciones en servidor) y **`S1-F`** (RNG autoritativo en servidor para iniciativa, combate y recargas), por lo que **Hito S1 global sigue incompleto**. **`S2`** y **`S3`** permanecen pendientes.
 
 ---
 
 ## 1. Mapa de Dependencias entre Etapas y Línea Paralela de Seguridad
 
-> **Regla de bloqueo real:** Los hitos de Seguridad Paralela (**Hito S1**, **Hito S2** y **Hito S3**) **continúan pendientes** y actúan como compuertas reales. Ninguna etapa o subetapa que requiera identidad autenticada, permisos DM/jugador o mutaciones autoritativas en servidor puede ejecutarse ni darse por completada antes de cerrar su hito correspondiente.
+> **Regla de dependencias reales:** Ninguna tarea puramente visual, geométrica o de interfaz cliente queda bloqueada por seguridad. Solo se bloquean detrás de `S1-E`, `S1-F`, `S2` o `S3` las capacidades con dependencia técnica concreta de validación en servidor, RNG autoritativo, filtrado de visibilidad o seguridad de archivos.
 
 ```mermaid
 flowchart TD
-    E0["Etapa 0: Documentación y auditoría (Aprobada)"] --> E1A["Etapa 1A: Geometría, medición y UX 2D (paralela)"]
-    E0 --> E2A["Etapa 2A: UI flotante de dados, preferencias, historial y SFX"]
-    E0 --> SP["Seguridad paralela (REST, WS, aislamiento, secretos DM)"]
+    E0["Etapa 0: Auditoría y Referencias (Aprobada PR #9 + PR #15)"] --> E1A["Etapa 1A: Geometría, paridad 3D cliente y UX compacta (Paralela)"]
+    E0 --> E2A["Etapa 2A: Visor flotante de dados, preferencias, SFX y barra rápida (Paralela)"]
+    E0 --> E4P["Etapa 4A: Prototipo local Editor de Mapas 2D (Paralela)"]
 
-    SP -->|"Hito S1 (Pendiente): Auth, authz REST/WS, salas, sender, private_notes y /gmroll"| S1{"Hito S1 (Pendiente)"}
-    SP -->|"Hito S2 (Pendiente): Filtrado de escena DM y visibilidad autoritativa"| S2{"Hito S2 (Pendiente)"}
-    SP -->|"Hito S3 (Pendiente): Seguridad de recursos y archivos"| S3{"Hito S3 (Pendiente)"}
+    S1D["S1-A..D: Auth, Authz REST/WS, Aislamiento y /gmroll (Completados en main)"] --> S1E["S1-E (Pendiente): Validación payloads, rangos, colisiones y Option&lt;Option&lt;T&gt;&gt;"]
+    S1D --> S1F["S1-F (Pendiente): RNG autoritativo servidor (iniciativa, combate, recargas)"]
+    S1D --> S2["Hito S2 (Pendiente): Filtrado autoritativo de escena, capa gm, hide_name y FOG-002"]
+    S1D --> S3["Hito S3 (Pendiente): Seguridad de recursos, URLs/MIME y subida binaria"]
 
-    E1A --> E1B["Etapa 1B: Movimiento autoritativo en servidor"]
-    S1 -.->|"Bloquea"| E1B
+    E1A --> E1B["Etapa 1B: Movimiento, paredes y barreras autoritativas"]
+    S1E -.->|"Bloquea"| E1B
 
-    E2A --> E2B["Etapa 2B: Tiradas secretas al DM y RNG servidor"]
-    S1 -.->|"Bloquea"| E2B
+    E2A --> E2B["Etapa 2B: RNG servidor en iniciativa/recargas y chat /w, /sr, /ssr"]
+    S1F -.->|"Bloquea RNG"| E2B
+    S1E -.->|"Bloquea validación /w"| E2B
 
-    E1B --> E3["Etapa 3: Resolución automática de combate"]
+    E1B --> E3["Etapa 3: Resolución automática de combate y daño desde chat"]
     E2B --> E3
-    S1 -.->|"Bloquea"| E3
+    S1E -.->|"Bloquea daño/reversión"| E3
+    S1F -.->|"Bloquea tiradas combate"| E3
 
-    E1A --> E4["Etapa 4: Editor de mapas 2D (módulo separado)"]
-    S1 -.->|"Bloquea guardado/publicación segura en servidor"| E4
+    E4P --> E4B["Etapa 4B: Publicación segura y bibliotecas del Editor"]
+    S1E -.->|"Bloquea guardado validado"| E4B
+    S3 -.->|"Bloquea assets/importación"| E4B
 
-    E4 --> E5["Etapa 5: Escenarios avanzados (luz, sombras, niebla)"]
-    S2 -.->|"Bloquea"| E5
+    E1B --> E5["Etapa 5: Iluminación bright/dim, visibilidad y niebla autoritativa"]
+    S2 -.->|"Bloquea filtrado y Ver como jugador"| E5
 
-    E1B --> E6["Etapa 6: Construcción y experiencia 3D"]
-    E4 --> E6
+    E1A --> E6["Etapa 6: Experiencia 3D avanzada (niebla 3D, elevaciones, GLB)"]
+    E4B --> E6
     E5 --> E6
+    S2 -.->|"Bloquea B3D-004"| E6
+    S3 -.->|"Bloquea B3D-005"| E6
 
-    E3 --> E7["Etapa 7: Integración general y auditoría final"]
+    E3 --> E7["Etapa 7: Integración general, SQLite async y auditoría final"]
     E6 --> E7
-    S3 -.->|"Bloquea"| E7
+    S3 -.->|"Bloquea cierre"| E7
 ```
+
+### Clasificación de carriles de trabajo (7 tipos de dependencia)
+
+| Carril | Alcance | Ejemplos de IDs del catálogo |
+|---|---|---|
+| **1. Paralelo sin bloqueo de seguridad** | Geometría pura, UI cliente, paridad táctica 3D cliente, exportación cliente `.dd2vtt`/JSON, prototipo local del editor | `MOV-004`, `MOV-005`, `MED-001`, `MED-003`, `MED-004`, `B3D-002`, `B3D-003`, `DAD-003`, `DAD-004`, `AMB-002`, `UX-004`, `MAP-001`, `MAP-003` (export), `PER-005` |
+| **2. Requiere `S1-E`** | Validación de payloads (`Option<Option<T>>`), rangos económicos, colisiones de movimiento, daño en servidor, guardado validado | `SEG-002`, `MOV-001`–`MOV-003`, `PAR-001`–`PAR-003`, `TOK-001`, `INV-002`, `EFE-003`, `CHT-002` (`/w`), `MAP-002`/`MAP-007`/`MAP-008`, `ILU-003`/`AMB-001`, `CMP-002` |
+| **3. Requiere `S1-F`** | RNG autoritativo del servidor para iniciativa, recargas de habilidades y resolución de combate | `DAD-001`, `ATA-001`, `INI-001`, `INI-002`, `TAT-001`, `TSA-001`, `COM-003`, `CON-003` |
+| **4. Requiere `S2`** | Filtrado autoritativo por rol y línea de visión (capa `gm`, `hide_name`, pines/handouts ocultos, puertas `Secret`, niebla/tokens ocultos) | `SEG-004` (S2), `FOG-002`, `CAP-001`, `TOK-004`, `VIS-001`, `VIS-002`, `VIS-004`, `ILU-002`, `OBJ-003`, `CHT-004`, `B3D-004` |
+| **5. Requiere `S3`** | Validación de URLs/MIME en servidor, subida binaria segura y carga de recursos/modelos externos | `SEG-005`, `GAL-001`, `GAL-003`, `B3D-005`, `MAP-003`/`MAP-009` (importación), `AMB-003`, `SYN-003` |
+| **6. Requiere varias etapas previas** | Capacidades integradoras que combinan combate, editor, iluminación o 3D completo | Etapa 3 (`1B` + `2B` + `S1-E/F`), Etapa 6 (`1A` + `4B` + `5` + `S2/S3`), Etapa 7 (`3` + `6` + `S3`) |
+| **7. Requiere decisión de diseño** | Definición funcional o arquitectónica previa a implementar | `B2D-004` (hex), `DAD-002` (macros), `CAM-003` (nick/failover DM), `AMB-003` (mapas animados), `B3D-007` (terreno IA `descartado`) |
 
 ---
 
 ## 2. Etapas de Desarrollo Ordenadas
 
-### Etapa 0 — Documentación y Auditoría *(Aprobada y fusionada — PR #9)*
-- **Objetivo:** Establecer la línea base verificada del código real, el inventario completo de 35 módulos, la deuda técnica, las dependencias y los criterios de aceptación.
-- **Entregables:**
-  - [MASTER_FEATURE_CATALOG.md](./MASTER_FEATURE_CATALOG.md) (35 módulos + Anexos 3A, 3B y 4).
-  - [PHASE_ROADMAP.md](./PHASE_ROADMAP.md) (Etapas 0–7 + Seguridad paralela + Reglas de trabajo).
-- **Auditoría ejecutada y deuda técnica registrada:**
-  - Validado `npm run check` (0 errores/advertencias), `node --test tests/board2d.test.ts tests/security.test.ts` (16/16 pasan) y `cargo test` (1/1 pasa).
-  - Documentadas las 6 duplicidades/inconsistencias (`VttBoard` vs `VttBoard3D`, `weather` legado vs `ambience`, `AssetsPropsModal` vs `SceneryGalleryModal`, `MonsterTemplate` sin `model_id`, `handleQuickRoll` vs `handleRollFormula`, `CR_XP_MAP` duplicado y `"srd-wolf"`/`"srd-bugbear"` repetidos en `bestiary.rs`).
-  - Documentadas las vulnerabilidades críticas en `server/src/ws.rs`, `main.rs`, `db.rs` y `protocol.rs` (`Option<Option<T>>`).
-- **Criterios de aceptación (cumplidos):** Ambos documentos revisados y aprobados por el usuario y ChatGPT, fusionados en `main` mediante squash merge en el PR #9 (`ac683ce7543d6674ab55906dd2d75420f9e91340`) sin modificar código funcional. Los hitos de seguridad S1, S2 y S3 continúan pendientes.
+### Etapa 0 — Documentación, Auditoría Base e Ingeniería Inversa *(Aprobada — PR #9 + PR #15)*
+- **Objetivo:** Consolidar la línea base verificada del repositorio (`PR #9`), el progreso real de seguridad (`S1-A..S1-D`) y la especificación comparativa obtenida de las cinco plataformas de referencia (`PR #15`).
+- **Entregables:** [MASTER_FEATURE_CATALOG.md](./MASTER_FEATURE_CATALOG.md), [PHASE_ROADMAP.md](./PHASE_ROADMAP.md) y [docs/reverse-engineering/](./reverse-engineering/MASTER_REFERENCE_SPECIFICATION.md).
+- **Criterios de aceptación (cumplidos):** Etapa 0 fusionada en `PR #9`; `S1-A` (`PR #11`), `S1-B` (`f95669c`), `S1-C` (`PR #13`) y `S1-D` (`PR #14`) fusionados; investigación comparativa fusionada en `PR #15`.
 
 ---
 
-### Etapa 1 — Movimiento Táctico y Medición 2D *(Dividida en 1A y 1B por dependencias de seguridad)*
-- **Objetivo:** Separar el trabajo puro de geometría, medición e interfaz táctica (ejecutable en paralelo sin introducir confianza ciega en el cliente) de la validación autoritativa de movimientos en el servidor (bloqueada hasta cerrar **Hito S1**).
-- **IDs del catálogo cubiertos:** `MOV-001` a `MOV-006`, `MED-001` a `MED-004`, `B2D-003`, `B2D-004`, `PAR-001` a `PAR-003`.
+### Etapa 1 — Movimiento Táctico, Medición y Paridad Visual Cliente
 
-#### Subetapa 1A — Geometría, medición y UX visual de movimiento 2D *(Habilitada tras Etapa 0, sin bloqueo S1)*
-- **Alcance técnico:**
-  - Módulo puro de geometría táctica (`client/src/lib/geometry.ts`) para reglas de cuadrícula configurables (`dnd5e`, `euclidean`, `manhattan`, `free`) y preparación de cuadrícula hexagonal (`B2D-004`).
-  - Medición multi-segmento y recorridos por puntos de paso (*waypoints*) mostrando consumo frente a `sheet.speed` (`MOV-004`).
-  - Estela visual e interpolación suave (tween/lerp) en renderizado cliente (`MOV-005`) sin modificar reglas de permisos.
-  - Detección geométrica pura de tokens dentro de áreas de efecto (`MED-004`: círculo, cono, cubo, línea) para reutilización en Etapa 3.
-  - Pruebas unitarias de geometría, cálculo diagonal, waypoints, intersección AoE y cancelación con `Escape`.
-- **Rama pequeña sugerida:** `feat/tactical-geometry-and-waypoints`, `feat/aoe-token-intersection`.
-- **Dependencias:** Etapa 0 aprobada. *(No habilita ni da por cerrada la seguridad del movimiento en servidor.)*
-
-#### Subetapa 1B — Movimiento autoritativo en servidor y rechazo de movimientos ilegales *(BLOQUEADA por Hito S1 — Pendiente)*
-- **Alcance técnico:**
-  - Validación autoritativa en servidor de `move_token`, `move_tokens` y movimiento por teclado (`MOV-001`, `MOV-002`, `MOV-006`): identidad autenticada, propiedad del token o rol DM, bloqueo de capa y finitud de coordenadas (`NaN`/`Infinity`).
-  - Integración autoritativa con obstáculos, paredes, ventanas y puertas cerradas (`MOV-003`, `PAR-001`–`PAR-003`), considerando tamaño de token (`size > 1`).
-  - Protocolo de rechazo (`move_rejected`) con reversión limpia en el cliente y pruebas de sincronización y rechazo de movimientos ilegales.
-- **Rama pequeña sugerida:** `feat/movement-restrictions-and-server-validation`.
-- **Dependencias:** **Subetapa 1A** + **Hito S1 (Pendiente)** (`ADM-001`, `ADM-002`, `SEG-002`, `SEG-003`).
-- **Riesgos:** Desincronización entre posición optimista del cliente y rechazo del servidor por pared/capa bloqueada; se mitiga revirtiendo la vista local ante rechazo `move_rejected` y cubriendo con pruebas de integración.
-- **Criterios de aceptación (Etapa 1 completa):** Cero regresiones en `VttBoard.svelte`, `Escape` cancela sin emitir WS, medición coincide con `diagonal_rule`, y el servidor rechaza y revierte movimientos ilegales o no autorizados de jugadores.
-
----
-
-### Etapa 2 — Experiencia de Dados *(Dividida en 2A y 2B por dependencias de seguridad)*
-- **Objetivo:** Hacer configurable la visualización de tiradas sin interrumpir el flujo táctico ni forzar cambios de pestaña, separando las mejoras de interfaz local de las garantías de privacidad/RNG en servidor.
-- **IDs del catálogo cubiertos:** `DAD-001` a `DAD-004`, `CHT-002`, `UX-001`.
-
-#### Subetapa 2A — Interfaz flotante, preferencias, historial, animaciones y sonidos *(Habilitada tras Etapa 0, sin bloqueo S1)*
-- **Alcance técnico:**
-  - Unificar el flujo de presentación de `handleQuickRoll()` (`App.svelte:906-916`) y `handleRollFormula()` (`App.svelte:1534-1542`) respetando la preferencia del usuario.
-  - Implementar selector individual por jugador y DM: **modo dentro del chat**, **ventana flotante en esquina superior derecha** o ambos (sin forzar cambio a `sidebarTab = 'chat'` ni abrir `sidebarCollapsed` cuando se usa el modo flotante).
-  - Ventana flotante con tamaños **compacto** y **ampliado**, botones de **minimizar/expandir** e **historial de tiradas** en tiempo real de la sesión.
-  - Preferencias individuales de **animaciones configurables** y **sonidos configurables** (reparando de paso `playSfx('spell')` -> `'thunder'` en `lightning_triggered`).
-  - Diseño responsive validado en `1728×864`, `1280×800`, `1024×768`, `850×700` y temas claro/oscuro.
-- **Rama pequeña sugerida:** `feat/floating-dice-tray-and-preferences`.
-- **Dependencias:** Etapa 0 aprobada. *(No depende de nuevas garantías de autorización en servidor.)*
-
-#### Subetapa 2B — Tiradas secretas al DM autenticado y migración del RNG al servidor *(BLOQUEADA por Hito S1 — Pendiente)*
-- **Alcance técnico:**
-  - Enrutar tiradas secretas (`/gmroll`, `/gr` y `secret: true`) al emisor **y** a los DMs autenticados de la sala, sin filtrar nunca a otros jugadores ni reproducir pistas públicas.
-  - Derivar `sender` desde la sesión autenticada del socket (eliminando suplantación en `RollDice`).
-  - Migrar iniciativa (`rollTokenInitiative`, `handleRollSheetInitiative`) y recargas (`rollActionQuick`) desde `Math.random()` en cliente al motor del servidor (`server/src/dice.rs`).
-- **Rama pequeña sugerida:** `fix/secret-rolls-dm-routing-and-server-rng`.
-- **Dependencias:** **Subetapa 2A** + **Hito S1 (Pendiente)** (`ADM-001`, `ADM-002`, `SEG-003` y `SEG-004` alcance S1: tiradas secretas al emisor y DM autenticado).
-- **Riesgos:** Solapamiento de la ventana flotante con la barra superior o el zoom HUD en `850×700`, o fuga de tiradas secretas antes de autenticar el rol DM; mitigar validando las 4 resoluciones en ambos temas y bloqueando 2B detrás de S1.
-- **Criterios de aceptación (Etapa 2 completa):** En modo flotante ninguna tirada cambia `sidebarTab` ni abre `sidebarCollapsed`; las preferencias persisten por usuario; todas las tiradas de juego usan `dice.rs` y las secretas solo las ven el autor y el DM autenticado.
-
----
-
-### Etapa 3 — Resolución Automática de Combate
-- **Objetivo:** Permitir seleccionar un ataque, habilidad o conjuro, designar uno o varios objetivos o un área AoE, y resolver automáticamente tiradas, salvaciones, daño, resistencias y estados con autoridad del servidor.
-- **IDs del catálogo cubiertos:** `ATA-001`, `ATA-002`, `CON-001` a `CON-003`, `TAT-001`, `TAT-002`, `TSA-001`, `COM-001` a `COM-003`, `EFE-001` a `EFE-003`, `INI-001`, `INI-002`.
-- **Alcance técnico:**
-  - Normalizar modelo de datos en `protocol.ts` / `protocol.rs` / `dnd5e.ts` / `fiveEToolsImport.ts`:
-    - Unificar claves de atributo (`STR`..`CHA`) eliminando `'DES'`/`'SAB'`/`'ATAQUE'` en `STARTER_SPELLS_5E`.
-    - Añadir `resolution_type: 'attack' | 'save' | 'auto'`, `damage_type`, `half_on_save`, `is_healing`, `range_ft`, `aoe_shape`, `aoe_size_ft`, `upcast_formula`, `applied_condition` y `rounds`.
-    - Añadir defensas a `Token`/`CharacterSheet`/`MonsterTemplate`: `damage_resistances`, `damage_vulnerabilities`, `damage_immunities`, `condition_immunities`.
-  - Selector de objetivos individuales y modo de colocación de AoE (círculo, cono, cubo, línea) conectado a `MED-004`.
-  - Validación estricta para **no resolver como salvación un ataque con tirada de ataque ni viceversa**.
-  - Motor de resolución en servidor (`server/src/combat.rs` apoyado en `dice.rs`): ataque vs CA (ventaja/desventaja/bonificadores/críticos), salvación vs CD por objetivo, daño completo/mitad/nulo, aplicación de resistencias/vulnerabilidades/inmunidades y estados con duración.
-  - Flujo de **confirmación manual del DM** en casos ambiguos (borde de AoE, cobertura dudosa, objetivos ocultos) y **reversión/corrección** mediante snapshot previo de la operación.
-  - Tarjeta resumen detallada en chat (y visor flotante si aplica).
+#### Subetapa 1A — Geometría, Paridad Táctica 3D Cliente y UX Compacta *(Paralela — sin bloqueo de seguridad)*
+- **Prioridad:** Alta (`B3D-002`, `B3D-003`, `MED-*`, `MOV-004`, `UX-004`).
+- **Trazabilidad documental:** [QuarkMat](./reverse-engineering/REVERSE_ENGINEERING_QUARKMAT.md) (regla multi-unidad, AoE 3D fijables, ping `Alt+Click`, colapso solo-icono `850×700`); [Nivel20](./reverse-engineering/REVERSE_ENGINEERING_NIVEL20.md) (estela de movimiento, presets FPS/calidad); [Roll20](./reverse-engineering/REVERSE_ENGINEERING_ROLL20.md) (waypoints).
+- **Objetivo:** Completar el motor puro de geometría táctica, llevar las herramientas tácticas 2D al tablero 3D en el cliente y evitar compresión del lienzo en pantallas pequeñas (`850×700`).
+- **Alcance e IDs cubiertos:**
+  - `MED-001`, `MED-003`, `MED-004`, `MOV-004`, `MOV-005`: módulo puro `client/src/lib/geometry.ts` y `client/src/lib/aoe.ts` (reglas `dnd5e`, `euclidean`, `manhattan`, `free`), medición simultánea `ft`/`m`/`casillas`, waypoints con consumo frente a `sheet.speed`, estela/interpolación visual e intersección geométrica AoE.
+  - `B3D-001`, `B3D-002`, `B3D-003`: recálculo dinámico de `groundGeo` al cambiar rejilla/mapa, botón `Restablecer vista`, y paridad en `VttBoard3D.svelte` para regla multi-unidad, AoE fijables con borrado individual (`Borrar lo mío`/`Borrar todo`), ping `Alt+Click` y cancelación con `Escape`.
+  - `UX-004`: presets de calidad/FPS (`30/60/100/MAX`, `Sólo 2D..Alta`) y colapso de barra superior a solo-icono en `≤850 px` (inspirado en QuarkMat y Nivel20 VTT).
+- **Archivos previsibles:** `client/src/lib/geometry.ts`, `client/src/lib/aoe.ts`, `client/src/board/VttBoard.svelte`, `client/src/board/VttBoard3D.svelte`, `client/src/App.svelte`, `client/src/app.css`.
+- **Dependencias reales:** Etapa 0 aprobada. **Bloqueo de seguridad:** Ninguno (trabajo paralelo de cliente).
+- **Riesgos:** Divergencia entre coordenadas 2D (Pixi) y 3D (Three.js) o consumo GPU en equipos modestos; mitigar compartiendo funciones puras en `geometry.ts` y limitando FPS/calidad en `UX-004`.
+- **Criterios de aceptación:** Regla y AoE devuelven idénticas métricas (`ft/m/cas`) e intersecciones en 2D y 3D; `Escape` cancela sin emitir WS; sin compresión ni solapamientos en `1728×864`, `1280×800`, `1024×768`, `850×700` (temas claro y oscuro).
+- **Pruebas necesarias:** `npm run check`, `npm run build`, pruebas unitarias `node --test` para `geometry.ts`/`aoe.ts` y pruebas visuales 2D/3D en las 4 resoluciones.
 - **Ramas pequeñas sugeridas:**
-  1. `feat/combat-schema-normalization-and-defenses`
-  2. `feat/board-targeting-and-aoe-capture`
-  3. `feat/server-combat-resolution-and-revert`
-- **Dependencias:** **Subetapa 1B** (`MOV-003` + `MED-004`), **Subetapa 2B** (resultados/RNG servidor) y **Hito S1 (Pendiente)** (autorización WS, identidad del remitente y aislamiento de sala). No puede iniciarse sin S1 cerrado.
-- **Riesgos:** Complejidad de reglas D&D 5e con efectos especiales o conjuros sin daño; mitigar soportando confirmación DM y edición/reversión directa de cada objetivo.
-- **Criterios de aceptación:** Ningún ataque se resuelve como salvación ni viceversa; todas las tiradas y deducciones de PG ocurren en servidor; el DM puede revertir un lote completo restaurando PV y condiciones previas; pruebas unitarias en Rust y TypeScript cubren críticos, mitad por salvación, resistencias e inmunidades.
+  1. `feat/tactical-geometry-and-waypoints` (`MOV-004`, `MOV-005`, `MED-001`, `MED-004`)
+  2. `feat/3d-tactical-tools-and-grid-resize` (`B3D-002`, `B3D-003`)
+  3. `feat/ux-quality-fps-and-compact-850` (`UX-004`)
+
+#### Subetapa 1B — Movimiento, Colisiones, Barreras y Payloads Autoritativos *(BLOQUEADA por `S1-E`)*
+- **Prioridad:** Crítica/Alta (`SEG-002`, `MOV-001`–`MOV-003`, `MOV-006`, `PAR-001`–`PAR-003`, `TOK-001`).
+- **Trazabilidad documental:** [Roll20](./reverse-engineering/REVERSE_ENGINEERING_ROLL20.md) (*One-Way Barriers*, *Locked* doors, *Lines Block Movement*).
+- **Objetivo:** Hacer autoritativa en servidor toda mutación de posición, tamaño, paredes y puertas, cerrando las brechas de validación pendientes en `S1-E`.
+- **Alcance e IDs cubiertos:**
+  - `S1-E` (`SEG-002`, `TOK-001`, `INV-002`): deserializador `double_option` (`Option<Option<T>>`) en `UpdateToken`, validación de `NaN`/`Infinity` y rangos positivos en `BuyShopItem`/`GrantLoot`/`MoveToken`.
+  - `MOV-001`, `MOV-002`, `MOV-003`, `MOV-006`: validación en servidor de capas bloqueadas, paredes, puertas cerradas/bloqueadas (`Locked`) y barreras unidireccionales (`PAR-003`), considerando tokens `size > 1`, con respuesta `move_rejected` y reversión limpia en cliente.
+- **Archivos previsibles:** `server/src/protocol.rs`, `server/src/ws.rs`, `server/src/validation.rs`, `client/src/board/VttBoard.svelte`, `client/src/board/VttBoard3D.svelte`.
+- **Dependencias reales:** Subetapa 1A + **`S1-E` (Pendiente)**. **Bloqueo de seguridad:** `S1-E`.
+- **Riesgos:** Rebotes visuales si cliente y servidor discrepan en geometría de pared; mitigar unificando algoritmo de intersección segmento-caja y probando casos límite.
+- **Criterios de aceptación:** El servidor rechaza y revierte movimientos ilegales o con `NaN`/`Infinity`; `UpdateToken` borra campos con `null`; puertas `Locked` y barreras `one-way` se respetan en servidor y cliente.
+- **Pruebas necesarias:** `cargo test` (integración WS en servidor para `S1-E`, colisiones y `UpdateToken`), `npm run check`, pruebas cliente de `move_rejected` y teclado (`MOV-006`).
+- **Ramas pequeñas sugeridas:**
+  1. `security/s1-e-server-validation` (`SEG-002`, `TOK-001`, `INV-002`)
+  2. `feat/authoritative-movement-and-oneway-barriers` (`MOV-001`–`MOV-003`, `MOV-006`, `PAR-001`–`PAR-003`)
+
+---
+
+### Etapa 2 — Experiencia de Dados, Tiradas Rápidas y Comunicación
+
+#### Subetapa 2A — Visor Flotante de Dados, Preferencias, Barra Rápida y SFX *(Paralela — sin bloqueo de seguridad)*
+- **Prioridad:** Alta (`DAD-003`, `DAD-004`, `PER-005`, `ATA-002`, `AMB-002`).
+- **Trazabilidad documental:** [Nivel20](./reverse-engineering/REVERSE_ENGINEERING_NIVEL20.md) (cajón/ventana flotante de dados y pestaña `Acciones`); [QuarkMat](./reverse-engineering/REVERSE_ENGINEERING_QUARKMAT.md) (`Tiradas rápidas` 1-clic por ficha).
+- **Objetivo:** Mostrar resultados de dados en tiempo real sin interrumpir la pestaña lateral activa y mejorar los accesos rápidos del jugador.
+- **Alcance e IDs cubiertos:**
+  - `DAD-003`, `DAD-004` (Anexo B): unificar `handleQuickRoll()` y `handleRollFormula()`, añadir selector por usuario (`chat`, `floating`, `both`), ventana flotante superior derecha (compacta/ampliada, minimizar, historial) y preferencias de animación y SFX (reparando `'spell'` → `'thunder'` en `AMB-002`).
+  - `PER-005`, `ATA-002`: exponer salvaciones contra la muerte en `TokenActionBar` y botones rápidos 1-clic configurables por token.
+- **Archivos previsibles:** `client/src/App.svelte`, `client/src/components/FloatingDicePanel.svelte` (nuevo), `client/src/components/TokenActionBar.svelte`, `client/src/lib/audio.ts`.
+- **Dependencias reales:** Etapa 0 aprobada (`S1-D` ya entrega `/gmroll` al emisor y DM). **Bloqueo de seguridad:** Ninguno (UI cliente).
+- **Riesgos:** Solapamiento de la ventana flotante con la barra superior o el zoom HUD en `850×700`; mitigar validando las 4 resoluciones y ambos temas.
+- **Criterios de aceptación:** En modo flotante ninguna tirada cambia `sidebarTab` ni abre `sidebarCollapsed`; las tiradas secretas muestran insignia clara y no disparan SFX públicos en terceros.
+- **Pruebas necesarias:** `npm run check`, `npm run build`, pruebas visuales en las 4 resoluciones y temas claro/oscuro.
+- **Ramas pequeñas sugeridas:**
+  1. `feat/floating-dice-tray-and-preferences` (`DAD-003`, `DAD-004`, `AMB-002`)
+  2. `feat/token-quick-rolls-and-death-saves` (`PER-005`, `ATA-002`)
+
+#### Subetapa 2B — RNG Autoritativo en Servidor (`S1-F`) y Ampliación de Chat Privado *(BLOQUEADA por `S1-F` y `S1-E`)*
+- **Prioridad:** Crítica/Alta (`DAD-001`, `ATA-001`, `INI-001`, `INI-002`, `CHT-002`).
+- **Trazabilidad documental:** [Roll20](./reverse-engineering/REVERSE_ENGINEERING_ROLL20.md) (`/w`, `/sr`, `/ssr` sobre `/gmroll` ya cubierto en `S1-D`); [QuarkMat](./reverse-engineering/REVERSE_ENGINEERING_QUARKMAT.md) (`Pedir tirada` grupal).
+- **Objetivo:** Eliminar toda generación aleatoria en el navegador (`S1-F`) y completar las modalidades de chat privado sobre `S1-D`.
+- **Alcance e IDs cubiertos:**
+  - **`S1-F`** (`DAD-001`, `ATA-001`, `INI-001`): migrar `rollTokenInitiative`, `handleRollSheetInitiative` y recargas (`recharge`) desde `Math.random()` en cliente al motor `server/src/dice.rs`.
+  - `INI-002`: añadir solicitud grupal de tirada/iniciativa (`Pedir tirada`) con aviso interactivo y respuesta directa por `dice.rs`.
+  - `CHT-002`: implementar susurros `/w usuario` y modalidades `/sr` (confirmación sin resultado al jugador) y `/ssr` (solo visible al DM) validando destinatario y formato en servidor (`S1-E`), conservando `/gmroll` cubierto por `S1-D`.
+- **Archivos previsibles:** `server/src/dice.rs`, `server/src/ws.rs`, `server/src/protocol.rs`, `client/src/App.svelte`.
+- **Dependencias reales:** Subetapa 2A + `S1-D` (completado) + **`S1-F`** (RNG servidor) + **`S1-E`** (validación `/w`). **Bloqueo de seguridad:** `S1-F` y `S1-E`.
+- **Riesgos:** Fuga de susurros o tiradas `/sr`/`/ssr` por broadcast erróneo; mitigar replicando el patrón de pruebas reales WS de `s1d_secret_dice.rs`.
+- **Criterios de aceptación:** Cero `Math.random()` en tiradas de juego/iniciativa/recargas; `/w`, `/gmroll`, `/sr` y `/ssr` entregan únicamente a los destinatarios autorizados.
+- **Pruebas necesarias:** `cargo test` con suite de integración WS para `S1-F`, `/w`, `/sr` y `/ssr`; `npm run check`.
+- **Ramas pequeñas sugeridas:**
+  1. `security/s1-f-server-rng-initiative-recharge` (`DAD-001`, `ATA-001`, `INI-001`)
+  2. `feat/group-initiative-prompt-and-whispers` (`INI-002`, `CHT-002`)
+
+---
+
+### Etapa 3 — Resolución Automática de Combate y Daño desde Chat *(BLOQUEADA por 1B, 2B, `S1-E` y `S1-F`)*
+- **Prioridad:** Alta (`CON-002`, `CON-003`, `EFE-002`, `EFE-003`, `TAT-*`, `TSA-*`, `COM-*`).
+- **Trazabilidad documental:** [Nivel20](./reverse-engineering/REVERSE_ENGINEERING_NIVEL20.md) (botón `"Aplicar X como daño o curación"` en tarjetas de `tracking_log`) + Anexo A.
+- **Objetivo:** Permitir seleccionar objetivos o áreas AoE, resolver ataques/salvaciones en servidor sin confundir tipos de resolución y aplicar o revertir daño directamente desde tarjetas de tirada/combate.
+- **Alcance e IDs cubiertos:**
+  - `CON-002`, `EFE-002`: normalizar claves (`STR..CHA`), añadir `resolution_type: 'attack' | 'save' | 'auto'`, `damage_type`, `half_on_save`, `upcast_formula`, `applied_condition` y defensas (`damage_resistances`, `damage_vulnerabilities`, `damage_immunities`, `condition_immunities`).
+  - `COM-001`, `COM-002`: selector de objetivos individuales y captura AoE en 2D/3D conectado a `MED-004`.
+  - `TAT-001`, `TAT-002`, `TSA-001`, `COM-003`, `EFE-003`, `CON-003`: motor `server/src/combat.rs` apoyado en `dice.rs` (`S1-F`) y validado en servidor (`S1-E`), botón `"Aplicar daño/curación"` en tarjeta del chat con absorción por `temp_hp`, chequeo de concentración y snapshot reversible por el DM.
+- **Archivos previsibles:** `server/src/combat.rs` (nuevo), `server/src/protocol.rs`, `server/src/ws.rs`, `client/src/lib/dnd5e.ts`, `client/src/lib/fiveEToolsImport.ts`, `client/src/App.svelte`.
+- **Dependencias reales:** Subetapa 1B + Subetapa 2B + **`S1-E`** + **`S1-F`**. **Bloqueo de seguridad:** `S1-E` y `S1-F`.
+- **Riesgos:** Complejidad de reglas 5e o condiciones de carrera en PV; mitigar serializando mutaciones de PV en servidor y ofreciendo confirmación DM en casos ambiguos + reversión por snapshot.
+- **Criterios de aceptación:** Ningún ataque se resuelve como salvación ni viceversa; todas las tiradas y deducciones de PV ocurren en servidor; el DM revierte un lote completo restaurando PV y condiciones previas.
+- **Pruebas necesarias:** `cargo test` (críticos, mitad por salvación, resistencias/inmunidades/vulnerabilidades, reversión) y `npm run check`.
+- **Ramas pequeñas sugeridas:**
+  1. `feat/combat-schema-normalization-and-defenses` (`CON-002`, `EFE-002`)
+  2. `feat/board-targeting-and-aoe-capture` (`COM-001`, `COM-002`)
+  3. `feat/server-combat-resolution-and-chat-damage` (`TAT-001`, `TAT-002`, `TSA-001`, `COM-003`, `EFE-003`, `CON-003`)
 
 ---
 
 ### Etapa 4 — Editor de Mapas 2D *(Módulo Central Separado)*
-- **Objetivo:** Construir el módulo de autoría de mapas inspirado funcionalmente en Dungeondraft, Crosshead Studios y Nimblehold, separado del tablero de juego en vivo y conectado al modelo de escenas del VTT.
-- **IDs del catálogo cubiertos:** `MAP-001` a `MAP-008`, `TER-001` a `TER-004`, `EDI-001` a `EDI-003`, `PAR-004`, `OBJ-001`, `OBJ-002`, `GAL-003`, `DIB-002`.
-- **Alcance técnico:**
-  - Nueva vista/workspace `MapEditor.svelte` desacoplada de `VttBoard.svelte`.
-  - Herramientas de **terrenos** (pinceles, mezcla de texturas, montañas/laderas/elevaciones 2D, ríos/lagos/cascadas/costas, caminos/senderos).
-  - Herramientas de **habitaciones y edificios** (generación de suelos + paredes automáticas, paredes con estilo y pilares, puertas/ventanas, escaleras, techos/plantas).
-  - Herramientas de **objetos y decoración** (catálogo de recursos original, agrupación/prefabs, copiar/pegar/duplicar/rotar, recoloreado/variantes).
-  - **Capas**, **pila Deshacer/Rehacer** (`history.ts`), **guardado automático**, **plantillas** y **exportación/importación** (PNG, JSON nativo, `.dd2vtt`).
-  - Publicación directa como escena reutilizable consumible por el tablero 2D y preparada con metadatos de altura para 3D.
+
+#### Subetapa 4A — Lienzo del Editor, Herramientas Locales y Exportación Cliente *(Paralela tras 1A)*
+- **Prioridad:** Media (`MAP-001`, `MAP-003`–`MAP-006`, `MAP-009` export, `TER-*`, `EDI-*`, `PAR-004`, `OBJ-001`, `OBJ-002`).
+- **Trazabilidad documental:** [Dungeondraft](./reverse-engineering/REVERSE_ENGINEERING_DUNGEONDRAFT.md) (flujo suelo→muros→luz, *smart tiling*, `ScatterTool`, prefabs, `.dd2vtt`); [Nimblehold](./reverse-engineering/REVERSE_ENGINEERING_CROSSHEAD.md) (laderas, ríos/cascadas, edificios, recoloreado modular — `ANUNCIADA`); [QuarkMat](./reverse-engineering/REVERSE_ENGINEERING_QUARKMAT.md) (presets, undo/redo, `.qmtable.json`).
+- **Objetivo:** Construir el espacio de trabajo desacoplado `MapEditor.svelte` con herramientas de autoría 2D, historial undo/redo y exportación cliente sin depender de servidores hasta la publicación.
+- **Alcance e IDs cubiertos:** `MAP-001`, `MAP-004`, `MAP-005`, `MAP-006`, `TER-001`–`TER-004`, `EDI-001`–`EDI-003`, `PAR-004`, `OBJ-001`, `OBJ-002`, `DIB-002`, y exportadores cliente (`MAP-003` PNG/JSON/`.dd2vtt` y `MAP-009` mesa JSON).
+- **Archivos previsibles:** `client/src/editor/MapEditor.svelte`, `client/src/lib/history.ts`, `client/src/lib/uvttExport.ts`.
+- **Dependencias reales:** Subetapa 1A (`geometry.ts`, `PAR-*`). **Bloqueo de seguridad:** Ninguno para edición y exportación local.
+- **Riesgos:** Peso de proyectos grandes en memoria; mitigar con capas serializables compactas e historial acotado (`≥50` pasos).
+- **Criterios de aceptación:** Crear mapa con terreno, agua, camino, habitación con muros automáticos, puertas y muebles; deshacer/rehacer 50 pasos; exportar e reimportar `.dd2vtt` sin pérdida de rejilla ni paredes.
+- **Pruebas necesarias:** `npm run check`, `npm run build`, pruebas unitarias de `history.ts` y test de ida y vuelta `.dd2vtt`.
 - **Ramas pequeñas sugeridas:**
-  1. `feat/map-editor-shell-history-and-layers`
-  2. `feat/map-editor-terrain-water-and-paths`
-  3. `feat/map-editor-rooms-walls-and-portals`
-  4. `feat/map-editor-objects-prefabs-and-export`
-- **Dependencias:** **Subetapa 1A** (`PAR-*`, `B2D-*`) para prototipado de lienzo/herramientas locales del editor; **Hito S1 (Pendiente)** es obligatorio antes de habilitar guardado/publicación autorizada de escenas en servidor y **Hito S3 (Pendiente)** antes de subir/almacenar recursos externos o archivos binarios (`GAL-001`, `GAL-003`).
-- **Riesgos:** Peso de proyectos grandes en JSON/SQLite o texturas en WebGL; mitigar usando capas serializables compactas, compresión de texturas y guardado incremental.
-- **Criterios de aceptación:** Crear un mapa desde cero con terreno, agua, camino, habitación, puertas y muebles; deshacer/rehacer pasos; exportar `.dd2vtt`/JSON y cargarlo en el tablero 2D sin pérdida de paredes ni rejilla.
+  1. `feat/map-editor-shell-history-and-layers` (`MAP-001`, `MAP-006`, `DIB-002`)
+  2. `feat/map-editor-terrain-water-and-paths` (`TER-001`–`TER-004`)
+  3. `feat/map-editor-rooms-walls-and-portals` (`EDI-001`–`EDI-003`, `PAR-004`)
+  4. `feat/map-editor-objects-prefabs-and-export` (`MAP-003`–`MAP-005`, `MAP-009` export, `OBJ-001`, `OBJ-002`)
+
+#### Subetapa 4B — Guardado Validado, Escenas Reutilizables y Bibliotecas de Assets *(BLOQUEADA por `S1-E` y `S3`)*
+- **Prioridad:** Media (`MAP-002`, `MAP-007`, `MAP-008`, `MAP-009` import, `GAL-001`, `GAL-003`).
+- **Objetivo:** Conectar el editor con SQLite/escenas activas (`S1-E`) y habilitar subida/búsqueda segura de paquetes de recursos e importación de mesas (`S3`).
+- **Dependencias reales:** Subetapa 4A + **`S1-E`** (guardado y publicación autorizada/validada de escenas) + **`S3`** (validación MIME/URL y subida binaria multipart para `GAL-001`/`GAL-003`/`MAP-009` import).
+- **Criterios de aceptación:** Publicar un mapa del editor crea/actualiza escena autorizada en 2D/3D; subida e importación de assets rechazan URLs/MIME inseguros en servidor.
+- **Pruebas necesarias:** `cargo test` (validación payload y MIME/URL en servidor), `npm run check`.
+- **Ramas pequeñas sugeridas:**
+  1. `feat/map-editor-server-publish-and-autosave` (`MAP-002`, `MAP-007`, `MAP-008`) — requiere `S1-E`
+  2. `feat/secure-asset-uploads-and-library` (`GAL-001`, `GAL-003`, `MAP-009` import) — requiere `S3`
 
 ---
 
-### Etapa 5 — Escenarios Avanzados
-- **Objetivo:** Elevar la inmersión táctica y visual con iluminación diferenciada, visibilidad autoritativa en servidor, niebla persistente y efectos ambientales unificados.
-- **IDs del catálogo cubiertos:** `ILU-001` a `ILU-003`, `VIS-001` a `VIS-003`, `FOG-001`, `FOG-002`, `AMB-001` a `AMB-003`, `CAP-001` a `CAP-003`.
-- **Alcance técnico:**
-  - Diferenciar luz brillante/tenue y visión en oscuridad (`darkvision_ft`) en 2D/3D, más parpadeo opcional de fuentes.
-  - Añadir barreras unidireccionales y cerraduras en puertas (`PAR-002`, `PAR-003`).
-  - Sincronizar/filtrar niebla de guerra y visibilidad de tokens desde servidor (`FOG-002`) para que jugadores no reciban coordenadas de enemigos tras paredes o niebla no explorada.
-  - Consolidar `AmbientSettings` eliminando los campos legados `weather` y `ambient_light`, y añadir soporte opcional para mapas animados (`AMB-003`).
-  - Ocultación automática de capa `roofs` cuando un token entra en un edificio.
+### Etapa 5 — Escenarios Avanzados: Iluminación, Visibilidad y Niebla Autoritativa *(BLOQUEADA por `S2`; `ILU-003`/`AMB-001` por `S1-E`)*
+- **Prioridad:** Alta para visibilidad/niebla (`SEG-004` S2, `FOG-002`, `ILU-002`, `VIS-002`, `VIS-004`); Media para `CAP-004` y `ILU-003`; Baja para `AMB-003`.
+- **Trazabilidad documental:** [Roll20](./reverse-engineering/REVERSE_ENGINEERING_ROLL20.md) (*Bright/Low Light*, *Night Vision*, *Secret* doors, *Party Toolbox*, *Foreground*); [QuarkMat](./reverse-engineering/REVERSE_ENGINEERING_QUARKMAT.md) (`Ver como jugador`, ocultación total en DOM jugador); [Crosshead](./reverse-engineering/REVERSE_ENGINEERING_CROSSHEAD.md) (assets animados 3–5 s).
+- **Objetivo:** Blindar en servidor la visibilidad por rol y línea de visión, diferenciando iluminación brillante/tenue y visión en oscuridad.
+- **Alcance e IDs cubiertos:**
+  - **`S2`** (`SEG-004` alcance S2, `FOG-002`, `CAP-001`, `TOK-004`, `OBJ-003`, `CHT-004`, `PAR-002` puertas `Secret`, `VIS-004` «Ver como jugador» real, `EDI-002` ocultación de techos).
+  - `ILU-002`, `VIS-001`, `VIS-002`: luz brillante vs tenue y `darkvision_ft` en escala de grises.
+  - `CAP-004`: *Party Toolbox* para mover o dividir el grupo entre escenas (sobre `S1-B`/`S1-C` ya completados).
+  - `ILU-003`, `AMB-001`: consolidar `AmbientSettings` eliminando campos legados `weather`/`ambient_light` (validación `S1-E`).
+  - `AMB-003`: fondos/assets animados *(sujeto a decisión de diseño y validación `S3`)*.
+- **Archivos previsibles:** `server/src/ws.rs`, `server/src/state.rs`, `client/src/board/VttBoard.svelte`, `client/src/board/VttBoard3D.svelte`, `client/src/components/AmbiencePanel.svelte`.
+- **Dependencias reales:** Subetapa 1B + **`S2`** (visibilidad/filtrado); `S1-E` para `ILU-003`/`AMB-001`; `S3` para `AMB-003`.
+- **Riesgos:** Latencia al recalcular polígonos de visibilidad por jugador en servidor; mitigar cacheando geometría de muros y recalculando solo al mover tokens o abrir puertas.
+- **Criterios de aceptación:** Un jugador inspeccionando red/DOM nunca recibe tokens en capa `gm`, `hide_name` reales, pines/handouts ocultos, puertas secretas ni enemigos tras muros/niebla; «Ver como jugador» refleja exactamente la vista autoritativa.
+- **Pruebas necesarias:** `cargo test` (integración WS multi-rol para `S2`), `npm run check`, pruebas visuales 2D/3D de luz brillante/tenue y Darkvision.
 - **Ramas pequeñas sugeridas:**
-  1. `feat/bright-dim-light-and-darkvision`
-  2. `feat/server-fog-and-token-visibility-filtering`
-  3. `feat/ambience-consolidation-and-animated-maps`
-- **Dependencias:** Etapa 4 (mapas con edificios/puertas/alturas) y **Hito S2 (Pendiente)** (filtrado autoritativo por jugador y protección de secretos DM, heredando **Hito S1**). No puede cerrarse sin S2.
-- **Riesgos:** Coste de CPU al recalcular visibilidad por jugador en servidor; mitigar calculando por escena solo al mover tokens/abrir puertas y cacheando polígonos.
-- **Criterios de aceptación:** Un jugador no recibe en red tokens ocultos tras muros cerrados; Darkvision permite ver en escala de grises sin luz; puertas cerradas con llave solo las abre el DM.
+  1. `security/s2-server-scene-and-fog-filtering` (`SEG-004` S2, `FOG-002`, `TOK-004`, `OBJ-003`, `CHT-004`, `VIS-004`)
+  2. `feat/bright-dim-light-and-darkvision` (`ILU-002`, `VIS-001`, `VIS-002`, `EDI-002`)
+  3. `feat/party-toolbox-and-ambience-consolidation` (`CAP-004`, `ILU-003`, `AMB-001`)
+  4. `feat/animated-maps-and-assets` (`AMB-003`, tras decisión y `S3`)
 
 ---
 
-### Etapa 6 — Construcción y Experiencia 3D
-- **Objetivo:** Llevar el tablero 3D de estado experimental/parcial a paridad funcional real con el 2D, aprovechando alturas de terreno y edificios del editor.
-- **IDs del catálogo cubiertos:** `B3D-001` a `B3D-006`, `OBJ-001`, `TOK-003`, `GAL-002`.
-- **Alcance técnico:**
-  - Corregir redimensionado dinámico de `groundGeo` cuando cambia `grid.size` o dimensiones del mapa (`B3D-002`).
-  - Paridad de herramientas en 3D: regla, plantillas AoE, selector de objetivos, pines, dibujos, multiselección, arrastre de props y cancelación con `Escape` (`B3D-003`).
-  - Niebla de guerra real y recorte de visibilidad por paredes en 3D (`B3D-004`).
-  - Integrar `MonsterTemplate.model_id` con `miniaturesCatalog.ts` y unificar `AssetsPropsModal` + `SceneryGalleryModal`.
-  - Renderizar elevaciones/laderas y edificios multinivel provenientes del editor de mapas (`TER-002`, `EDI-002`) y añadir cargador validado de modelos `.glb`/`.gltf` (`B3D-005`).
+### Etapa 6 — Construcción y Experiencia 3D Avanzada
+- **Prioridad:** Alta para niebla 3D (`B3D-004`, tras `S2`); Media/Baja para `B3D-005`, `B3D-006`, `BES-003`.
+- **Trazabilidad documental:** [QuarkMat](./reverse-engineering/REVERSE_ENGINEERING_QUARKMAT.md) (niebla 3D en vivo, terrenos con relieve); [Nimblehold](./reverse-engineering/REVERSE_ENGINEERING_CROSSHEAD.md) (`ANUNCIADA` elevaciones/edificios). *(Nota: `B3D-007` Terreno IA queda `descartado`.)*
+- **Objetivo:** Completar la niebla real 3D con recorte por paredes y representar elevaciones, edificios multinivel y modelos externos validados.
+- **Alcance e IDs cubiertos:** `B3D-004` (niebla real 3D + recorte por paredes sobre `S2`), `B3D-006` + `VIS-003` (elevaciones, laderas y edificios multinivel desde Etapa 4), `B3D-005` (cargador `.glb`/`.gltf` validado tras `S3`), y unificación `MonsterTemplate.model_id` + `AssetsPropsModal`/`SceneryGalleryModal` (`BES-003`, `GAL-002`, `TOK-003` orientación 2D/peana).
+- **Archivos previsibles:** `client/src/board/VttBoard3D.svelte`, `client/src/lib/models3d/*`, `client/src/components/SceneryGalleryModal.svelte`, `client/src/components/AssetsPropsModal.svelte`.
+- **Dependencias reales:** Etapas 1A, 4B y 5; **`S2`** (para `B3D-004`); **`S3`** (para `B3D-005`).
+- **Riesgos:** Fugas de memoria WebGL o caída de FPS en GPU integradas; mitigar con caché/disposal estricto de geometrías y presets `UX-004`.
+- **Criterios de aceptación:** Cambiar 2D ↔ 3D conserva selección, herramientas, puertas, niebla autoritativa y objetivos sin fugas WebGL; modelos `.glb` respetan límites de tamaño/MIME (`S3`).
+- **Pruebas necesarias:** `npm run check`, `npm run build`, pruebas de estrés de memoria WebGL y regresión 2D/3D en las 4 resoluciones.
 - **Ramas pequeñas sugeridas:**
-  1. `fix/3d-grid-resize-and-tools-parity`
-  2. `feat/3d-fog-walls-and-props-editing`
-  3. `feat/3d-terrain-elevation-buildings-and-gltf`
-- **Dependencias:** **Subetapa 1B**, Etapa 4 y Etapa 5 (hereda **Hito S1** e **Hito S2**; la importación de recursos/modelos requiere **Hito S3**).
-- **Riesgos:** Fugas de memoria WebGL o caída de FPS en GPU integradas; mitigar con reutilización de geometrías/materiales, límite de luces activas y modos de calidad (`low`/`medium`/`high`).
-- **Criterios de aceptación:** Cambiar de vista 2D a 3D conserva selección, herramientas, puertas, niebla y objetivos de combate sin fugas de memoria WebGL.
+  1. `feat/3d-fog-walls-and-scenery-unification` (`B3D-004`, `BES-003`, `TOK-003`) — requiere `S2`
+  2. `feat/3d-terrain-elevation-buildings-and-gltf` (`B3D-005`, `B3D-006`, `VIS-003`) — requiere Etapa 4 y `S3`
 
 ---
 
 ### Etapa 7 — Integración General, Rendimiento y Auditoría Final
-- **Objetivo:** Consolidar arquitectura, persistencia, rendimiento, accesibilidad y cobertura integral de pruebas antes de cerrar versión estable.
-- **IDs del catálogo cubiertos:** `SYN-001` a `SYN-003`, `UX-001` a `UX-003`, `CMP-001`, `CMP-002`, `PER-004`, `PER-005`, `BES-001`.
-- **Alcance técnico:**
-  - Modularizar `server/src/ws.rs` (2.451 líneas) por dominios (`rest_api.rs`, `ws_combat.rs`, `ws_scene.rs`, `ws_campaign.rs`) y `client/src/App.svelte`.
-  - Robustecer `server/src/db.rs`: ejecución no bloqueante (`spawn_blocking`/worker), transacciones explícitas en borrados e importaciones, tabla de migraciones versionada, índices y manejo real de errores SQLite.
-  - Evitar pérdidas por `RecvError::Lagged` en WebSocket con resincronización automática y desalojo de salas inactivas en `AppState.rooms`.
-  - Completar categorías `class`/`race` en `compendium.rs`, corregir los IDs duplicados `"srd-wolf"`/`"srd-bugbear"` en `bestiary.rs` y añadir script `test` en `client/package.json`.
-  - Auditoría final de accesibilidad (teclado/ARIA/contraste en ambos temas) y pruebas de regresión 2D + 3D en las 4 resoluciones objetivo.
+- **Prioridad:** Media/Alta (`UX-002`, `UX-003`, `SYN-001`–`SYN-003`, `CMP-001`, `CMP-002`, `BES-001`, `BES-002`).
+- **Objetivo:** Consolidar modularidad, SQLite asíncrono, resincronización WS, compendio/bestiario y cobertura integral antes de cerrar versión estable.
+- **Alcance e IDs cubiertos:**
+  - `UX-002`: modularizar `server/src/ws.rs` y `client/src/App.svelte`.
+  - `SYN-001`, `UX-003`: tabla de versión de esquema, `spawn_blocking`/worker SQLite, manejo real de errores (`let _ = ...`), accesibilidad (teclado/ARIA/contraste).
+  - `SYN-002`, `SYN-003`: resincronización tras `RecvError::Lagged`, desalojo de salas inactivas, URLs de audio validadas (`S3`).
+  - `BES-001`, `BES-002`, `CMP-001`, `CMP-002`, `PER-004`: corregir IDs duplicados `"srd-wolf"`/`"srd-bugbear"` en `bestiary.rs`, unificar `CR_XP_MAP`, completar categorías `class`/`race` en `compendium.rs`, añadir script `test` en `client/package.json` y pruebas para `pdfSheetImporter.ts`.
+- **Dependencias reales:** Etapas 3 y 6 + cierre completo de `S1-E`, `S1-F`, `S2` y `S3`.
+- **Riesgos:** Regresiones al dividir archivos monolíticos (`ws.rs`, `App.svelte`); mitigar ejecutando toda la batería de integración WS/REST y E2E tras cada extracción.
+- **Criterios de aceptación:** `npm run check`, `npm run build`, pruebas cliente y `cargo test` ampliados pasan al 100%; auditoría final de seguridad, accesibilidad y rendimiento sin hallazgos críticos.
+- **Pruebas necesarias:** Suite completa `cargo test`, pruebas cliente, auditoría ARIA/contraste y regresión 2D/3D en las 4 resoluciones.
 - **Ramas pequeñas sugeridas:**
-  1. `refactor/server-modules-and-async-sqlite`
-  2. `feat/ws-resync-and-room-eviction`
-  3. `test/e2e-accessibility-and-performance-audit`
-- **Dependencias:** Etapas 3 y 6, y cierre completo de **Hito S1**, **Hito S2** e **Hito S3 (Pendiente)**.
-- **Criterios de aceptación:** `npm run check`, `npm run build`, pruebas de cliente y `cargo test` ampliados pasan al 100%; auditoría de seguridad y rendimiento sin hallazgos críticos abiertos.
+  1. `refactor/server-modules-and-async-sqlite` (`UX-002`, `SYN-001`, `UX-003`)
+  2. `feat/ws-resync-and-compendium-fixes` (`SYN-002`, `BES-001`, `BES-002`, `CMP-001`, `CMP-002`, `PER-004`)
+  3. `test/e2e-accessibility-and-performance-audit` (auditoría integral final)
 
 ---
 
-## 3. Línea de Trabajo Independiente: Seguridad Paralela *(Estado actual: Hitos S1, S2 y S3 Pendientes)*
+## 3. Línea de Trabajo Independiente: Seguridad Paralela *(Estado en `main` @ `0b52361`)*
 
-Esta línea corre **en paralelo** a las etapas funcionales y sus tres hitos (`S1`, `S2`, `S3`) —todos actualmente **pendientes**— actúan como **bloqueos reales** sobre cualquier implementación que requiera identidad autenticada, permisos DM/jugador, filtrado de secretos o mutaciones seguras en servidor:
-
-| Hito (Estado) | Qué desbloquea al cerrarse | Qué queda bloqueado mientras siga pendiente |
-|---|---|---|
-| **Hito S1 — Pendiente** | Autorización REST/WS (`ADM-001`, `ADM-002`, `SEG-001`, `SEG-002`), aislamiento de salas (`SEG-003`), anti-suplantación de `sender`, fix `Option<Option<T>>`, validación numérica/económica (`BuyShopItem`, `GrantLoot`), RNG servidor y **`SEG-004` alcance S1** (`private_notes` en REST/WS y enrutamiento secreto de `/gmroll` solo a emisor y DM autenticado). | **Subetapa 1B** (movimiento autoritativo), **Subetapa 2B** (tiradas secretas al DM y RNG servidor), **Etapa 3** (combate automático), y guardado/publicación autorizada de escenas en **Etapa 4**. |
-| **Hito S2 — Pendiente** | **`SEG-004` alcance S2**: filtrado autoritativo de escena y visibilidad del DM en servidor (tokens en capa `gm`, enmascaramiento de `hide_name` y ficha privada, pines ocultos, broadcast filtrado de handouts y tokens fuera de línea de visión / tras muros `FOG-002`). | **Etapa 5** (escenarios avanzados, niebla y visibilidad autoritativa) y cierre de paridad de niebla en **Etapa 6**. |
-| **Hito S3 — Pendiente** | Validación de URLs/MIME en servidor, almacenamiento seguro de recursos subidos y saneamiento completo de `AssetsPropsModal` / `localStorage`. | Carga segura de assets/modelos externos en **Etapas 4 y 6** y cierre de **Etapa 7**. |
-
-| Área de seguridad | Brecha actual detectada en auditoría | Acción requerida | Hito límite |
+| Hito | Estado real en `main` | Qué cubre / desbloquea | Qué permanece bloqueado mientras siga pendiente |
 |---|---|---|---|
-| **Autenticación y sesiones** | `gm_secret` en texto plano solo al enviar `Join`; si está vacío cualquiera entra como DM; sin tokens para REST. | Emitir token/sesión firmada por conexión y sala; exigir política segura cuando no hay PIN; verificación en tiempo constante / hash. | **Hito S1 (Pendiente)** |
-| **Autorización REST y WS** | Ningún endpoint `/api/*` exige auth; `allowed_gm` nunca se comprueba tras `Join`; `POST /api/campaigns` usa `INSERT OR REPLACE`. | Middleware/guardas de rol DM o propietario en cada mutación WS y REST; prohibir sobrescritura de campañas/manuales builtin. | **Hito S1 (Pendiente)** |
-| **Aislamiento de salas** | `SwitchScene` (`ws.rs:1645`) carga cualquier `scene_id` de la DB sin comprobar `room_id`. | Validar `scene.room_id == current_room.id` en cada operación de escena, handout o token. | **Hito S1 (Pendiente)** |
-| **Anti-suplantación de remitentes** | `Chat`, `RollDice` y `PingMap` aceptan `sender` arbitrario enviado por el cliente. | Ignorar `sender` entrante para identidad y derivarlo siempre del `RoomUser` autenticado en servidor. | **Hito S1 (Pendiente)** |
-| **Protección de info privada (alcance S1: sesión, campaña y tiradas)** | `CampaignInfo.private_notes` expuesto en `GET /api/campaigns`, `Welcome` y `CampaignUpdated`; `/gmroll` y `secret: true` no se enrutan al DM autenticado. | Omitir `private_notes` para no-DM en REST/WS y enrutar tiradas secretas únicamente al emisor y DMs autenticados (`SEG-004` alcance S1). | **Hito S1 (Pendiente)** |
-| **Filtrado de escena DM y visibilidad (alcance S2)** | Tokens en capa `gm`, nombre/ficha real de `hide_name`, pines ocultos, broadcasts sin filtrar en `UpsertHandout`/`DeleteHandout`/`ShowHandoutToPlayers` y enemigos tras muros/niebla se envían íntegros a jugadores. | Proyectar payloads de escena por rol en servidor (`filter_for_player`) antes de serializar REST/WS (`SEG-004` alcance S2 y `FOG-002`). | **Hito S2 (Pendiente)** |
-| **Validación de acciones en servidor** | `BuyShopItem` acepta `price_gp < 0`; `GrantLoot` solo da ítems a `token_ids[0]` y acepta monedas negativas; `UpdateToken` tiene bug `Option<Option<T>>`; `NaN`/`Infinity` sin validar. | Deserializador `double_option`, validación de rangos/finitud y enums tipados, RNG en servidor para iniciativa/combate/recargas. | **Hito S1 (Pendiente)** |
-| **Seguridad de recursos y archivos** | Sin endpoint seguro de subida binaria; URLs en `POST /api/assets` sin validación servidor; `AssetsPropsModal` pasa URL sin `sanitizeMediaUrl` en un flujo. | Validar esquemas/tamaño/MIME en servidor y cliente; sanitizar `localStorage` macros y URLs antes de persistir o renderizar. | **Hito S3 (Pendiente)** |
+| **S1-A — Identidad y sesiones** | **Completado** (PR #11 `067b224`) | Argon2id, tokens firmados (`auth.rs`), invitaciones, rate limiter (`s1a_auth.rs`). | — |
+| **S1-B — Autorización REST y WS** | **Completado** (`f95669c`) | Authz DM/propietario en REST y WS, propiedad de tokens, transacciones (`s1b_authz.rs`). | — |
+| **S1-C — Aislamiento y privacidad DM** | **Completado** (PR #13 `a0a8fa8`) | Aislamiento `room_id`, broadcasts y `private_notes` proyectados (`s1c_isolation.rs`). | — |
+| **S1-D — Tiradas secretas `/gmroll`** | **Completado** (PR #14 `4f2c1d1`) | Entrega exclusiva de `/gmroll` al emisor y DM autenticado (`s1d_secret_dice.rs`). | — |
+| **S1-E — Validación de entradas/acciones en servidor** | **Pendiente** | Fix `Option<Option<T>>` (`UpdateToken`), rangos (`BuyShopItem`/`GrantLoot`), `NaN`/`Infinity`, colisiones contra muros/puertas y validación de comandos/guardado. | **Subetapa 1B**, validación de daño en **Etapa 3**, guardado validado en **Etapa 4B**, consolidación `ILU-003`/`AMB-001` y `/w` (`CHT-002`). |
+| **S1-F — RNG autoritativo del servidor** | **Pendiente** | Eliminar `Math.random()` en cliente para iniciativa, recargas de habilidades y resolución de combate usando `server/src/dice.rs`. | **Subetapa 2B** (iniciativa/recargas/prompt grupal) y tiradas de combate en **Etapa 3**. |
+| **Hito S1 global** | **Incompleto** | Cierre integral del primer bloque de seguridad en servidor. | No puede declararse cerrado hasta completar **S1-E** y **S1-F**. |
+| **Hito S2 — Visibilidad y filtrado de escena DM** | **Pendiente** | Proyección `filter_for_player` para capa `gm`, `hide_name`, pines/handouts ocultos, puertas `Secret` y tokens fuera de línea de visión / tras niebla (`FOG-002`, `VIS-004`). | **Etapa 5** completa y niebla 3D autoritativa (`B3D-004`) en **Etapa 6**. |
+| **Hito S3 — Seguridad de recursos y archivos** | **Pendiente** | Validación espejo de URLs/MIME en servidor, endpoint multipart seguro, límites de `.glb`/medios animados y saneamiento completo de `AssetsPropsModal` / `localStorage`. | Carga/importación segura de assets y mesas en **Etapa 4B**, mapas animados (`AMB-003`), modelos `.glb` (`B3D-005`) y cierre de **Etapa 7**. |
+
+| Área de seguridad | Estado actual en `main` (`0b52361`) | Acción pendiente | Hito límite |
+|---|---|---|---|
+| **Autenticación, authz REST/WS, aislamiento y `/gmroll`** | **Mitigado** (`S1-A` a `S1-D` fusionados con suites `s1a`..`s1d`). | Mantener cobertura en nuevas mutaciones. | **Completado (`S1-A..D`)** |
+| **Validación de payloads y colisiones en servidor** | `BuyShopItem`/`GrantLoot`, `Option<Option<T>>` en `UpdateToken`, `NaN`/`Infinity` y colisión contra paredes/puertas sin validar en servidor. | Implementar `double_option`, validación de finitud/rangos y colisiones autoritativas en `ws.rs`/`validation.rs`. | **S1-E (Pendiente)** |
+| **RNG autoritativo de juego** | Iniciativa y recargas siguen usando `Math.random()` en cliente. | Migrar iniciativa, recargas y tiradas de combate a `server/src/dice.rs`. | **S1-F (Pendiente)** |
+| **Filtrado de escena DM y visibilidad** | Tokens en capa `gm`, `hide_name` reales, pines ocultos, broadcasts de handouts y enemigos tras muros/niebla se envían sin recorte espacial. | Implementar proyección por rol y línea de visión (`filter_for_player`, `FOG-002`). | **Hito S2 (Pendiente)** |
+| **Seguridad de recursos y archivos** | Sin endpoint binario multipart; falta validación espejo de URLs/MIME en servidor y saneamiento puntual en `AssetsPropsModal` / `localStorage`. | Validar esquemas/tamaño/MIME en servidor y cliente antes de persistir o renderizar medios. | **Hito S3 (Pendiente)** |
 
 ---
 
-## 4. Decisiones que Requieren Confirmación (Usuario + ChatGPT)
+## 4. Decisiones que Requieren Confirmación (Usuario + Revisión Técnica)
 
-*(Ninguna de estas 7 decisiones está aprobada ni implementada. Las alternativas técnicas se incluyen únicamente como referencia para facilitar la revisión.)*
+*(Ninguna de estas decisiones está aprobada ni implementada. Se conservan las 7 decisiones originales de Etapa 0 y se añaden las 5 decisiones de diseño identificadas en el PR #15.)*
 
-1. **Política de autenticación sin PIN de DM:** Cuando una campaña se crea sin `gm_secret`, ¿cualquiera puede reclamar rol DM al conectarse (solo recomendado para mesas locales confiables) o debe generarse automáticamente un código de anfitrión/DM obligatorio?
-   - *Alternativa técnica sugerida (pendiente de aprobación):* Generar automáticamente un código DM aleatorio al crear la campaña cuando el campo quede vacío y permitir desactivar el requisito solo con una bandera explícita de "mesa local abierta".
-2. **Autoridad del movimiento frente a paredes:** Si un jugador intenta mover su token a través de una pared cerrada, ¿el servidor debe **bloquear y revertir** el movimiento por defecto con un botón de "DM permite atravesar / modo fantasma", o solo bloquear en cliente cuando esté activado en la escena?
-   - *Alternativa técnica sugerida (pendiente de aprobación):* Validar la colisión en servidor por defecto cuando `walls` estén presentes y ofrecer al DM un interruptor temporal por token o escena para ignorar obstáculos.
-3. **Resolución automática de combate — umbral de confirmación:** En conjuros AoE o ataques automáticos, ¿aplicar daño inmediatamente tras confirmar el lanzador (con botón de "Deshacer/Revertir" para el DM) o abrir una pausa previa de aprobación del DM por defecto?
-   - *Alternativa técnica sugerida (pendiente de aprobación):* Ejecución directa para ataques simples confirmados por el lanzador con snapshot reversible por el DM, reservando pausa previa opcional cuando haya objetivos ocultos o casos ambiguos.
-4. **Criterio de intersección en AoE:** Para conos, círculos y líneas sobre cuadrícula 5e, ¿usar criterio "toca la casilla/centro del token" (estilo D&D 5e en cuadrícula) o intersección geométrica exacta configurable por escena?
-   - *Alternativa técnica sugerida (pendiente de aprobación):* Soportar intersección geométrica de la huella del token (`size × grid.size`) con parámetro configurable por escena (`grid_cell` vs `exact_geometry`).
-5. **Almacenamiento de recursos e imágenes del Editor de Mapas:** ¿El editor guardará los assets subidos por el usuario como archivos en disco gestionados por el servidor (nuevo endpoint autenticado `/api/uploads`) o manteniendo URLs/WebP optimizados en SQLite?
-   - *Alternativa técnica sugerida (pendiente de aprobación):* Guardar archivos binarios en un directorio gestionado por el servidor con hash/MIME validado tras Hito S3 y almacenar solo metadatos y rutas relativas en SQLite.
-6. **Alcance del soporte 3D:** ¿Priorizar modelos procedurales ligeros + importación `.glb`/`.gltf` opcional en Etapa 6, o mantener exclusivamente el catálogo procedural propio ampliado?
-   - *Alternativa técnica sugerida (pendiente de aprobación):* Mantener el catálogo procedural como base ligera y añadir cargador `.glb`/`.gltf` optativo con límite de triángulos/tamaño en Etapa 6.
-7. **Persistencia de historial de chat y macros:** ¿Guardar historial de chat y macros en SQLite por campaña/usuario en lugar de memoria volátil y `localStorage`?
-   - *Alternativa técnica sugerida (pendiente de aprobación):* Persistir últimos mensajes de chat por campaña en SQLite (filtrando susurros/secretos) y sincronizar macros por perfil sin perder caché local de respaldo.
+1. **Política de autenticación sin PIN de DM** *(Etapa 0)*: cuando una campaña se crea sin contraseña/PIN de DM, ¿exigir código de anfitrión generado automáticamente o permitir mesa local abierta explícita?
+2. **Autoridad del movimiento frente a paredes** *(Etapa 0 — `S1-E`)*: si un jugador intenta cruzar una pared cerrada, ¿bloquear y revertir en servidor por defecto (con interruptor DM "modo fantasma") o solo advertir salvo activación por escena?
+3. **Umbral de confirmación en combate automático** *(Etapa 0 — Etapa 3)*: en AoE o ataques automáticos, ¿ejecutar con snapshot reversible por el DM o pausar para aprobación previa del DM?
+4. **Criterio de intersección en AoE** *(Etapa 0 — `MED-004`)*: ¿usar criterio "toca casilla/centro" o intersección geométrica exacta de la huella del token configurable por escena?
+5. **Almacenamiento de assets del Editor de Mapas** *(Etapa 0 — `S3`)*: ¿guardar archivos subidos en disco gestionado por servidor (`/api/uploads`) o mantener WebP/URLs optimizadas en SQLite?
+6. **Alcance del soporte 3D** *(Etapa 0 — Etapa 6)*: ¿combinar catálogo procedural ligero + cargador `.glb`/`.gltf` optativo en Etapa 6 o mantener solo el catálogo procedural?
+7. **Persistencia de historial de chat y macros** *(Etapa 0)*: ¿persistir últimos mensajes en SQLite (filtrando secretos) y sincronizar macros por perfil?
+8. **Soporte de cuadrícula hexagonal (`B2D-004`, PR #15):** dado que afecta medición, AoE, snap y renderizado 2D/3D (observado en QuarkMat y documentado en Roll20), ¿priorizar hexágonos en Etapa 1A/4 o posponerlo tras cerrar el editor cuadrado?
+9. **Sintaxis de macros rápidas (`DAD-002`, PR #15):** ¿adoptar un conjunto mínimo propio de atributos/acciones (estilo `Tiradas rápidas` 1-clic de QuarkMat) o compatibilidad parcial con referencias estilo Roll20 (`@{...}`/`%{...}`)?
+10. **Acceso rápido por nick y failover de DM (`CAM-003`, PR #15):** QuarkMat permite entrar sin cuenta y promueve al jugador más antiguo si cae el GM. En Tablero D&D (`S1-A` activo), ¿mantener estrictamente el secreto/token DM o permitir un modo optativo de "sala efímera con traspaso de anfitrión"?
+11. **Estrategia de mapas animados (`AMB-003`, PR #15):** frente al enfoque de Crosshead (animar assets individuales de 3–5 s para reducir peso) frente a fondos WebM/MP4 completos, ¿cuál formato priorizar tras `Hito S3`?
+12. **Confirmación de descarte de terreno 3D por IA (`B3D-007`, PR #15):** confirmar mantener `B3D-007` como `descartado` por coste, privacidad y dependencia de APIs externas.
 
 ---
 
 ## 5. Reglas de Organización del Trabajo (Obligatorias para Todas las Etapas)
 
 1. **No desarrollar varias funcionalidades grandes en una misma rama.**
-2. **Usar ramas pequeñas** por tarea o grupo estrechamente relacionado (`feat/...`, `fix/...`, `docs/...`).
+2. **Usar ramas pequeñas** por tarea o grupo estrechamente relacionado (`feat/...`, `fix/...`, `security/...`, `docs/...`).
 3. **Nunca trabajar directamente sobre `main`.**
 4. **No fusionar PR sin autorización explícita del usuario.**
 5. **Mantener compatibilidad** con las funciones ya existentes.
 6. **No reemplazar módulos funcionales** sin justificarlo previamente.
 7. **Agregar pruebas unitarias y funcionales** por cada cambio de lógica o protocolo.
-8. **Ejecutar `npm run check`** en `client/` antes de cada commit/PR.
-9. **Ejecutar `npm run build`** en `client/` para verificar empaquetado de producción.
-10. **Ejecutar las pruebas pertinentes del cliente y servidor** (`node --test ...` y `cargo test`).
+8. **Ejecutar `npm run check`** en `client/` antes de cada commit/PR de código.
+9. **Ejecutar `npm run build`** en `client/` para verificar empaquetado de producción en ramas de código.
+10. **Ejecutar las pruebas pertinentes del cliente y servidor** (`node --test ...` y `cargo test`) en ramas de código.
 11. **Validar en navegador** las resoluciones habituales: `1728×864`, `1280×800`, `1024×768` y `850×700`.
 12. **Verificar temas claro y oscuro** en cada cambio de interfaz.
 13. **Probar regresiones 2D y 3D** antes de dar por cerrada una etapa.
@@ -279,14 +323,13 @@ Esta línea corre **en paralelo** a las etapas funcionales y sus tres hitos (`S1
 
 ---
 
-## 6. Registro de Verificación de la Etapa 0
+## 6. Registro de Verificación Documental
 
-### Pruebas realmente ejecutadas en esta auditoría
-- `client/`: `npm run check` (`svelte-check --tsconfig ./tsconfig.app.json && tsc -p tsconfig.node.json`) — **Pasó** (0 errores, 0 advertencias).
-- `client/`: `node --test tests/board2d.test.ts tests/security.test.ts` — **16/16 pruebas pasaron**.
-- `server/`: `cargo test` — **1/1 prueba pasó** (`dice::tests::parses_standard_and_advantage_rolls`).
+### Base heredada verificada en `main` (Etapa 0 + PRs #11, #13, #14, #15)
+- En Etapa 0 (`PR #9`) se ejecutaron `npm run check`, `node --test tests/board2d.test.ts tests/security.test.ts` (16/16) y `cargo test` (1/1).
+- En los PRs posteriores fusionados en `main` (`0b52361`) se incorporaron suites de integración en servidor para `S1-A` (`s1a_auth.rs`), `S1-B` (`s1b_authz.rs`), `S1-C` (`s1c_isolation.rs`) y `S1-D` (`s1d_secret_dice.rs`), más la documentación de ingeniería inversa (`PR #15`). *Nota: en esta actualización documental no se re-ejecutaron las pruebas de compilación ni la auditoría completa del código fuente.*
 
-### Pruebas propuestas (no ejecutadas en esta tarea documental)
-- `npm run build` (no requerido al no modificar código fuente en esta rama documental; obligatorio en toda rama de código).
-- Pruebas visuales en navegador en `1728×864`, `1280×800`, `1024×768`, `850×700` y temas claro/oscuro.
-- Pruebas multicliente WebSocket de autorización, aislamiento de salas y regresión 2D/3D.
+### Validaciones ejecutadas en esta rama documental (`docs/update-feature-catalog-and-roadmap`)
+- `git status` y `git diff --check` (0 errores de formato o espacios).
+- Validación de alcance exclusivo en `docs/MASTER_FEATURE_CATALOG.md` y `docs/PHASE_ROADMAP.md` (sin cambios funcionales).
+- Validación de enlaces Markdown relativos, unicidad de identificadores del catálogo, correspondencia 100% de IDs entre roadmap y catálogo, coherencia de estados/dependencias `S1-A..F`, `S2`, `S3` y codificación UTF-8 limpia.
