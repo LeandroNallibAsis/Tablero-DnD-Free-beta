@@ -816,6 +816,13 @@ pub enum ClientMessage {
         #[serde(default)]
         secret: bool,
     },
+    RollInitiative {
+        token_id: String,
+    },
+    RollRecharge {
+        token_id: String,
+        action_id: String,
+    },
     MoveToken { id: String, x: f64, y: f64 },
     MoveTokens { moves: Vec<TokenMove> },
     DuplicateToken { id: String },

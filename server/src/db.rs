@@ -746,6 +746,56 @@ impl Db {
         tx.commit().is_ok()
     }
 
+    /// Persiste atómicamente un lote de tokens verificando que todos pertenecen a la escena y sala activas.
+    pub fn save_tokens_in_scene(&self, room_id: &str, scene_id: &str, tokens: &[Token]) -> bool {
+        if tokens.is_empty() {
+            return true;
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let Ok(tx) = conn.transaction() else {
+            return false;
+        };
+        let scene_in_room: bool = tx
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM scenes WHERE id = ?1 AND room_id = ?2)",
+                params![scene_id, room_id],
+                |r| r.get(0),
+            )
+            .unwrap_or(false);
+        if !scene_in_room {
+            return false;
+        }
+
+        for token in tokens {
+            let Ok(json) = serde_json::to_string(token) else {
+                return false;
+            };
+            let existing_loc: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT t.scene_id, s.room_id FROM tokens t JOIN scenes s ON t.scene_id = s.id WHERE t.id = ?1",
+                    params![&token.id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .unwrap_or(None);
+            if let Some((existing_scene, existing_room)) = existing_loc {
+                if existing_room != room_id || existing_scene != scene_id {
+                    return false;
+                }
+            }
+            if tx
+                .execute(
+                    "INSERT OR REPLACE INTO tokens (id, scene_id, data_json) VALUES (?1, ?2, ?3)",
+                    params![&token.id, scene_id, json],
+                )
+                .is_err()
+            {
+                return false;
+            }
+        }
+        tx.commit().is_ok()
+    }
+
     pub fn delete_token(&self, room_id: &str, token_id: &str) -> bool {
         let conn = self.conn.lock().unwrap();
         conn.execute(

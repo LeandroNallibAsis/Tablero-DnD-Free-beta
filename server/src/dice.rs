@@ -1,6 +1,103 @@
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 
+/// Fuente autoritativa de números aleatorios en el servidor.
+pub trait DiceRng: Send + Sync {
+    /// Genera un entero aleatorio uniforme dentro del rango inclusivo `low..=high`.
+    fn roll_inclusive(&self, low: i32, high: i32) -> i32;
+}
+
+/// Implementación de producción respaldada por el CSPRNG del hilo (`rand::rng()`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemDiceRng;
+
+impl DiceRng for SystemDiceRng {
+    fn roll_inclusive(&self, low: i32, high: i32) -> i32 {
+        assert!(low <= high, "invalid inclusive range: {}..={}", low, high);
+        let mut rng = rand::rng();
+        rng.random_range(low..=high)
+    }
+}
+
+/// Genera un entero aleatorio en `low..=high` usando el RNG del sistema.
+pub fn roll_inclusive(low: i32, high: i32) -> i32 {
+    SystemDiceRng.roll_inclusive(low, high)
+}
+
+/// Calcula el modificador D&D 5e de una característica (`floor((score - 10) / 2)`).
+pub fn ability_modifier(score: i32) -> i32 {
+    (score - 10).div_euclid(2)
+}
+
+/// Formatea la fórmula informativa de iniciativa `1d20+X` o `1d20-X`.
+pub fn format_initiative_formula(dex_mod: i32) -> String {
+    if dex_mod >= 0 {
+        format!("1d20+{}", dex_mod)
+    } else {
+        format!("1d20{}", dex_mod)
+    }
+}
+
+/// Parsea el umbral mínimo en `1d6` para una regla de recarga (`4-6`, `5-6` o `6`).
+pub fn parse_recharge_threshold(raw: &str) -> Option<i32> {
+    let normalized: String = raw
+        .trim()
+        .replace(['–', '—'], "-")
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    match normalized.as_str() {
+        "4-6" => Some(4),
+        "5-6" => Some(5),
+        "6" | "6-6" => Some(6),
+        _ => None,
+    }
+}
+
+/// Resultado de una tirada autoritativa de iniciativa en el servidor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitiativeRollOutcome {
+    pub d20: i32,
+    pub dex_mod: i32,
+    pub total: i32,
+    pub formula: String,
+}
+
+/// Calcula una tirada autoritativa `1d20 + mod(DEX)` a partir de la Destreza almacenada.
+pub fn roll_initiative_from_dex(dex: i32, rng: &dyn DiceRng) -> InitiativeRollOutcome {
+    let dex_mod = ability_modifier(dex);
+    let d20 = rng.roll_inclusive(1, 20);
+    InitiativeRollOutcome {
+        d20,
+        dex_mod,
+        total: d20.saturating_add(dex_mod),
+        formula: format_initiative_formula(dex_mod),
+    }
+}
+
+/// Resultado de una tirada autoritativa de recarga `1d6` en el servidor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RechargeRollOutcome {
+    pub d6: i32,
+    pub threshold: i32,
+    pub recharged: bool,
+}
+
+/// Evalúa una tirada autoritativa `1d6` contra una regla de recarga válida (`4-6`, `5-6` o `6`).
+pub fn roll_recharge_with_rule(
+    recharge_rule: &str,
+    rng: &dyn DiceRng,
+) -> Result<RechargeRollOutcome, &'static str> {
+    let threshold = parse_recharge_threshold(recharge_rule)
+        .ok_or("La acción no posee una regla de recarga 1d6 válida (4-6, 5-6 o 6).")?;
+    let d6 = rng.roll_inclusive(1, 6);
+    Ok(RechargeRollOutcome {
+        d6,
+        threshold,
+        recharged: d6 >= threshold,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DieValue {
     pub value: i32,
@@ -179,6 +276,36 @@ pub fn roll_expression(expr: &str, secret: bool) -> Result<DiceRollResult, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct FixedRng {
+        values: Vec<i32>,
+        idx: AtomicUsize,
+    }
+
+    impl FixedRng {
+        fn new(values: Vec<i32>) -> Self {
+            Self {
+                values,
+                idx: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl DiceRng for FixedRng {
+        fn roll_inclusive(&self, low: i32, high: i32) -> i32 {
+            let pos = self.idx.fetch_add(1, Ordering::SeqCst);
+            let val = self.values[pos % self.values.len()];
+            assert!(
+                (low..=high).contains(&val),
+                "fixed rng value {} outside {}..={}",
+                val,
+                low,
+                high
+            );
+            val
+        }
+    }
 
     #[test]
     fn parses_standard_and_advantage_rolls() {
@@ -194,5 +321,60 @@ mod tests {
         let r3 = roll_expression("4dF", true).unwrap();
         assert!(r3.secret);
         assert!(r3.total >= -4 && r3.total <= 4);
+    }
+
+    #[test]
+    fn computes_ability_modifiers_and_initiative_outcomes() {
+        assert_eq!(ability_modifier(10), 0);
+        assert_eq!(ability_modifier(18), 4);
+        assert_eq!(ability_modifier(9), -1);
+        assert_eq!(ability_modifier(7), -2);
+        assert_eq!(format_initiative_formula(4), "1d20+4");
+        assert_eq!(format_initiative_formula(0), "1d20+0");
+        assert_eq!(format_initiative_formula(-2), "1d20-2");
+
+        let rng = FixedRng::new(vec![1, 20]);
+        let low = roll_initiative_from_dex(18, &rng);
+        assert_eq!(low.d20, 1);
+        assert_eq!(low.dex_mod, 4);
+        assert_eq!(low.total, 5);
+        assert_eq!(low.formula, "1d20+4");
+
+        let high = roll_initiative_from_dex(7, &rng);
+        assert_eq!(high.d20, 20);
+        assert_eq!(high.dex_mod, -2);
+        assert_eq!(high.total, 18);
+        assert_eq!(high.formula, "1d20-2");
+    }
+
+    #[test]
+    fn parses_recharge_thresholds_and_evaluates_boundaries() {
+        assert_eq!(parse_recharge_threshold("4-6"), Some(4));
+        assert_eq!(parse_recharge_threshold(" 4–6 "), Some(4));
+        assert_eq!(parse_recharge_threshold("5-6"), Some(5));
+        assert_eq!(parse_recharge_threshold("5 — 6"), Some(5));
+        assert_eq!(parse_recharge_threshold("6"), Some(6));
+        assert_eq!(parse_recharge_threshold("6-6"), Some(6));
+        assert_eq!(parse_recharge_threshold("Descanso Corto"), None);
+        assert_eq!(parse_recharge_threshold("3-6"), None);
+        assert_eq!(parse_recharge_threshold(""), None);
+
+        let rng_46 = FixedRng::new(vec![3, 4]);
+        let miss_46 = roll_recharge_with_rule("4-6", &rng_46).unwrap();
+        assert!(!miss_46.recharged);
+        assert_eq!(miss_46.d6, 3);
+        let hit_46 = roll_recharge_with_rule("4-6", &rng_46).unwrap();
+        assert!(hit_46.recharged);
+        assert_eq!(hit_46.d6, 4);
+
+        let rng_56 = FixedRng::new(vec![4, 5]);
+        assert!(!roll_recharge_with_rule("5-6", &rng_56).unwrap().recharged);
+        assert!(roll_recharge_with_rule("5-6", &rng_56).unwrap().recharged);
+
+        let rng_6 = FixedRng::new(vec![5, 6]);
+        assert!(!roll_recharge_with_rule("6", &rng_6).unwrap().recharged);
+        assert!(roll_recharge_with_rule("6", &rng_6).unwrap().recharged);
+
+        assert!(roll_recharge_with_rule("Descanso Corto", &rng_6).is_err());
     }
 }
