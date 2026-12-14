@@ -16,11 +16,12 @@ use crate::{
     },
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoomAudience {
     All,
     DmOnly,
     PlayersOnly,
+    SpecificUsers(HashSet<String>),
 }
 
 #[derive(Debug, Clone)]
@@ -97,6 +98,15 @@ impl RoomBroadcast {
             audience: RoomAudience::All,
             layers_state,
             visible_token_ids: Some(visible_token_ids),
+        }
+    }
+
+    pub fn for_users(message: ServerMessage, player_ids: HashSet<String>) -> Self {
+        Self {
+            message,
+            audience: RoomAudience::SpecificUsers(player_ids),
+            layers_state: HashMap::new(),
+            visible_token_ids: None,
         }
     }
 }
