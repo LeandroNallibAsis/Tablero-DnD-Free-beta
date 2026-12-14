@@ -722,15 +722,16 @@ async fn dm_private_data_never_reaches_players_over_ws_or_rest() {
     assert_eq!(dm_gm_mv["id"], "tok-gm");
     assert_no_broadcast_of_type(&mut p1_ws, &["token_moved", "tokens_moved"]).await;
 
-    // NextTurn: el mayor de iniciativa es tok-gm (30) -> DM ve active_turn_id="tok-gm", P1 ve null
+    // NextTurn: el mayor de iniciativa es tok-gm (30) -> DM ve active_turn_id="tok-gm", P1 no recibe señal de turno oculto
     dm_ws
-        .send(Message::Text(json!({ "type": "next_turn" }).to_string().into()))
+        .send(Message::Text(
+            json!({ "type": "next_turn" }).to_string().into(),
+        ))
         .await
         .unwrap();
     let dm_turn = recv_json_of_type(&mut dm_ws, "turn_updated").await;
-    let p1_turn = recv_json_of_type(&mut p1_ws, "turn_updated").await;
     assert_eq!(dm_turn["active_turn_id"], "tok-gm");
-    assert_eq!(p1_turn["active_turn_id"], Value::Null);
+    assert_no_broadcast_of_type(&mut p1_ws, &["turn_updated"]).await;
 
     // Ocultar capa rivals (tok-mystery visible -> oculto): P1 recibe token_removed; al revelar, tokens_added redactado
     dm_ws

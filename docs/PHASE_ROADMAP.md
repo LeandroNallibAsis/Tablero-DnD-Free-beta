@@ -2,10 +2,10 @@
 
 > **Repositorio:** `LeandroNallibAsis/Tablero-DnD-Free-beta`<br>
 > **Última actualización:** 2026-12-14<br>
-> **Rama base:** `main` (`8493dcb5b4e60d5b1c114a0259e644119a4157fa`, con PR #7, PR #8, PR #9, PR #11 [`S1-A`], `f95669c` [`S1-B`], PR #13 [`S1-C`], PR #14 [`S1-D`], PR #15, PR #16, PR #17 [`S1-E`] y PR #18 [`S1-F`, tip `b6dab4a`] fusionados)<br>
+> **Rama base:** `main` (`5737d319b195b34595ebc0aff84a7ac9bd903ce4`, con PR #19 [`docs/sync-s1-completion-state`] e Hito `S1` completo fusionados)<br>
 > **Documento hermano:** [MASTER_FEATURE_CATALOG.md](./MASTER_FEATURE_CATALOG.md)<br>
 > **Base comparativa externa (PR #15):** [MASTER_REFERENCE_SPECIFICATION.md](./reverse-engineering/MASTER_REFERENCE_SPECIFICATION.md) · [Nivel20](./reverse-engineering/REVERSE_ENGINEERING_NIVEL20.md) · [Roll20](./reverse-engineering/REVERSE_ENGINEERING_ROLL20.md) · [QuarkMat](./reverse-engineering/REVERSE_ENGINEERING_QUARKMAT.md) · [Crosshead/Nimblehold](./reverse-engineering/REVERSE_ENGINEERING_CROSSHEAD.md) · [Dungeondraft](./reverse-engineering/REVERSE_ENGINEERING_DUNGEONDRAFT.md)<br>
-> **Estado de ejecución:** Etapa 0 **aprobada y fusionada** (PR #9). En la línea paralela de seguridad, **`S1-A`, `S1-B`, `S1-C`, `S1-D`, `S1-E` (PR #17 `d9d8f66`) y `S1-F` (PR #18 `8493dcb`, tip `b6dab4a`) están completados e integrados en `main`**, cerrando el **Hito S1 global**. **`S2`** y **`S3`** permanecen pendientes.
+> **Estado de ejecución:** Etapa 0 **aprobada y fusionada** (PR #9). **Hito S1 global (`S1-A`..`S1-F`) completado e integrado en `main`**. En la rama actual (`security/s2-a-authoritative-visibility-projection`), **`S2-A` (proyección autoritativa de visibilidad espacial)** está implementado y verificado; el **Hito `S2` global** permanece **parcial/pendiente** (restan memoria explorada en servidor `FOG-001`, puertas secretas `PAR-002`, «Ver como jugador» `VIS-004`, luz/darkvision `ILU-002`/`VIS-002` y niebla 3D `B3D-004`) y **`S3`** permanece pendiente.
 
 ---
 
@@ -258,7 +258,7 @@ flowchart TD
 
 ---
 
-## 3. Línea de Trabajo Independiente: Seguridad Paralela *(Estado @ `main` `8493dcb` — Hito S1 completado)*
+## 3. Línea de Trabajo Independiente: Seguridad Paralela *(Base `main` `5737d31` + rama actual `S2-A`)*
 
 | Hito | Estado real | Qué cubre / desbloquea | Qué permanece bloqueado mientras siga pendiente |
 |---|---|---|---|
@@ -269,14 +269,15 @@ flowchart TD
 | **S1-E — Validación de entradas/acciones en servidor** | **Completado** (PR #17 `d9d8f66`) | `deserialize_double_option` (`UpdateToken`), finitud/rangos REST/WS (`server/src/validation.rs`), economía (`BuyShopItem`/`GrantLoot`), aritmética segura (`GroupHpAdjust`), colisiones muro/puerta en servidor y susurros `/w` (`s1e_validation.rs`). | — |
 | **S1-F — RNG autoritativo del servidor** | **Completado e integrado** (PR #18 `8493dcb`, tip `b6dab4a`) | RNG CSPRNG en servidor (`dice.rs`, `AppState.rng`) para iniciativa (`roll_initiative`), iniciativa atómica de patrulla (`save_tokens_in_scene`), recargas (`roll_recharge` con guardas de concurrencia), ataque/daño vía `roll_dice` y privacidad de iniciativa `rivals` en chat y `project_token_for_player()`; elimina `Math.random()` de `App.svelte` (`s1f_authoritative_rng.rs`). | — |
 | **Hito S1 global** | **Completado e integrado en `main`** | Cierre integral del primer bloque de seguridad en servidor (`S1-A..S1-F`). | — |
-| **Hito S2 — Visibilidad y filtrado de escena DM** | **Pendiente** | Proyección `filter_for_player` para capa `gm`, `hide_name`, pines/handouts ocultos, puertas `Secret` y tokens fuera de línea de visión / tras niebla (`FOG-002`, `VIS-004`). | **Etapa 5** completa y niebla 3D autoritativa (`B3D-004`) en **Etapa 6**. |
+| **S2-A — Proyección autoritativa de visibilidad espacial** | **Implementado en rama `security/s2-a-authoritative-visibility-projection`** *(pendiente de revisión/fusión)* | Módulo `server/src/visibility.rs` (`filter_for_player`, `filter_broadcast_for_player`, `compute_visible_token_ids_for_player`, `PlayerCombatView`, geometría pura con rango, cono `vision_angle` + `rotation`, muros/puertas cerradas, huella `size`, `FogReveal`, fail-closed ante `NaN`/`Infinity`), `SceneVisibilitySnapshot` y reconciliación incremental por conexión en `state.rs`/`ws.rs` sin filtrar posiciones, IDs, turnos ni progresión de rondas ocultas (`s2a_authoritative_visibility.rs`). | Pendiente integración en `main` y completado de las demás piezas de `S2`. |
+| **Hito S2 — Visibilidad y filtrado completo de escena DM** | **Parcial / Pendiente** | Con `S2-A` queda cubierta la proyección espacial autoritativa de tokens/turnos/eventos con niebla y muros; restan memoria explorada persistida por jugador en servidor (`FOG-001`), puertas/muros secretos (`PAR-002`), vista previa autoritativa «Ver como jugador» (`VIS-004`), luz brillante/tenue + `darkvision_ft` (`ILU-002`, `VIS-002`) y máscara 3D real (`B3D-004`). | **Etapa 5** completa y niebla 3D autoritativa (`B3D-004`) en **Etapa 6**. |
 | **Hito S3 — Seguridad de recursos y archivos** | **Pendiente** | Validación espejo de URLs/MIME en servidor, endpoint multipart seguro, límites de `.glb`/medios animados y saneamiento completo de `AssetsPropsModal` / `localStorage`. | Carga/importación segura de assets y mesas en **Etapa 4B**, mapas animados (`AMB-003`), modelos `.glb` (`B3D-005`) y cierre de **Etapa 7**. |
 
 | Área de seguridad | Estado actual | Acción pendiente | Hito límite |
 |---|---|---|---|
 | **Autenticación, authz REST/WS, aislamiento, `/gmroll`, validación `S1-E` y RNG `S1-F`** | **Mitigado e integrado en `main`** (`S1-A..F` hasta PR #18 `8493dcb` con suites `s1a`..`s1f`). | Mantener cobertura en nuevas mutaciones; completar UI de rollback/barreras en 1B y migrar `handleShortRest`/`rollDeathSave` de ficha si se integran en combate de Etapa 2/3. | **Completado (`Hito S1`)** |
 | **RNG autoritativo de juego** | Iniciativa, patrullas, recargas y tiradas de ataque/daño operan con `dice.rs` en servidor (`S1-F`). | Integrar tiradas futuras de combate automático (Etapa 3) y flujos locales secundarios de ficha (`handleShortRest`/`rollDeathSave`) sobre `dice.rs`. | **Completado (`S1-F`)** |
-| **Filtrado de escena DM y visibilidad** | Tokens en capa `gm`, `hide_name` reales, pines ocultos, broadcasts de handouts y enemigos tras muros/niebla se envían sin recorte espacial. | Implementar proyección por rol y línea de visión (`filter_for_player`, `FOG-002`). | **Hito S2 (Pendiente)** |
+| **Filtrado de escena DM y visibilidad espacial** | `S2-A` implementa `visibility.rs`, `PlayerCombatView` y reconciliación por conexión (`filter_for_player` / `filter_broadcast_for_player`): con `fog_enabled = true`, cada jugador recibe únicamente sus tokens, rivales en rango/cono/LoS/huella/`FogReveal` y eventos incrementales seguros sin fugar capas `gm`/ocultas, coordenadas ni turnos/rondas ocultas. | Persistir memoria explorada por jugador en servidor (`fog_explorer`), soportar muros/puertas `Secret` (`PAR-002`), «Ver como jugador» autoritativo (`VIS-004`), luz brillante/tenue y Darkvision (`ILU-002`/`VIS-002`) y máscara 3D real (`B3D-004`). | **Hito S2 (`Parcial`: `S2-A` implementado en rama, `Hito S2` pendiente)** |
 | **Seguridad de recursos y archivos** | Sin endpoint binario multipart; falta validación espejo de URLs/MIME en servidor y saneamiento puntual en `AssetsPropsModal` / `localStorage`. | Validar esquemas/tamaño/MIME en servidor y cliente antes de persistir o renderizar medios. | **Hito S3 (Pendiente)** |
 
 ---
@@ -339,3 +340,9 @@ flowchart TD
 
 ### Sincronización documental post-fusión (`docs/sync-s1-completion-state`)
 - En esta rama documental únicamente se actualizaron `docs/MASTER_FEATURE_CATALOG.md` y `docs/PHASE_ROADMAP.md` para reflejar el merge de PR #18 (`8493dcb5b4e60d5b1c114a0259e644119a4157fa`), sin modificar código funcional ni re-ejecutar compilaciones de servidor/cliente; verificado `git diff --check` y consistencia cruzada entre documentos.
+
+### Validaciones ejecutadas en `security/s2-a-authoritative-visibility-projection` (`S2-A`)
+- Servidor (`server/`): `cargo check --all-targets` (0 errores, 0 advertencias) y `cargo test` (**81/81 pasaron**: 25 unitarios, 6 `s1a_auth`, 9 `s1b_authz`, 3 `s1c_isolation`, 8 `s1d_secret_dice`, 8 `s1e_validation`, 8 `s1f_authoritative_rng`, **14 `s2a_authoritative_visibility`** — 5 unitarios de geometría/proyección y 9 suites WebSocket+SQLite cubriendo los 18 casos obligatorios, supresión de turnos/rondas ocultas y endurecimiento del camino `TurnUpdated` sin snapshot + reconexión).
+- Formato Rust: `rustfmt --edition 2024 --check src/visibility.rs tests/s2a_authoritative_visibility.rs` con **0 diferencias**; `cargo fmt --check` conserva únicamente deuda heredada previa en archivos existentes (`auth.rs`, `compendium.rs`, `db.rs`, `ws.rs`, `s1c_isolation.rs`).
+- Cliente (`client/`): `npm run check` (0 errores, 0 advertencias), `npm run build` (completado) y `node --test tests/board2d.test.ts tests/security.test.ts` (**18/18 pasaron**).
+- Regresión funcional en navegador real (`http://127.0.0.1:3000`): verificadas vistas **2D y 3D** como **DM y Jugador**, con niebla desactivada y activada, muro sólido bloqueante, movimiento y alternancia de niebla en tiempo real, confirmando **0 errores de consola** y ausencia completa del token rival oculto en el DOM/sidebar (`Personajes`/`Combate`) y tableros 2D/3D del jugador.

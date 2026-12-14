@@ -6,6 +6,7 @@ pub mod dice;
 pub mod protocol;
 pub mod state;
 pub mod validation;
+pub mod visibility;
 pub mod ws;
 
 use axum::{

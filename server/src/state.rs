@@ -15,6 +15,7 @@ use crate::{
         AmbientSettings, AudioState, FogReveal, GridConfig, LayerConfig, MapDrawing, MapPin,
         MapProp, PinnedTemplate, RoomUser, SceneInfo, ServerMessage, SpawnZone, Token, Wall,
     },
+    visibility::{RoomChatVisibility, SceneVisibilitySnapshot},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -31,6 +32,8 @@ pub struct RoomBroadcast {
     pub audience: RoomAudience,
     pub layers_state: HashMap<String, LayerConfig>,
     pub visible_token_ids: Option<HashSet<String>>,
+    pub visibility_snapshot: Option<Arc<SceneVisibilitySnapshot>>,
+    pub chat_visibility: RoomChatVisibility,
 }
 
 impl RoomBroadcast {
@@ -40,6 +43,8 @@ impl RoomBroadcast {
             audience: RoomAudience::All,
             layers_state: HashMap::new(),
             visible_token_ids: None,
+            visibility_snapshot: None,
+            chat_visibility: RoomChatVisibility::Unrestricted,
         }
     }
 
@@ -49,6 +54,8 @@ impl RoomBroadcast {
             audience: RoomAudience::DmOnly,
             layers_state: HashMap::new(),
             visible_token_ids: None,
+            visibility_snapshot: None,
+            chat_visibility: RoomChatVisibility::Unrestricted,
         }
     }
 
@@ -61,6 +68,8 @@ impl RoomBroadcast {
             audience: RoomAudience::PlayersOnly,
             layers_state,
             visible_token_ids: None,
+            visibility_snapshot: None,
+            chat_visibility: RoomChatVisibility::Unrestricted,
         }
     }
 
@@ -74,6 +83,24 @@ impl RoomBroadcast {
             audience: RoomAudience::PlayersOnly,
             layers_state,
             visible_token_ids: Some(visible_token_ids),
+            visibility_snapshot: None,
+            chat_visibility: RoomChatVisibility::Unrestricted,
+        }
+    }
+
+    pub fn players_only_with_snapshot(
+        message: ServerMessage,
+        snapshot: Arc<SceneVisibilitySnapshot>,
+        chat_visibility: RoomChatVisibility,
+    ) -> Self {
+        let layers_state = snapshot.layers_state.clone();
+        Self {
+            message,
+            audience: RoomAudience::PlayersOnly,
+            layers_state,
+            visible_token_ids: None,
+            visibility_snapshot: Some(snapshot),
+            chat_visibility,
         }
     }
 
@@ -86,6 +113,8 @@ impl RoomBroadcast {
             audience: RoomAudience::All,
             layers_state,
             visible_token_ids: None,
+            visibility_snapshot: None,
+            chat_visibility: RoomChatVisibility::Unrestricted,
         }
     }
 
@@ -99,6 +128,23 @@ impl RoomBroadcast {
             audience: RoomAudience::All,
             layers_state,
             visible_token_ids: Some(visible_token_ids),
+            visibility_snapshot: None,
+            chat_visibility: RoomChatVisibility::Unrestricted,
+        }
+    }
+
+    pub fn with_snapshot(
+        message: ServerMessage,
+        snapshot: Arc<SceneVisibilitySnapshot>,
+    ) -> Self {
+        let layers_state = snapshot.layers_state.clone();
+        Self {
+            message,
+            audience: RoomAudience::All,
+            layers_state,
+            visible_token_ids: None,
+            visibility_snapshot: Some(snapshot),
+            chat_visibility: RoomChatVisibility::Unrestricted,
         }
     }
 
@@ -108,6 +154,8 @@ impl RoomBroadcast {
             audience: RoomAudience::SpecificUsers(player_ids),
             layers_state: HashMap::new(),
             visible_token_ids: None,
+            visibility_snapshot: None,
+            chat_visibility: RoomChatVisibility::Unrestricted,
         }
     }
 }
@@ -198,6 +246,27 @@ impl Room {
     pub fn from_db(room_id: &str, db: &Db) -> Self {
         let loaded = db.load_or_create_room(room_id);
         Self::from_loaded(room_id, loaded)
+    }
+
+    /// Captura un snapshot secuencial del estado espacial de la escena sin anidar locks.
+    pub async fn visibility_snapshot(&self) -> Arc<SceneVisibilitySnapshot> {
+        let tokens = self.tokens.read().await.clone();
+        let walls = self.walls.read().await.clone();
+        let grid = self.grid.read().await.clone();
+        let layers_state = self.layers_state.read().await.clone();
+        let fog = self.fog.read().await.clone();
+        let combat = self.combat.read().await.clone();
+        Arc::new(SceneVisibilitySnapshot {
+            tokens,
+            walls,
+            grid,
+            layers_state,
+            fog_enabled: fog.enabled,
+            fog_explorer: fog.explorer_mode,
+            fog_reveals: fog.reveals,
+            round: combat.round,
+            active_turn_id: combat.active_turn_id,
+        })
     }
 }
 

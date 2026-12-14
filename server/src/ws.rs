@@ -37,7 +37,7 @@ use crate::{
         FogReveal, InventoryItem, InviteSummary, LayerConfig, ManualInfo, MapDrawing,
         MonsterTemplate, PinnedTemplate, RoomUser, ServerMessage, SessionSummary, Token, Wall,
     },
-    state::{AppState, Room, RoomAudience, RoomBroadcast, SessionControl},
+    state::{AppState, Room, RoomBroadcast, SessionControl},
     validation::{
         MAX_AC, MAX_AURA_RADIUS, MAX_BATCH_SIZE, MAX_CHAT_LEN, MAX_ECONOMY_AMOUNT, MAX_HP,
         MAX_INITIATIVE, MAX_INVENTORY_ITEMS, MAX_ITEM_QTY, MAX_LABEL_LEN, MAX_RADIUS, MAX_TEXT_LEN,
@@ -48,7 +48,14 @@ use crate::{
         validate_non_empty_text, validate_pin, validate_prop, validate_team, validate_template,
         validate_text_len, validate_timed_effects, validate_wall,
     },
+    visibility::{
+        PlayerCombatView, RoomChatVisibility, filter_broadcast_for_player, filter_for_player,
+        is_layer_hidden_for_players, is_token_owned_by, is_token_visible_to_players,
+    },
 };
+
+#[cfg(test)]
+use crate::visibility::project_token_for_player;
 
 #[derive(Serialize)]
 pub struct ApiErrorResponse {
@@ -951,496 +958,14 @@ fn send_room_broadcast(room: &Room, event: RoomBroadcast) {
     let _ = room.tx.send(event);
 }
 
-fn is_layer_hidden_for_players(layers_state: &HashMap<String, LayerConfig>, layer: &str) -> bool {
-    let trimmed = layer.trim();
-    if trimmed.eq_ignore_ascii_case("gm") {
-        return true;
-    }
-    let key = if trimmed.is_empty() { "tokens" } else { trimmed };
-    layers_state.get(key).map(|cfg| cfg.hidden).unwrap_or(false)
-}
-
-fn is_token_visible_to_players(
-    token: &Token,
-    layers_state: &HashMap<String, LayerConfig>,
-) -> bool {
-    !is_layer_hidden_for_players(layers_state, &token.layer)
-}
-
-fn collect_visible_token_ids(
-    tokens: &HashMap<String, Token>,
-    layers_state: &HashMap<String, LayerConfig>,
-) -> HashSet<String> {
-    tokens
-        .values()
-        .filter(|t| is_token_visible_to_players(t, layers_state))
-        .map(|t| t.id.clone())
-        .collect()
-}
-
-fn sanitize_campaign_for_player(campaign: &CampaignInfo) -> CampaignInfo {
-    let mut sanitized = campaign.clone();
-    sanitized.private_notes = String::new();
-    sanitized
-}
-
-fn sanitize_layers_state_for_player(
-    layers_state: &HashMap<String, LayerConfig>,
-) -> HashMap<String, LayerConfig> {
-    layers_state
-        .iter()
-        .filter(|(k, _)| !k.trim().eq_ignore_ascii_case("gm"))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect()
-}
-
-fn project_token_for_player(
-    token: &Token,
-    identity: &SessionIdentity,
-    layers_state: &HashMap<String, LayerConfig>,
-) -> Option<Token> {
-    if !is_token_visible_to_players(token, layers_state) {
-        return None;
-    }
-    if is_token_owned_by(token, identity) {
-        return Some(token.clone());
-    }
-
-    let mut projected = token.clone();
-    if projected.hide_name {
-        projected.label = "Criatura desconocida".to_string();
-    }
-    projected.patrol_id = None;
-
-    let is_rival = projected.team.trim().eq_ignore_ascii_case("rivals");
-    if is_rival {
-        projected.initiative = None;
-    }
-
-    let is_unowned_or_dm_or_rival = is_rival
-        || projected
-            .owner
-            .as_deref()
-            .map(str::trim)
-            .is_none_or(|o| o.is_empty() || o == "__GM__");
-
-    if is_unowned_or_dm_or_rival {
-        projected.sheet = CharacterSheet::default();
-    } else {
-        projected.sheet.notes = String::new();
-        for comp in &mut projected.sheet.companions {
-            comp.notes = String::new();
-        }
-    }
-
-    Some(projected)
-}
-
-fn project_tokens_for_player(
-    tokens: &[Token],
-    identity: &SessionIdentity,
-    layers_state: &HashMap<String, LayerConfig>,
-) -> Vec<Token> {
-    tokens
-        .iter()
-        .filter_map(|t| project_token_for_player(t, identity, layers_state))
-        .collect()
-}
-
+#[cfg(test)]
 fn project_server_message_for_recipient(
     msg: &ServerMessage,
     identity: &SessionIdentity,
     layers_state: &HashMap<String, LayerConfig>,
     visible_token_ids: Option<&HashSet<String>>,
 ) -> Option<ServerMessage> {
-    if identity.role.is_dm() {
-        return Some(msg.clone());
-    }
-
-    match msg {
-        ServerMessage::Welcome {
-            user_id,
-            room_id,
-            tokens,
-            map_url,
-            grid,
-            round,
-            active_turn_id,
-            fog_enabled,
-            fog_explorer,
-            fog_reveals,
-            walls,
-            templates,
-            drawings,
-            weather,
-            ambient_light,
-            props,
-            pins,
-            layers_state: welcome_layers,
-            camera_locked,
-            spawn_zone: _,
-            ambience,
-            audio,
-            scenes,
-            active_scene_id,
-            bestiary: _,
-            campaign,
-            users,
-            handouts,
-        } => {
-            let eff_layers = if welcome_layers.is_empty() {
-                layers_state
-            } else {
-                welcome_layers
-            };
-            let proj_tokens = project_tokens_for_player(tokens, identity, eff_layers);
-            let visible_ids: HashSet<&str> = proj_tokens.iter().map(|t| t.id.as_str()).collect();
-            let filtered_turn = active_turn_id
-                .as_ref()
-                .filter(|tid| visible_ids.contains(tid.as_str()))
-                .cloned();
-            let filtered_props = props
-                .iter()
-                .filter(|p| !is_layer_hidden_for_players(eff_layers, &p.layer))
-                .cloned()
-                .collect();
-            let filtered_drawings = drawings
-                .iter()
-                .filter(|d| !is_layer_hidden_for_players(eff_layers, &d.layer))
-                .cloned()
-                .collect();
-            let filtered_pins = pins
-                .iter()
-                .filter(|p| p.visible_to_players)
-                .cloned()
-                .collect();
-            let filtered_handouts = handouts
-                .iter()
-                .filter(|h| h.visible_to_players)
-                .cloned()
-                .collect();
-            let filtered_scenes = scenes
-                .iter()
-                .filter(|s| s.id == *active_scene_id)
-                .cloned()
-                .collect();
-            Some(ServerMessage::Welcome {
-                user_id: user_id.clone(),
-                room_id: room_id.clone(),
-                tokens: proj_tokens,
-                map_url: map_url.clone(),
-                grid: grid.clone(),
-                round: *round,
-                active_turn_id: filtered_turn,
-                fog_enabled: *fog_enabled,
-                fog_explorer: *fog_explorer,
-                fog_reveals: fog_reveals.clone(),
-                walls: walls.clone(),
-                templates: templates.clone(),
-                drawings: filtered_drawings,
-                weather: weather.clone(),
-                ambient_light: ambient_light.clone(),
-                props: filtered_props,
-                pins: filtered_pins,
-                layers_state: sanitize_layers_state_for_player(eff_layers),
-                camera_locked: *camera_locked,
-                spawn_zone: None,
-                ambience: ambience.clone(),
-                audio: audio.clone(),
-                scenes: filtered_scenes,
-                active_scene_id: active_scene_id.clone(),
-                bestiary: Vec::new(),
-                campaign: sanitize_campaign_for_player(campaign),
-                users: users.clone(),
-                handouts: filtered_handouts,
-            })
-        }
-        ServerMessage::SceneSwitched {
-            active_scene_id,
-            tokens,
-            map_url,
-            grid,
-            fog_enabled,
-            fog_explorer,
-            fog_reveals,
-            walls,
-            templates,
-            drawings,
-            weather,
-            ambient_light,
-            props,
-            pins,
-            layers_state: switched_layers,
-            spawn_zone: _,
-            ambience,
-        } => {
-            let eff_layers = if switched_layers.is_empty() {
-                layers_state
-            } else {
-                switched_layers
-            };
-            Some(ServerMessage::SceneSwitched {
-                active_scene_id: active_scene_id.clone(),
-                tokens: project_tokens_for_player(tokens, identity, eff_layers),
-                map_url: map_url.clone(),
-                grid: grid.clone(),
-                fog_enabled: *fog_enabled,
-                fog_explorer: *fog_explorer,
-                fog_reveals: fog_reveals.clone(),
-                walls: walls.clone(),
-                templates: templates.clone(),
-                drawings: drawings
-                    .iter()
-                    .filter(|d| !is_layer_hidden_for_players(eff_layers, &d.layer))
-                    .cloned()
-                    .collect(),
-                weather: weather.clone(),
-                ambient_light: ambient_light.clone(),
-                props: props
-                    .iter()
-                    .filter(|p| !is_layer_hidden_for_players(eff_layers, &p.layer))
-                    .cloned()
-                    .collect(),
-                pins: pins
-                    .iter()
-                    .filter(|p| p.visible_to_players)
-                    .cloned()
-                    .collect(),
-                layers_state: sanitize_layers_state_for_player(eff_layers),
-                spawn_zone: None,
-                ambience: ambience.clone(),
-            })
-        }
-        ServerMessage::ScenesUpdated {
-            scenes,
-            active_scene_id,
-        } => Some(ServerMessage::ScenesUpdated {
-            scenes: scenes
-                .iter()
-                .filter(|s| s.id == *active_scene_id)
-                .cloned()
-                .collect(),
-            active_scene_id: active_scene_id.clone(),
-        }),
-        ServerMessage::CampaignUpdated { campaign } => Some(ServerMessage::CampaignUpdated {
-            campaign: sanitize_campaign_for_player(campaign),
-        }),
-        ServerMessage::HandoutsUpdated { handouts } => Some(ServerMessage::HandoutsUpdated {
-            handouts: handouts
-                .iter()
-                .filter(|h| h.visible_to_players)
-                .cloned()
-                .collect(),
-        }),
-        ServerMessage::HandoutPresented { handout } => {
-            if handout.visible_to_players {
-                Some(ServerMessage::HandoutPresented {
-                    handout: handout.clone(),
-                })
-            } else {
-                None
-            }
-        }
-        ServerMessage::PinsUpdated { pins } => Some(ServerMessage::PinsUpdated {
-            pins: pins
-                .iter()
-                .filter(|p| p.visible_to_players)
-                .cloned()
-                .collect(),
-        }),
-        ServerMessage::PropsUpdated { props } => Some(ServerMessage::PropsUpdated {
-            props: props
-                .iter()
-                .filter(|p| !is_layer_hidden_for_players(layers_state, &p.layer))
-                .cloned()
-                .collect(),
-        }),
-        ServerMessage::DrawingsUpdated { drawings } => Some(ServerMessage::DrawingsUpdated {
-            drawings: drawings
-                .iter()
-                .filter(|d| !is_layer_hidden_for_players(layers_state, &d.layer))
-                .cloned()
-                .collect(),
-        }),
-        ServerMessage::TokenAdded { token } => project_token_for_player(token, identity, layers_state)
-            .map(|projected| ServerMessage::TokenAdded { token: projected }),
-        ServerMessage::TokenUpdated { token } => project_token_for_player(token, identity, layers_state)
-            .map(|projected| ServerMessage::TokenUpdated { token: projected }),
-        ServerMessage::TokensAdded { tokens } => {
-            let projected = project_tokens_for_player(tokens, identity, layers_state);
-            if projected.is_empty() {
-                None
-            } else {
-                Some(ServerMessage::TokensAdded { tokens: projected })
-            }
-        }
-        ServerMessage::TokensUpdated { tokens } => {
-            let projected = project_tokens_for_player(tokens, identity, layers_state);
-            if projected.is_empty() {
-                None
-            } else {
-                Some(ServerMessage::TokensUpdated { tokens: projected })
-            }
-        }
-        ServerMessage::TokenMoved {
-            id,
-            x,
-            y,
-            last_trail,
-        } => match visible_token_ids {
-            Some(vis) if vis.contains(id) => Some(ServerMessage::TokenMoved {
-                id: id.clone(),
-                x: *x,
-                y: *y,
-                last_trail: last_trail.clone(),
-            }),
-            _ => None,
-        },
-        ServerMessage::TokensMoved { moves } => {
-            let vis = visible_token_ids?;
-            let filtered: Vec<_> = moves
-                .iter()
-                .filter(|m| vis.contains(&m.id))
-                .cloned()
-                .collect();
-            if filtered.is_empty() {
-                None
-            } else {
-                Some(ServerMessage::TokensMoved { moves: filtered })
-            }
-        }
-        ServerMessage::TokenRemoved { id } => match visible_token_ids {
-            Some(vis) if vis.contains(id) => Some(ServerMessage::TokenRemoved { id: id.clone() }),
-            _ => None,
-        },
-        ServerMessage::TurnUpdated {
-            round,
-            active_turn_id,
-        } => {
-            let filtered_turn = match (active_turn_id, visible_token_ids) {
-                (Some(tid), Some(vis)) if vis.contains(tid) => Some(tid.clone()),
-                _ => None,
-            };
-            Some(ServerMessage::TurnUpdated {
-                round: *round,
-                active_turn_id: filtered_turn,
-            })
-        }
-        ServerMessage::LayerStateUpdated {
-            layers_state: updated_layers,
-        } => Some(ServerMessage::LayerStateUpdated {
-            layers_state: sanitize_layers_state_for_player(updated_layers),
-        }),
-        ServerMessage::DiceRolled { sender, result } => {
-            if result.secret {
-                None
-            } else {
-                Some(ServerMessage::DiceRolled {
-                    sender: sender.clone(),
-                    result: result.clone(),
-                })
-            }
-        }
-        // Variantes privadas del DM (nunca se envían a jugadores)
-        ServerMessage::BestiaryUpdated { .. } | ServerMessage::SpawnZoneUpdated { .. } => None,
-        // Variantes directas de conexión/sesión (solo deben viajar por tx_direct)
-        ServerMessage::AuthResult { .. }
-        | ServerMessage::AuthError { .. }
-        | ServerMessage::JoinResult { .. }
-        | ServerMessage::Pong { .. }
-        | ServerMessage::DiceError { .. } => None,
-        // Variantes públicas explícitas (sin comodín)
-        ServerMessage::UsersUpdated { users } => Some(ServerMessage::UsersUpdated {
-            users: users.clone(),
-        }),
-        ServerMessage::UserJoined { user_id, user_name } => Some(ServerMessage::UserJoined {
-            user_id: user_id.clone(),
-            user_name: user_name.clone(),
-        }),
-        ServerMessage::UserLeft { user_id } => Some(ServerMessage::UserLeft {
-            user_id: user_id.clone(),
-        }),
-        ServerMessage::Chat { sender, text } => Some(ServerMessage::Chat {
-            sender: sender.clone(),
-            text: text.clone(),
-        }),
-        ServerMessage::CameraFocused { x, y, zoom } => Some(ServerMessage::CameraFocused {
-            x: *x,
-            y: *y,
-            zoom: *zoom,
-        }),
-        ServerMessage::CameraLockUpdated { locked } => {
-            Some(ServerMessage::CameraLockUpdated { locked: *locked })
-        }
-        ServerMessage::AmbientLightUpdated { ambient } => {
-            Some(ServerMessage::AmbientLightUpdated {
-                ambient: ambient.clone(),
-            })
-        }
-        ServerMessage::MapUpdated { url } => Some(ServerMessage::MapUpdated { url: url.clone() }),
-        ServerMessage::GridUpdated { grid } => Some(ServerMessage::GridUpdated { grid: grid.clone() }),
-        // Niebla compartida de escena por diseño (FogReveal = {x,y,r}, reset_memory = orden DM-only de limpiar lienzo local)
-        ServerMessage::FogUpdated {
-            enabled,
-            explorer_mode,
-            reveals,
-            reset_memory,
-        } => Some(ServerMessage::FogUpdated {
-            enabled: *enabled,
-            explorer_mode: *explorer_mode,
-            reveals: reveals.clone(),
-            reset_memory: *reset_memory,
-        }),
-        // Muros/puertas/ventanas públicos de escena por diseño para LoS y colisiones 2D/3D (proyectar si en el futuro se añaden muros o puertas secretas)
-        ServerMessage::WallsUpdated { walls } => Some(ServerMessage::WallsUpdated {
-            walls: walls.clone(),
-        }),
-        ServerMessage::TemplatesUpdated { templates } => Some(ServerMessage::TemplatesUpdated {
-            templates: templates.clone(),
-        }),
-        ServerMessage::WeatherUpdated { weather } => Some(ServerMessage::WeatherUpdated {
-            weather: weather.clone(),
-        }),
-        ServerMessage::AmbienceUpdated { ambience } => Some(ServerMessage::AmbienceUpdated {
-            ambience: ambience.clone(),
-        }),
-        ServerMessage::LightningTriggered => Some(ServerMessage::LightningTriggered),
-        ServerMessage::AudioUpdated { audio } => Some(ServerMessage::AudioUpdated {
-            audio: audio.clone(),
-        }),
-        ServerMessage::SfxPlayed { sfx } => Some(ServerMessage::SfxPlayed { sfx: sfx.clone() }),
-        ServerMessage::MapPinged {
-            sender,
-            x,
-            y,
-            color,
-        } => Some(ServerMessage::MapPinged {
-            sender: sender.clone(),
-            x: *x,
-            y: *y,
-            color: color.clone(),
-        }),
-    }
-}
-
-fn project_room_broadcast_for_recipient(
-    event: &RoomBroadcast,
-    identity: &SessionIdentity,
-) -> Option<ServerMessage> {
-    match &event.audience {
-        RoomAudience::DmOnly if !identity.role.is_dm() => return None,
-        RoomAudience::PlayersOnly if identity.role.is_dm() => return None,
-        RoomAudience::SpecificUsers(allowed) if !allowed.contains(&identity.player_id) => {
-            return None;
-        }
-        _ => {}
-    }
-    project_server_message_for_recipient(
-        &event.message,
-        identity,
-        &event.layers_state,
-        event.visible_token_ids.as_ref(),
-    )
+    filter_for_player(msg, identity, layers_state, visible_token_ids)
 }
 
 fn send_auth_error(tx_direct: &mpsc::UnboundedSender<String>, code: &str, message: &str) {
@@ -1479,28 +1004,6 @@ fn is_layer_locked(layers_state: &HashMap<String, LayerConfig>, layer: &str) -> 
         layer.trim()
     };
     layers_state.get(key).map(|cfg| cfg.locked).unwrap_or(false)
-}
-
-fn is_token_owned_by(token: &Token, identity: &SessionIdentity) -> bool {
-    if token.layer.trim().eq_ignore_ascii_case("gm") {
-        return false;
-    }
-    if token.team.trim().eq_ignore_ascii_case("rivals") {
-        return false;
-    }
-    let Some(owner) = token
-        .owner
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return false;
-    };
-    if owner == "__GM__" {
-        return false;
-    }
-    // Propiedad estricta por identificador único e inmutable del jugador (nunca por nombre visible)
-    owner.eq_ignore_ascii_case(&identity.player_id)
 }
 
 fn duration_until_unix_ts(expires_at: i64) -> Duration {
@@ -1632,13 +1135,15 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
     let mut room_opt: Option<Room> = None;
     let mut rx_room: Option<broadcast::Receiver<RoomBroadcast>> = None;
     let mut expiry_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
+    let mut visible_tokens_for_conn: HashSet<String> = HashSet::new();
+    let mut combat_view_for_conn = PlayerCombatView::default();
 
     info!(
         "Conexión WebSocket entrante en sala '{}' (conn={})",
         room_id, conn_id
     );
 
-    loop {
+    'ws_loop: loop {
         tokio::select! {
             biased;
             Some(ctrl) = rx_ctrl.recv() => {
@@ -1663,10 +1168,16 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
             }
             Some(evt) = recv_room_msg(&mut rx_room) => {
                 if let Some(ref identity) = auth_identity {
-                    if let Some(projected) = project_room_broadcast_for_recipient(&evt, identity) {
+                    let projected_msgs = filter_broadcast_for_player(
+                        &evt,
+                        identity,
+                        &mut visible_tokens_for_conn,
+                        &mut combat_view_for_conn,
+                    );
+                    for projected in projected_msgs {
                         if let Ok(json) = serde_json::to_string(&projected) {
                             if ws_sender.send(Message::Text(json.into())).await.is_err() {
-                                break;
+                                break 'ws_loop;
                             }
                         }
                     }
@@ -2043,19 +1554,20 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             let users_list: Vec<RoomUser> = users_guard.values().cloned().collect();
                             drop(users_guard);
 
-                            let welcome_layers = match &mut welcome {
+                            let (welcome_layers, raw_welcome_round) = match &mut welcome {
                                 ServerMessage::Welcome {
                                     users,
                                     layers_state,
+                                    round,
                                     ..
                                 } => {
                                     *users = users_list.clone();
-                                    layers_state.clone()
+                                    (layers_state.clone(), *round)
                                 }
-                                _ => HashMap::new(),
+                                _ => (HashMap::new(), 1),
                             };
 
-                            let Some(projected_welcome) = project_server_message_for_recipient(
+                            let Some(projected_welcome) = filter_for_player(
                                 &welcome,
                                 &identity,
                                 &welcome_layers,
@@ -2073,6 +1585,27 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 .await;
                                 break;
                             };
+
+                            if !is_gm {
+                                if let ServerMessage::Welcome {
+                                    ref tokens,
+                                    round: proj_round,
+                                    ref active_turn_id,
+                                    ..
+                                } = projected_welcome
+                                {
+                                    visible_tokens_for_conn =
+                                        tokens.iter().map(|t| t.id.clone()).collect();
+                                    combat_view_for_conn = PlayerCombatView::from_welcome(
+                                        proj_round,
+                                        active_turn_id.clone(),
+                                        raw_welcome_round,
+                                    );
+                                }
+                            } else {
+                                visible_tokens_for_conn.clear();
+                                combat_view_for_conn = PlayerCombatView::default();
+                            }
 
                             let handouts_for_user = match &projected_welcome {
                                 ServerMessage::Welcome { handouts, .. } => handouts.clone(),
@@ -2388,14 +1921,15 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 send_auth_error(tx_direct_clone, code, msg);
                             }
                             Ok((target, updated, rolled)) => {
+                                let vis_snapshot = room_clone.visibility_snapshot().await;
                                 if updated.len() == 1 {
                                     send_room_broadcast(
                                         room_clone,
-                                        RoomBroadcast::with_layers(
+                                        RoomBroadcast::with_snapshot(
                                             ServerMessage::TokenUpdated {
                                                 token: updated[0].clone(),
                                             },
-                                            layers_snapshot.clone(),
+                                            vis_snapshot.clone(),
                                         ),
                                     );
                                     let msg_text = format!(
@@ -2424,35 +1958,52 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                         );
                                         send_room_broadcast(
                                             room_clone,
-                                            RoomBroadcast::players_only(
+                                            RoomBroadcast::players_only_with_snapshot(
                                                 ServerMessage::Chat {
                                                     sender: "Criatura desconocida".to_string(),
                                                     text: msg_text,
                                                 },
-                                                layers_snapshot,
+                                                vis_snapshot,
+                                                RoomChatVisibility::RequireAnyTokenVisible(vec![
+                                                    target.id,
+                                                ]),
                                             ),
                                         );
                                     } else {
                                         send_room_broadcast(
                                             room_clone,
-                                            RoomBroadcast::public(ServerMessage::Chat {
-                                                sender: target.label,
-                                                text: msg_text,
+                                            RoomBroadcast::dm_only(ServerMessage::Chat {
+                                                sender: target.label.clone(),
+                                                text: msg_text.clone(),
                                             }),
+                                        );
+                                        send_room_broadcast(
+                                            room_clone,
+                                            RoomBroadcast::players_only_with_snapshot(
+                                                ServerMessage::Chat {
+                                                    sender: target.label,
+                                                    text: msg_text,
+                                                },
+                                                vis_snapshot,
+                                                RoomChatVisibility::RequireAnyTokenVisible(vec![
+                                                    target.id,
+                                                ]),
+                                            ),
                                         );
                                     }
                                 } else {
                                     let total_members = updated.len();
-                                    let visible_members = updated
-                                        .iter()
-                                        .filter(|t| is_token_visible_to_players(t, &layers_snapshot))
-                                        .count();
-                                    let visible_non_rival_members = updated
+                                    let non_rival_visible_ids: Vec<String> = updated
                                         .iter()
                                         .filter(|t| {
                                             is_token_visible_to_players(t, &layers_snapshot)
                                                 && !t.team.trim().eq_ignore_ascii_case("rivals")
                                         })
+                                        .map(|t| t.id.clone())
+                                        .collect();
+                                    let visible_members = updated
+                                        .iter()
+                                        .filter(|t| is_token_visible_to_players(t, &layers_snapshot))
                                         .count();
                                     let has_any_hidden = visible_members < total_members;
                                     let has_any_rival = updated
@@ -2469,12 +2020,12 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                     );
                                     send_room_broadcast(
                                         room_clone,
-                                        RoomBroadcast::with_layers(
+                                        RoomBroadcast::with_snapshot(
                                             ServerMessage::TokensUpdated { tokens: updated },
-                                            layers_snapshot.clone(),
+                                            vis_snapshot.clone(),
                                         ),
                                     );
-                                    if all_public {
+                                    if all_public && !vis_snapshot.fog_enabled {
                                         send_room_broadcast(
                                             room_clone,
                                             RoomBroadcast::public(ServerMessage::Chat {
@@ -2490,19 +2041,22 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                                 text: dm_text,
                                             }),
                                         );
-                                        if visible_non_rival_members > 0 {
+                                        if !non_rival_visible_ids.is_empty() {
                                             let player_text = format!(
                                                 "Iniciativa: {} ({})",
                                                 rolled.total, rolled.formula
                                             );
                                             send_room_broadcast(
                                                 room_clone,
-                                                RoomBroadcast::players_only(
+                                                RoomBroadcast::players_only_with_snapshot(
                                                     ServerMessage::Chat {
                                                         sender: "Criatura desconocida".to_string(),
                                                         text: player_text,
                                                     },
-                                                    layers_snapshot,
+                                                    vis_snapshot,
+                                                    RoomChatVisibility::RequireAnyTokenVisible(
+                                                        non_rival_visible_ids,
+                                                    ),
                                                 ),
                                             );
                                         }
@@ -2636,14 +2190,15 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 send_auth_error(tx_direct_clone, code, msg);
                             }
                             Ok((updated_tok, action_name, rolled, state_changed)) => {
+                                let vis_snapshot = room_clone.visibility_snapshot().await;
                                 if state_changed {
                                     send_room_broadcast(
                                         room_clone,
-                                        RoomBroadcast::with_layers(
+                                        RoomBroadcast::with_snapshot(
                                             ServerMessage::TokenUpdated {
                                                 token: updated_tok.clone(),
                                             },
-                                            layers_snapshot.clone(),
+                                            vis_snapshot.clone(),
                                         ),
                                     );
                                 }
@@ -2677,21 +2232,37 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                     );
                                     send_room_broadcast(
                                         room_clone,
-                                        RoomBroadcast::players_only(
+                                        RoomBroadcast::players_only_with_snapshot(
                                             ServerMessage::Chat {
                                                 sender: "Criatura desconocida".to_string(),
                                                 text,
                                             },
-                                            layers_snapshot,
+                                            vis_snapshot,
+                                            RoomChatVisibility::RequireAnyTokenVisible(vec![
+                                                updated_tok.id,
+                                            ]),
                                         ),
                                     );
                                 } else {
                                     send_room_broadcast(
                                         room_clone,
-                                        RoomBroadcast::public(ServerMessage::Chat {
-                                            sender: updated_tok.label,
-                                            text,
+                                        RoomBroadcast::dm_only(ServerMessage::Chat {
+                                            sender: updated_tok.label.clone(),
+                                            text: text.clone(),
                                         }),
+                                    );
+                                    send_room_broadcast(
+                                        room_clone,
+                                        RoomBroadcast::players_only_with_snapshot(
+                                            ServerMessage::Chat {
+                                                sender: updated_tok.label,
+                                                text,
+                                            },
+                                            vis_snapshot,
+                                            RoomChatVisibility::RequireAnyTokenVisible(vec![
+                                                updated_tok.id,
+                                            ]),
+                                        ),
                                     );
                                 }
                             }
@@ -2751,24 +2322,18 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             continue;
                         }
                         Ok((tok, trail)) => {
-                            let visible_to_players =
-                                is_token_visible_to_players(&tok, &layers_snapshot);
                             state_clone.db.save_token(&room_clone.id, &scene_id, &tok);
-                            let mut vis_ids = HashSet::new();
-                            if visible_to_players {
-                                vis_ids.insert(id.clone());
-                            }
+                            let vis_snapshot = room_clone.visibility_snapshot().await;
                             send_room_broadcast(
                                 room_clone,
-                                RoomBroadcast::with_visible_tokens(
+                                RoomBroadcast::with_snapshot(
                                     ServerMessage::TokenMoved {
                                         id,
                                         x,
                                         y,
                                         last_trail: trail,
                                     },
-                                    layers_snapshot,
-                                    vis_ids,
+                                    vis_snapshot,
                                 ),
                             );
                         }
@@ -2869,19 +2434,15 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             continue;
                         }
                         Ok(to_save) => {
-                            let mut vis_ids = HashSet::new();
                             for tok in &to_save {
                                 state_clone.db.save_token(&room_clone.id, &scene_id, tok);
-                                if is_token_visible_to_players(tok, &layers_snapshot) {
-                                    vis_ids.insert(tok.id.clone());
-                                }
                             }
+                            let vis_snapshot = room_clone.visibility_snapshot().await;
                             send_room_broadcast(
                                 room_clone,
-                                RoomBroadcast::with_visible_tokens(
+                                RoomBroadcast::with_snapshot(
                                     ServerMessage::TokensMoved { moves },
-                                    layers_snapshot,
-                                    vis_ids,
+                                    vis_snapshot,
                                 ),
                             );
                         }
@@ -2892,7 +2453,6 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         continue;
                     }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
-                    let layers_snapshot = room_clone.layers_state.read().await.clone();
                     let gs = room_clone.grid.read().await.size.max(20.0);
                     let duplicated = {
                         let mut tokens = room_clone.tokens.write().await;
@@ -2929,11 +2489,12 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     };
                     if let Some(token) = duplicated {
                         state_clone.db.save_token(&room_clone.id, &scene_id, &token);
+                        let vis_snapshot = room_clone.visibility_snapshot().await;
                         send_room_broadcast(
                             room_clone,
-                            RoomBroadcast::with_layers(
+                            RoomBroadcast::with_snapshot(
                                 ServerMessage::TokenAdded { token },
-                                layers_snapshot,
+                                vis_snapshot,
                             ),
                         );
                     }
@@ -3033,17 +2594,24 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     state_clone.db.save_grid(&room_clone.id, &scene_id, &grid);
                     state_clone.db.save_walls(&room_clone.id, &scene_id, &walls);
 
+                    let vis_snapshot = room_clone.visibility_snapshot().await;
                     send_room_broadcast(
                         room_clone,
                         RoomBroadcast::public(ServerMessage::MapUpdated { url: Some(map_url) }),
                     );
                     send_room_broadcast(
                         room_clone,
-                        RoomBroadcast::public(ServerMessage::GridUpdated { grid }),
+                        RoomBroadcast::with_snapshot(
+                            ServerMessage::GridUpdated { grid },
+                            vis_snapshot.clone(),
+                        ),
                     );
                     send_room_broadcast(
                         room_clone,
-                        RoomBroadcast::public(ServerMessage::WallsUpdated { walls }),
+                        RoomBroadcast::with_snapshot(
+                            ServerMessage::WallsUpdated { walls },
+                            vis_snapshot,
+                        ),
                     );
                 }
                 ClientMessage::AwardXp {
@@ -3123,13 +2691,20 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         continue;
                     }
                     {
+                        let mut player_visible_ids: Vec<String> = Vec::new();
                         for tok in &updated_list {
                             state_clone.db.save_token(&room_clone.id, &scene_id, tok);
+                            if is_token_visible_to_players(tok, &layers_snapshot) {
+                                player_visible_ids.push(tok.id.clone());
+                            }
+                        }
+                        let vis_snapshot = room_clone.visibility_snapshot().await;
+                        for tok in &updated_list {
                             send_room_broadcast(
                                 room_clone,
-                                RoomBroadcast::with_layers(
+                                RoomBroadcast::with_snapshot(
                                     ServerMessage::TokenUpdated { token: tok.clone() },
-                                    layers_snapshot.clone(),
+                                    vis_snapshot.clone(),
                                 ),
                             );
                         }
@@ -3173,12 +2748,15 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             );
                             send_room_broadcast(
                                 room_clone,
-                                RoomBroadcast::players_only(
+                                RoomBroadcast::players_only_with_snapshot(
                                     ServerMessage::Chat {
                                         sender: "Experiencia".to_string(),
                                         text: player_summary,
                                     },
-                                    HashMap::new(),
+                                    vis_snapshot.clone(),
+                                    RoomChatVisibility::RequireAllTokensVisible(
+                                        player_visible_ids.clone(),
+                                    ),
                                 ),
                             );
                         }
@@ -3194,12 +2772,15 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         for msg in level_ups_players {
                             send_room_broadcast(
                                 room_clone,
-                                RoomBroadcast::players_only(
+                                RoomBroadcast::players_only_with_snapshot(
                                     ServerMessage::Chat {
                                         sender: "Subida de Nivel".to_string(),
                                         text: msg,
                                     },
-                                    HashMap::new(),
+                                    vis_snapshot.clone(),
+                                    RoomChatVisibility::RequireAllTokensVisible(
+                                        player_visible_ids.clone(),
+                                    ),
                                 ),
                             );
                         }
@@ -3390,11 +2971,12 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         tokens.insert(token.id.clone(), token.clone());
                     }
                     state_clone.db.save_token(&room_clone.id, &scene_id, &token);
+                    let vis_snapshot = room_clone.visibility_snapshot().await;
                     send_room_broadcast(
                         room_clone,
-                        RoomBroadcast::with_layers(
+                        RoomBroadcast::with_snapshot(
                             ServerMessage::TokenAdded { token },
-                            layers_snapshot,
+                            vis_snapshot,
                         ),
                     );
                 }
@@ -3722,55 +3304,31 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         }
                         Ok((token, was_visible)) => {
                             state_clone.db.save_token(&room_clone.id, &scene_id, &token);
+                            let vis_snapshot = room_clone.visibility_snapshot().await;
                             let is_visible = is_token_visible_to_players(&token, &layers_snapshot);
-                            match (was_visible, is_visible) {
-                                (true, false) => {
-                                    let tok_id = token.id.clone();
-                                    let mut removed_vis = HashSet::new();
-                                    removed_vis.insert(tok_id.clone());
-                                    send_room_broadcast(
-                                        room_clone,
-                                        RoomBroadcast::dm_only(ServerMessage::TokenUpdated { token }),
-                                    );
-                                    send_room_broadcast(
-                                        room_clone,
-                                        RoomBroadcast::players_only_with_visible_tokens(
-                                            ServerMessage::TokenRemoved { id: tok_id },
-                                            layers_snapshot,
-                                            removed_vis,
-                                        ),
-                                    );
-                                }
-                                (false, true) => {
-                                    send_room_broadcast(
-                                        room_clone,
-                                        RoomBroadcast::dm_only(ServerMessage::TokenUpdated {
-                                            token: token.clone(),
-                                        }),
-                                    );
-                                    send_room_broadcast(
-                                        room_clone,
-                                        RoomBroadcast::players_only(
-                                            ServerMessage::TokenAdded { token },
-                                            layers_snapshot,
-                                        ),
-                                    );
-                                }
-                                (false, false) => {
-                                    send_room_broadcast(
-                                        room_clone,
-                                        RoomBroadcast::dm_only(ServerMessage::TokenUpdated { token }),
-                                    );
-                                }
-                                (true, true) => {
-                                    send_room_broadcast(
-                                        room_clone,
-                                        RoomBroadcast::with_layers(
-                                            ServerMessage::TokenUpdated { token },
-                                            layers_snapshot,
-                                        ),
-                                    );
-                                }
+                            if !vis_snapshot.fog_enabled && !was_visible && is_visible {
+                                send_room_broadcast(
+                                    room_clone,
+                                    RoomBroadcast::dm_only(ServerMessage::TokenUpdated {
+                                        token: token.clone(),
+                                    }),
+                                );
+                                send_room_broadcast(
+                                    room_clone,
+                                    RoomBroadcast::players_only_with_snapshot(
+                                        ServerMessage::TokenAdded { token },
+                                        vis_snapshot,
+                                        RoomChatVisibility::Unrestricted,
+                                    ),
+                                );
+                            } else {
+                                send_room_broadcast(
+                                    room_clone,
+                                    RoomBroadcast::with_snapshot(
+                                        ServerMessage::TokenUpdated { token },
+                                        vis_snapshot,
+                                    ),
+                                );
                             }
                         }
                     }
@@ -3803,11 +3361,15 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     state_clone
                         .db
                         .save_layers_state(&room_clone.id, &scene_id, &snapshot);
+                    let vis_snapshot = room_clone.visibility_snapshot().await;
                     send_room_broadcast(
                         room_clone,
-                        RoomBroadcast::public(ServerMessage::LayerStateUpdated {
-                            layers_state: snapshot.clone(),
-                        }),
+                        RoomBroadcast::with_snapshot(
+                            ServerMessage::LayerStateUpdated {
+                                layers_state: snapshot.clone(),
+                            },
+                            vis_snapshot,
+                        ),
                     );
                     let now_hidden = is_layer_hidden_for_players(&snapshot, &layer);
                     if prev_hidden != now_hidden && !layer.trim().eq_ignore_ascii_case("gm") {
@@ -3826,43 +3388,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 ServerMessage::DrawingsUpdated {
                                     drawings: drawings_list,
                                 },
-                                snapshot.clone(),
+                                snapshot,
                             ),
                         );
-                        let layer_tokens: Vec<Token> = {
-                            let tokens = room_clone.tokens.read().await;
-                            tokens
-                                .values()
-                                .filter(|t| t.layer.trim().eq_ignore_ascii_case(layer.trim()))
-                                .cloned()
-                                .collect()
-                        };
-                        if !layer_tokens.is_empty() {
-                            if now_hidden {
-                                for tok in layer_tokens {
-                                    let mut removed_vis = HashSet::new();
-                                    removed_vis.insert(tok.id.clone());
-                                    send_room_broadcast(
-                                        room_clone,
-                                        RoomBroadcast::players_only_with_visible_tokens(
-                                            ServerMessage::TokenRemoved { id: tok.id },
-                                            snapshot.clone(),
-                                            removed_vis,
-                                        ),
-                                    );
-                                }
-                            } else {
-                                send_room_broadcast(
-                                    room_clone,
-                                    RoomBroadcast::players_only(
-                                        ServerMessage::TokensAdded {
-                                            tokens: layer_tokens,
-                                        },
-                                        snapshot,
-                                    ),
-                                );
-                            }
-                        }
                     }
                 }
                 ClientMessage::SetCameraLock { locked } => {
@@ -3984,6 +3512,11 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         if !updated_list.is_empty() {
                             let dm_names: Vec<String> =
                                 updated_list.iter().map(|t| t.label.clone()).collect();
+                            let player_visible_ids: Vec<String> = updated_list
+                                .iter()
+                                .filter(|t| is_token_visible_to_players(t, &layers_snapshot))
+                                .map(|t| t.id.clone())
+                                .collect();
                             let player_names: Vec<String> = updated_list
                                 .iter()
                                 .filter(|t| is_token_visible_to_players(t, &layers_snapshot))
@@ -3995,13 +3528,14 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                     }
                                 })
                                 .collect();
+                            let vis_snapshot = room_clone.visibility_snapshot().await;
                             send_room_broadcast(
                                 room_clone,
-                                RoomBroadcast::with_layers(
+                                RoomBroadcast::with_snapshot(
                                     ServerMessage::TokensUpdated {
                                         tokens: updated_list,
                                     },
-                                    layers_snapshot,
+                                    vis_snapshot.clone(),
                                 ),
                             );
                             let dm_msg = if delta < 0 {
@@ -4036,12 +3570,15 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 };
                                 send_room_broadcast(
                                     room_clone,
-                                    RoomBroadcast::players_only(
+                                    RoomBroadcast::players_only_with_snapshot(
                                         ServerMessage::Chat {
                                             sender: "Sesión".to_string(),
                                             text: player_msg,
                                         },
-                                        HashMap::new(),
+                                        vis_snapshot,
+                                        RoomChatVisibility::RequireAllTokensVisible(
+                                            player_visible_ids,
+                                        ),
                                     ),
                                 );
                             }
@@ -4170,6 +3707,11 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     if !updated_list.is_empty() {
                         let dm_names: Vec<String> =
                             updated_list.iter().map(|t| t.label.clone()).collect();
+                        let player_visible_ids: Vec<String> = updated_list
+                            .iter()
+                            .filter(|t| is_token_visible_to_players(t, &layers_snapshot))
+                            .map(|t| t.id.clone())
+                            .collect();
                         let player_names: Vec<String> = updated_list
                             .iter()
                             .filter(|t| is_token_visible_to_players(t, &layers_snapshot))
@@ -4181,13 +3723,14 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 }
                             })
                             .collect();
+                        let vis_snapshot = room_clone.visibility_snapshot().await;
                         send_room_broadcast(
                             room_clone,
-                            RoomBroadcast::with_layers(
+                            RoomBroadcast::with_snapshot(
                                 ServerMessage::TokensUpdated {
                                     tokens: updated_list,
                                 },
-                                layers_snapshot,
+                                vis_snapshot.clone(),
                             ),
                         );
                         let rest_label = if is_long {
@@ -4205,12 +3748,15 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         if !player_names.is_empty() {
                             send_room_broadcast(
                                 room_clone,
-                                RoomBroadcast::players_only(
+                                RoomBroadcast::players_only_with_snapshot(
                                     ServerMessage::Chat {
                                         sender: "Sesión".to_string(),
                                         text: format!("{}: {}.", rest_label, player_names.join(", ")),
                                     },
-                                    HashMap::new(),
+                                    vis_snapshot,
+                                    RoomChatVisibility::RequireAllTokensVisible(
+                                        player_visible_ids,
+                                    ),
                                 ),
                             );
                         }
@@ -4232,7 +3778,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             }
                         }
                     };
-                    let was_visible = match removed {
+                    let _was_visible = match removed {
                         Err((code, msg)) => {
                             send_auth_error(tx_direct_clone, code, msg);
                             continue;
@@ -4240,30 +3786,37 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         Ok(v) => v,
                     };
                     state_clone.db.delete_token(&room_clone.id, &id);
-                    let mut vis_ids = HashSet::new();
-                    if was_visible {
-                        vis_ids.insert(id.clone());
-                    }
+                    let vis_snapshot = room_clone.visibility_snapshot().await;
                     send_room_broadcast(
                         room_clone,
-                        RoomBroadcast::with_visible_tokens(
+                        RoomBroadcast::with_snapshot(
                             ServerMessage::TokenRemoved { id: id.clone() },
-                            layers_snapshot,
-                            vis_ids,
+                            vis_snapshot,
                         ),
                     );
-                    let mut combat = room_clone.combat.write().await;
-                    if combat.active_turn_id.as_deref() == Some(&id) {
-                        combat.active_turn_id = None;
-                        state_clone
-                            .db
-                            .save_combat(&room_clone.id, combat.round, None);
+                    let cleared_turn = {
+                        let mut combat = room_clone.combat.write().await;
+                        if combat.active_turn_id.as_deref() == Some(&id) {
+                            combat.active_turn_id = None;
+                            state_clone
+                                .db
+                                .save_combat(&room_clone.id, combat.round, None);
+                            Some(combat.round)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(round) = cleared_turn {
+                        let turn_snapshot = room_clone.visibility_snapshot().await;
                         send_room_broadcast(
                             room_clone,
-                            RoomBroadcast::public(ServerMessage::TurnUpdated {
-                                round: combat.round,
-                                active_turn_id: None,
-                            }),
+                            RoomBroadcast::with_snapshot(
+                                ServerMessage::TurnUpdated {
+                                    round,
+                                    active_turn_id: None,
+                                },
+                                turn_snapshot,
+                            ),
                         );
                     }
                 }
@@ -4289,7 +3842,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             continue;
                         }
                     }
-                    let (ordered, visible_token_ids): (Vec<String>, HashSet<String>) = {
+                    let ordered: Vec<String> = {
                         let tokens = room_clone.tokens.read().await;
                         let mut list: Vec<&Token> = tokens
                             .values()
@@ -4301,8 +3854,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 .cmp(&a.initiative.unwrap_or(0))
                                 .then_with(|| a.label.cmp(&b.label))
                         });
-                        let vis = collect_visible_token_ids(&tokens, &layers_snapshot);
-                        (list.into_iter().map(|t| t.id.clone()).collect(), vis)
+                        list.into_iter().map(|t| t.id.clone()).collect()
                     };
 
                     let mut combat = room_clone.combat.write().await;
@@ -4333,15 +3885,15 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         next_active_id.as_deref(),
                     );
 
+                    let turn_snapshot = room_clone.visibility_snapshot().await;
                     send_room_broadcast(
                         room_clone,
-                        RoomBroadcast::with_visible_tokens(
+                        RoomBroadcast::with_snapshot(
                             ServerMessage::TurnUpdated {
                                 round: next_round,
                                 active_turn_id: next_active_id.clone(),
                             },
-                            layers_snapshot.clone(),
-                            visible_token_ids,
+                            turn_snapshot.clone(),
                         ),
                     );
 
@@ -4428,16 +3980,20 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 }
                             }
                         }
-                        if let Some(tok) = updated_tok {
+                        let post_turn_snapshot = if let Some(tok) = updated_tok {
                             state_clone.db.save_token(&room_clone.id, &scene_id, &tok);
+                            let snap = room_clone.visibility_snapshot().await;
                             send_room_broadcast(
                                 room_clone,
-                                RoomBroadcast::with_layers(
+                                RoomBroadcast::with_snapshot(
                                     ServerMessage::TokenUpdated { token: tok },
-                                    layers_snapshot,
+                                    snap.clone(),
                                 ),
                             );
-                        }
+                            snap
+                        } else {
+                            turn_snapshot
+                        };
                         for msg_txt in dm_msgs {
                             send_room_broadcast(
                                 room_clone,
@@ -4450,12 +4006,13 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         for msg_txt in player_msgs {
                             send_room_broadcast(
                                 room_clone,
-                                RoomBroadcast::players_only(
+                                RoomBroadcast::players_only_with_snapshot(
                                     ServerMessage::Chat {
                                         sender: "Combate".to_string(),
                                         text: msg_txt,
                                     },
-                                    HashMap::new(),
+                                    post_turn_snapshot.clone(),
+                                    RoomChatVisibility::RequireAnyTokenVisible(vec![tid.clone()]),
                                 ),
                             );
                         }
@@ -4465,16 +4022,22 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     if !require_dm_ws(identity, tx_direct_clone, "reiniciar el combate") {
                         continue;
                     }
-                    let mut combat = room_clone.combat.write().await;
-                    combat.round = 1;
-                    combat.active_turn_id = None;
+                    {
+                        let mut combat = room_clone.combat.write().await;
+                        combat.round = 1;
+                        combat.active_turn_id = None;
+                    }
                     state_clone.db.save_combat(&room_clone.id, 1, None);
+                    let vis_snapshot = room_clone.visibility_snapshot().await;
                     send_room_broadcast(
                         room_clone,
-                        RoomBroadcast::public(ServerMessage::TurnUpdated {
-                            round: 1,
-                            active_turn_id: None,
-                        }),
+                        RoomBroadcast::with_snapshot(
+                            ServerMessage::TurnUpdated {
+                                round: 1,
+                                active_turn_id: None,
+                            },
+                            vis_snapshot,
+                        ),
                     );
                 }
                 ClientMessage::SetMap { url } => {
@@ -4512,9 +4075,13 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         *g = grid.clone();
                     }
                     state_clone.db.save_grid(&room_clone.id, &scene_id, &grid);
+                    let vis_snapshot = room_clone.visibility_snapshot().await;
                     send_room_broadcast(
                         room_clone,
-                        RoomBroadcast::public(ServerMessage::GridUpdated { grid }),
+                        RoomBroadcast::with_snapshot(
+                            ServerMessage::GridUpdated { grid },
+                            vis_snapshot,
+                        ),
                     );
                 }
                 ClientMessage::SetFog {
@@ -4538,14 +4105,18 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         snapshot.explorer_mode,
                         &snapshot.reveals,
                     );
+                    let vis_snapshot = room_clone.visibility_snapshot().await;
                     send_room_broadcast(
                         room_clone,
-                        RoomBroadcast::public(ServerMessage::FogUpdated {
-                            enabled: snapshot.enabled,
-                            explorer_mode: snapshot.explorer_mode,
-                            reveals: snapshot.reveals,
-                            reset_memory: false,
-                        }),
+                        RoomBroadcast::with_snapshot(
+                            ServerMessage::FogUpdated {
+                                enabled: snapshot.enabled,
+                                explorer_mode: snapshot.explorer_mode,
+                                reveals: snapshot.reveals,
+                                reset_memory: false,
+                            },
+                            vis_snapshot,
+                        ),
                     );
                 }
                 ClientMessage::RevealFog { x, y, r } => {
@@ -4571,14 +4142,18 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         snapshot.explorer_mode,
                         &snapshot.reveals,
                     );
+                    let vis_snapshot = room_clone.visibility_snapshot().await;
                     send_room_broadcast(
                         room_clone,
-                        RoomBroadcast::public(ServerMessage::FogUpdated {
-                            enabled: snapshot.enabled,
-                            explorer_mode: snapshot.explorer_mode,
-                            reveals: snapshot.reveals,
-                            reset_memory: false,
-                        }),
+                        RoomBroadcast::with_snapshot(
+                            ServerMessage::FogUpdated {
+                                enabled: snapshot.enabled,
+                                explorer_mode: snapshot.explorer_mode,
+                                reveals: snapshot.reveals,
+                                reset_memory: false,
+                            },
+                            vis_snapshot,
+                        ),
                     );
                 }
                 ClientMessage::ResetFog => {
@@ -4598,14 +4173,18 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         snapshot.explorer_mode,
                         &snapshot.reveals,
                     );
+                    let vis_snapshot = room_clone.visibility_snapshot().await;
                     send_room_broadcast(
                         room_clone,
-                        RoomBroadcast::public(ServerMessage::FogUpdated {
-                            enabled: snapshot.enabled,
-                            explorer_mode: snapshot.explorer_mode,
-                            reveals: snapshot.reveals,
-                            reset_memory: true,
-                        }),
+                        RoomBroadcast::with_snapshot(
+                            ServerMessage::FogUpdated {
+                                enabled: snapshot.enabled,
+                                explorer_mode: snapshot.explorer_mode,
+                                reveals: snapshot.reveals,
+                                reset_memory: true,
+                            },
+                            vis_snapshot,
+                        ),
                     );
                 }
                 ClientMessage::AddWall {
@@ -4639,11 +4218,15 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     state_clone
                         .db
                         .save_walls(&room_clone.id, &scene_id, &walls_snapshot);
+                    let vis_snapshot = room_clone.visibility_snapshot().await;
                     send_room_broadcast(
                         room_clone,
-                        RoomBroadcast::public(ServerMessage::WallsUpdated {
-                            walls: walls_snapshot,
-                        }),
+                        RoomBroadcast::with_snapshot(
+                            ServerMessage::WallsUpdated {
+                                walls: walls_snapshot,
+                            },
+                            vis_snapshot,
+                        ),
                     );
                 }
                 ClientMessage::ToggleDoor { id } => {
@@ -4663,11 +4246,15 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     state_clone
                         .db
                         .save_walls(&room_clone.id, &scene_id, &walls_snapshot);
+                    let vis_snapshot = room_clone.visibility_snapshot().await;
                     send_room_broadcast(
                         room_clone,
-                        RoomBroadcast::public(ServerMessage::WallsUpdated {
-                            walls: walls_snapshot,
-                        }),
+                        RoomBroadcast::with_snapshot(
+                            ServerMessage::WallsUpdated {
+                                walls: walls_snapshot,
+                            },
+                            vis_snapshot,
+                        ),
                     );
                 }
                 ClientMessage::RemoveWall { id } => {
@@ -4683,11 +4270,15 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     state_clone
                         .db
                         .save_walls(&room_clone.id, &scene_id, &walls_snapshot);
+                    let vis_snapshot = room_clone.visibility_snapshot().await;
                     send_room_broadcast(
                         room_clone,
-                        RoomBroadcast::public(ServerMessage::WallsUpdated {
-                            walls: walls_snapshot,
-                        }),
+                        RoomBroadcast::with_snapshot(
+                            ServerMessage::WallsUpdated {
+                                walls: walls_snapshot,
+                            },
+                            vis_snapshot,
+                        ),
                     );
                 }
                 ClientMessage::ClearWalls => {
@@ -4700,9 +4291,13 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         walls.clear();
                     }
                     state_clone.db.save_walls(&room_clone.id, &scene_id, &[]);
+                    let vis_snapshot = room_clone.visibility_snapshot().await;
                     send_room_broadcast(
                         room_clone,
-                        RoomBroadcast::public(ServerMessage::WallsUpdated { walls: Vec::new() }),
+                        RoomBroadcast::with_snapshot(
+                            ServerMessage::WallsUpdated { walls: Vec::new() },
+                            vis_snapshot,
+                        ),
                     );
                 }
                 ClientMessage::AddTemplate {
@@ -5307,18 +4902,18 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
 
                     if !spawned.is_empty() {
-                        let layers_snapshot = room_clone.layers_state.read().await.clone();
                         {
                             let mut tokens = room_clone.tokens.write().await;
                             for t in &spawned {
                                 tokens.insert(t.id.clone(), t.clone());
                             }
                         }
+                        let vis_snapshot = room_clone.visibility_snapshot().await;
                         send_room_broadcast(
                             room_clone,
-                            RoomBroadcast::with_layers(
+                            RoomBroadcast::with_snapshot(
                                 ServerMessage::TokensAdded { tokens: spawned },
-                                layers_snapshot,
+                                vis_snapshot,
                             ),
                         );
                     }
@@ -5796,10 +5391,12 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             Ok(list) => list,
                         };
                         let mut dm_names: Vec<String> = Vec::new();
+                        let mut player_visible_ids: Vec<String> = Vec::new();
                         let mut player_names: Vec<String> = Vec::new();
                         for tok in &updated_tokens {
                             dm_names.push(tok.label.clone());
                             if is_token_visible_to_players(tok, &layers_snapshot) {
+                                player_visible_ids.push(tok.id.clone());
                                 player_names.push(if tok.hide_name {
                                     "Criatura desconocida".to_string()
                                 } else {
@@ -5807,11 +5404,14 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 });
                             }
                             state_clone.db.save_token(&room_clone.id, &scene_id, tok);
+                        }
+                        let vis_snapshot = room_clone.visibility_snapshot().await;
+                        for tok in &updated_tokens {
                             send_room_broadcast(
                                 room_clone,
-                                RoomBroadcast::with_layers(
+                                RoomBroadcast::with_snapshot(
                                     ServerMessage::TokenUpdated { token: tok.clone() },
-                                    layers_snapshot.clone(),
+                                    vis_snapshot.clone(),
                                 ),
                             );
                         }
@@ -5848,7 +5448,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             if !player_names.is_empty() {
                                 send_room_broadcast(
                                     room_clone,
-                                    RoomBroadcast::players_only(
+                                    RoomBroadcast::players_only_with_snapshot(
                                         ServerMessage::Chat {
                                             sender: "Botín".to_string(),
                                             text: format!(
@@ -5858,7 +5458,10 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                                 parts.join(" + ")
                                             ),
                                         },
-                                        HashMap::new(),
+                                        vis_snapshot,
+                                        RoomChatVisibility::RequireAllTokensVisible(
+                                            player_visible_ids,
+                                        ),
                                     ),
                                 );
                             }
@@ -5951,11 +5554,13 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             } else {
                                 tok.label.clone()
                             };
+                            let tok_id = tok.id.clone();
+                            let vis_snapshot = room_clone.visibility_snapshot().await;
                             send_room_broadcast(
                                 room_clone,
-                                RoomBroadcast::with_layers(
+                                RoomBroadcast::with_snapshot(
                                     ServerMessage::TokenUpdated { token: tok },
-                                    layers_snapshot,
+                                    vis_snapshot.clone(),
                                 ),
                             );
                             send_room_broadcast(
@@ -5973,7 +5578,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             if player_visible {
                                 send_room_broadcast(
                                     room_clone,
-                                    RoomBroadcast::players_only(
+                                    RoomBroadcast::players_only_with_snapshot(
                                         ServerMessage::Chat {
                                             sender: "Tienda".to_string(),
                                             text: format!(
@@ -5983,7 +5588,8 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                                 price_gp
                                             ),
                                         },
-                                        HashMap::new(),
+                                        vis_snapshot,
+                                        RoomChatVisibility::RequireAnyTokenVisible(vec![tok_id]),
                                     ),
                                 );
                             }
@@ -6159,7 +5765,7 @@ async fn apply_loaded_scene(
         *am = loaded.ambience.clone();
     }
 
-    let scene_layers = loaded.layers_state.clone();
+    let vis_snapshot = room.visibility_snapshot().await;
     send_room_broadcast(
         room,
         RoomBroadcast::public(ServerMessage::ScenesUpdated {
@@ -6170,7 +5776,7 @@ async fn apply_loaded_scene(
 
     send_room_broadcast(
         room,
-        RoomBroadcast::with_layers(
+        RoomBroadcast::with_snapshot(
             ServerMessage::SceneSwitched {
                 active_scene_id: active_id,
                 tokens: tokens_vec,
@@ -6190,7 +5796,7 @@ async fn apply_loaded_scene(
                 spawn_zone: loaded.spawn_zone,
                 ambience: loaded.ambience,
             },
-            scene_layers,
+            vis_snapshot,
         ),
     );
 }
