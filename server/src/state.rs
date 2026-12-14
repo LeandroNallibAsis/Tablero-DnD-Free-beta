@@ -250,6 +250,7 @@ impl Room {
 
     /// Captura un snapshot secuencial del estado espacial de la escena sin anidar locks.
     pub async fn visibility_snapshot(&self) -> Arc<SceneVisibilitySnapshot> {
+        let scene_id = self.active_scene_id.read().await.clone();
         let tokens = self.tokens.read().await.clone();
         let walls = self.walls.read().await.clone();
         let grid = self.grid.read().await.clone();
@@ -257,6 +258,7 @@ impl Room {
         let fog = self.fog.read().await.clone();
         let combat = self.combat.read().await.clone();
         Arc::new(SceneVisibilitySnapshot {
+            scene_id,
             tokens,
             walls,
             grid,

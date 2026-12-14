@@ -16,8 +16,8 @@ use vtt_server::{
     build_router,
     db::Db,
     protocol::{
-        AmbientSettings, AudioState, CampaignInfo, CharacterSheet, GridConfig, ServerMessage,
-        Token, Wall,
+        AmbientSettings, AudioState, CampaignInfo, CharacterSheet, FogMemorySnapshot, GridConfig,
+        ServerMessage, Token, Wall,
     },
     state::{AppState, RoomBroadcast},
     visibility::{
@@ -1433,6 +1433,7 @@ fn filter_for_player_suppresses_hidden_turn_and_redacts_welcome_round() {
         fog_enabled: true,
         fog_explorer: false,
         fog_reveals: vec![],
+        fog_memory: FogMemorySnapshot::default(),
         walls: vec![],
         templates: vec![],
         drawings: vec![],

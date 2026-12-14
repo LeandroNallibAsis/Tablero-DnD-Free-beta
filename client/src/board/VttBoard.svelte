@@ -15,10 +15,15 @@
     type TemporaryInteractionState,
   } from '../lib/board2d';
   import {
+    createEmptyFogMemoryState,
+    type ClientFogMemoryState,
+  } from '../lib/fogMemory';
+  import {
     LAYER_RENDER_ORDER,
     type AmbientLight,
     type AmbientSettings,
     type DrawPoint,
+    type FogMemoryShape,
     type FogReveal,
     type GridConfig,
     type LayerConfig,
@@ -76,6 +81,8 @@
     fogExplorer: boolean;
     fogResetSeq: number;
     fogReveals: FogReveal[];
+    fogMemory?: ClientFogMemoryState;
+    isPreviewAsPlayer?: boolean;
     walls: Wall[];
     templates: PinnedTemplate[];
     drawings: MapDrawing[];
@@ -153,6 +160,8 @@
     fogExplorer,
     fogResetSeq,
     fogReveals,
+    fogMemory = createEmptyFogMemoryState(),
+    isPreviewAsPlayer = false,
     walls,
     templates,
     drawings,
@@ -221,6 +230,9 @@
   let lastCameraFocusId = 0;
   let trackedSceneId = '';
   let trackedResetSeq = 0;
+  let renderedMemorySceneId = '';
+  let renderedMemoryRevision = -1;
+  let renderedMemoryCount = 0;
   let lightningAlpha = 0;
   let lightningCooldown = 3.5;
 
@@ -871,7 +883,20 @@
     redrawSpawnZone(spawnZone, isGm);
     syncTokens(tokens, selectedTokenId, selectedTokenIds, activeTurnId);
     redrawWallsAndDoors(walls, isGm);
-    redrawFog(fogEnabled, fogExplorer, fogReveals, walls, tokens, props, isGm, playerId);
+    redrawFog(
+      fogEnabled,
+      fogExplorer,
+      fogReveals,
+      fogMemory,
+      walls,
+      tokens,
+      props,
+      isGm,
+      isPreviewAsPlayer,
+      playerId,
+      sceneId,
+      fogResetSeq
+    );
     camX = Math.max(200, pixiApp.screen.width / 2);
     camY = Math.max(180, pixiApp.screen.height / 2);
     applyCameraTransform();
@@ -1090,8 +1115,69 @@
   }
 
   function clearExploredMemory() {
+    renderedMemorySceneId = '';
+    renderedMemoryRevision = -1;
+    renderedMemoryCount = 0;
     if (!exploredCanvas || !exploredCtx) return;
     exploredCtx.clearRect(0, 0, exploredCanvas.width, exploredCanvas.height);
+  }
+
+  function paintFogMemoryShape(ctx: CanvasRenderingContext2D, shape: FogMemoryShape) {
+    if (shape.kind === 'circle') {
+      ctx.beginPath();
+      ctx.arc(
+        shape.x / FOG_SCALE,
+        shape.y / FOG_SCALE,
+        shape.r / FOG_SCALE,
+        0,
+        Math.PI * 2
+      );
+      ctx.fill();
+    } else if (shape.kind === 'polygon' && shape.points.length >= 3) {
+      ctx.beginPath();
+      ctx.moveTo(shape.points[0].x / FOG_SCALE, shape.points[0].y / FOG_SCALE);
+      for (let i = 1; i < shape.points.length; i++) {
+        ctx.lineTo(shape.points[i].x / FOG_SCALE, shape.points[i].y / FOG_SCALE);
+      }
+      ctx.closePath();
+      ctx.fill();
+    }
+  }
+
+  function syncExploredCanvasFromMemory(
+    memory: ClientFogMemoryState,
+    currentSceneId: string,
+    resetSeq: number
+  ) {
+    if (!exploredCanvas || !exploredCtx) return;
+    const needsRebuild =
+      currentSceneId !== trackedSceneId ||
+      resetSeq !== trackedResetSeq ||
+      memory.sceneId !== renderedMemorySceneId ||
+      memory.revision < renderedMemoryRevision ||
+      memory.shapes.length < renderedMemoryCount;
+
+    if (needsRebuild) {
+      trackedSceneId = currentSceneId;
+      trackedResetSeq = resetSeq;
+      exploredCtx.clearRect(0, 0, exploredCanvas.width, exploredCanvas.height);
+      renderedMemorySceneId = memory.sceneId;
+      renderedMemoryRevision = memory.revision;
+      renderedMemoryCount = 0;
+    }
+
+    if (memory.shapes.length > renderedMemoryCount) {
+      exploredCtx.globalCompositeOperation = 'source-over';
+      exploredCtx.fillStyle = '#ffffff';
+      for (let i = renderedMemoryCount; i < memory.shapes.length; i++) {
+        paintFogMemoryShape(exploredCtx, memory.shapes[i]);
+      }
+      renderedMemoryCount = memory.shapes.length;
+      renderedMemoryRevision = memory.revision;
+      renderedMemorySceneId = memory.sceneId;
+    } else if (memory.revision !== renderedMemoryRevision) {
+      renderedMemoryRevision = memory.revision;
+    }
   }
 
   function redrawTrails(list: Token[], enabled: boolean, gmMode: boolean) {
@@ -1800,16 +1886,27 @@
     enabled: boolean,
     explorerMode: boolean,
     reveals: FogReveal[],
+    memoryState: ClientFogMemoryState,
     wallList: Wall[],
     tokenList: Token[],
     propList: MapProp[],
     gmMode: boolean,
-    activePlayerId: string | null
+    previewAsPlayer: boolean,
+    activePlayerId: string | null,
+    currentSceneId: string,
+    resetSeq: number
   ) {
     if (!fogSprite || !fogCanvas || !fogCtx || !fogTexture || !exploredCanvas || !exploredCtx)
       return;
     fogSprite.visible = enabled;
-    if (!enabled) return;
+    if (!enabled) {
+      if (currentSceneId !== trackedSceneId || resetSeq !== trackedResetSeq) {
+        trackedSceneId = currentSceneId;
+        trackedResetSeq = resetSeq;
+        clearExploredMemory();
+      }
+      return;
+    }
 
     fogSprite.alpha = gmMode ? 0.56 : 0.98;
     const cw = fogCanvas.width;
@@ -1822,14 +1919,13 @@
     const ownedTokens = !gmMode
       ? visibleLayerTokens.filter((t) => isTokenOwnedByPlayer(t.owner, activePlayerId))
       : [];
-    const playerTeams = new Set(
-      ownedTokens.length > 0 ? ownedTokens.map(resolveTokenTeam) : ['players']
-    );
-    const visionSources = !gmMode
-      ? visibleLayerTokens.filter(
-          (t) => playerTeams.has(resolveTokenTeam(t)) && (t.owner ?? '').trim() !== '__GM__'
-        )
-      : visibleLayerTokens;
+    const visionSources = gmMode
+      ? visibleLayerTokens
+      : previewAsPlayer && ownedTokens.length === 0
+        ? visibleLayerTokens.filter(
+            (t) => resolveTokenTeam(t) === 'players' && (t.owner ?? '').trim() !== '__GM__'
+          )
+        : ownedTokens;
 
     const polys: { tok: { x: number; y: number }; range: number; poly: { x: number; y: number }[] }[] = [];
     const seenVisionIds = new Set<string>();
@@ -1872,28 +1968,44 @@
 
     // Actualizar lienzo de memoria explorada si está activo
     if (explorerMode) {
-      exploredCtx.globalCompositeOperation = 'source-over';
-      exploredCtx.fillStyle = '#ffffff';
-      for (const area of reveals) {
-        exploredCtx.beginPath();
-        exploredCtx.arc(
-          area.x / FOG_SCALE,
-          area.y / FOG_SCALE,
-          area.r / FOG_SCALE,
-          0,
-          Math.PI * 2
-        );
-        exploredCtx.fill();
-      }
-      for (const item of polys) {
-        exploredCtx.beginPath();
-        exploredCtx.moveTo(item.poly[0].x / FOG_SCALE, item.poly[0].y / FOG_SCALE);
-        for (let i = 1; i < item.poly.length; i++) {
-          exploredCtx.lineTo(item.poly[i].x / FOG_SCALE, item.poly[i].y / FOG_SCALE);
+      if (!gmMode && !previewAsPlayer) {
+        // Jugador real: la memoria explorada proviene exclusivamente del servidor (sin copiar FogReveal ni estado local).
+        syncExploredCanvasFromMemory(memoryState, currentSceneId, resetSeq);
+      } else {
+        if (currentSceneId !== trackedSceneId || resetSeq !== trackedResetSeq) {
+          trackedSceneId = currentSceneId;
+          trackedResetSeq = resetSeq;
+          clearExploredMemory();
         }
-        exploredCtx.closePath();
-        exploredCtx.fill();
+        if (previewAsPlayer) {
+          exploredCtx.globalCompositeOperation = 'source-over';
+          exploredCtx.fillStyle = '#ffffff';
+          for (const area of reveals) {
+            exploredCtx.beginPath();
+            exploredCtx.arc(
+              area.x / FOG_SCALE,
+              area.y / FOG_SCALE,
+              area.r / FOG_SCALE,
+              0,
+              Math.PI * 2
+            );
+            exploredCtx.fill();
+          }
+          for (const item of polys) {
+            exploredCtx.beginPath();
+            exploredCtx.moveTo(item.poly[0].x / FOG_SCALE, item.poly[0].y / FOG_SCALE);
+            for (let i = 1; i < item.poly.length; i++) {
+              exploredCtx.lineTo(item.poly[i].x / FOG_SCALE, item.poly[i].y / FOG_SCALE);
+            }
+            exploredCtx.closePath();
+            exploredCtx.fill();
+          }
+        }
       }
+    } else if (currentSceneId !== trackedSceneId || resetSeq !== trackedResetSeq) {
+      trackedSceneId = currentSceneId;
+      trackedResetSeq = resetSeq;
+      clearExploredMemory();
     }
 
     // 1. Pintar manto oscuro completo
@@ -2653,14 +2765,6 @@
   }
 
   $effect(() => {
-    if (sceneId !== trackedSceneId || fogResetSeq !== trackedResetSeq) {
-      trackedSceneId = sceneId;
-      trackedResetSeq = fogResetSeq;
-      clearExploredMemory();
-    }
-  });
-
-  $effect(() => {
     redrawGrid(grid);
   });
 
@@ -2723,12 +2827,31 @@
 
   $effect(() => {
     void isGm;
+    void isPreviewAsPlayer;
     void activeLayer;
     void layersState;
+    void fogMemory.sceneId;
+    void fogMemory.revision;
+    void fogMemory.shapes.length;
+    void sceneId;
+    void fogResetSeq;
     applyLayersVisibility(isGm, activeLayer, layersState);
     redrawProps(props, isGm);
     syncTokens(tokens, selectedTokenId, selectedTokenIds, activeTurnId);
-    redrawFog(fogEnabled, fogExplorer, fogReveals, walls, tokens, props, isGm, playerId);
+    redrawFog(
+      fogEnabled,
+      fogExplorer,
+      fogReveals,
+      fogMemory,
+      walls,
+      tokens,
+      props,
+      isGm,
+      isPreviewAsPlayer,
+      playerId,
+      sceneId,
+      fogResetSeq
+    );
   });
 
   $effect(() => {

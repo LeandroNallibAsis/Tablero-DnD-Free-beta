@@ -1,7 +1,7 @@
 ﻿use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        FromRequestParts, Path, State,
+        FromRequestParts, Path, Query, State,
     },
     http::{header::AUTHORIZATION, request::Parts, HeaderMap, StatusCode},
     response::IntoResponse,
@@ -31,11 +31,13 @@ use crate::{
         parse_recharge_threshold, roll_expression, roll_initiative_from_dex,
         roll_recharge_with_rule,
     },
+    fog_memory::compute_player_active_memory_shapes,
     protocol::{
         AssetFolder, AssetItem, AudioState, AuthSessionResponse, CampaignInfo, CharacterSheet,
         ClientMessage, CompendiumEntry, CreateCampaignResponse, CreateInviteResponse, DrawPoint,
-        FogReveal, InventoryItem, InviteSummary, LayerConfig, ManualInfo, MapDrawing,
-        MonsterTemplate, PinnedTemplate, RoomUser, ServerMessage, SessionSummary, Token, Wall,
+        FogMemorySnapshot, FogReveal, InventoryItem, InviteSummary, LayerConfig, ManualInfo,
+        MapDrawing, MonsterTemplate, PinnedTemplate, RoomUser, ServerMessage, SessionSummary, Token,
+        Wall,
     },
     state::{AppState, Room, RoomBroadcast, SessionControl},
     validation::{
@@ -49,8 +51,9 @@ use crate::{
         validate_text_len, validate_timed_effects, validate_wall,
     },
     visibility::{
-        PlayerCombatView, RoomChatVisibility, filter_broadcast_for_player, filter_for_player,
-        is_layer_hidden_for_players, is_token_owned_by, is_token_visible_to_players,
+        PlayerCombatView, RoomChatVisibility, SceneVisibilitySnapshot, filter_broadcast_for_player,
+        filter_for_player, is_layer_hidden_for_players, is_token_owned_by,
+        is_token_visible_to_players,
     },
 };
 
@@ -623,6 +626,153 @@ pub async fn delete_campaign_handler(
 }
 
 #[derive(Deserialize)]
+pub struct FogMemoryQuery {
+    #[serde(default)]
+    pub player_id: Option<String>,
+}
+
+pub async fn get_fog_memory_handler(
+    AuthenticatedSession(identity): AuthenticatedSession,
+    Path((room_id, scene_id)): Path<(String, String)>,
+    Query(query): Query<FogMemoryQuery>,
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorResponse>)> {
+    if identity.room_id != room_id {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "No tenés permiso para consultar la memoria de niebla de otra campaña.",
+        ));
+    }
+    if !state.db.scene_belongs_to_room(&room_id, &scene_id) {
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "La escena solicitada no existe en esta campaña.",
+        ));
+    }
+
+    if !identity.role.is_dm() {
+        if let Some(ref req_pid) = query.player_id {
+            let trimmed = req_pid.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case(&identity.player_id) {
+                return Err(api_error(
+                    StatusCode::FORBIDDEN,
+                    "forbidden",
+                    "No tenés permiso para consultar la memoria de otro jugador.",
+                ));
+            }
+        }
+        let snap = state
+            .db
+            .load_player_fog_memory(&room_id, &scene_id, &identity.player_id);
+        return Ok(Json(serde_json::json!({
+            "room_id": room_id,
+            "scene_id": snap.scene_id,
+            "player_id": identity.player_id,
+            "revision": snap.revision,
+            "shapes": snap.shapes,
+        })));
+    }
+
+    if let Some(ref req_pid) = query.player_id {
+        let trimmed = req_pid.trim();
+        if trimmed.is_empty() || !state.db.player_belongs_to_room(&room_id, trimmed) {
+            return Err(api_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "El jugador indicado no pertenece a esta campaña.",
+            ));
+        }
+        let snap = state.db.load_player_fog_memory(&room_id, &scene_id, trimmed);
+        return Ok(Json(serde_json::json!({
+            "room_id": room_id,
+            "scene_id": snap.scene_id,
+            "player_id": trimmed,
+            "revision": snap.revision,
+            "shapes": snap.shapes,
+        })));
+    }
+
+    let list = state.db.list_scene_fog_memory(&room_id, &scene_id);
+    let players: Vec<serde_json::Value> = list
+        .into_iter()
+        .map(|(player_id, snap)| {
+            serde_json::json!({
+                "player_id": player_id,
+                "revision": snap.revision,
+                "shapes": snap.shapes,
+            })
+        })
+        .collect();
+    Ok(Json(serde_json::json!({
+        "room_id": room_id,
+        "scene_id": scene_id,
+        "players": players,
+    })))
+}
+
+pub async fn delete_fog_memory_handler(
+    AuthenticatedSession(identity): AuthenticatedSession,
+    Path((room_id, scene_id)): Path<(String, String)>,
+    Query(query): Query<FogMemoryQuery>,
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<ApiErrorResponse>)> {
+    if identity.room_id != room_id || !identity.role.is_dm() {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "Solo el Director de Juego (DM) de esta sala puede limpiar la memoria explorada.",
+        ));
+    }
+    if !state.db.scene_belongs_to_room(&room_id, &scene_id) {
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "La escena solicitada no existe en esta campaña.",
+        ));
+    }
+
+    let target_pid = match query.player_id {
+        Some(ref raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || !state.db.player_belongs_to_room(&room_id, trimmed) {
+                return Err(api_error(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "El jugador indicado no pertenece a esta campaña.",
+                ));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+
+    let reset_revisions = state
+        .db
+        .reset_fog_memory(&room_id, &scene_id, target_pid.as_deref())
+        .unwrap_or_default();
+
+    let maybe_room = {
+        let rooms = state.rooms.read().await;
+        rooms.get(&room_id).cloned()
+    };
+    if let Some(room) = maybe_room {
+        let active_scene_id = room.active_scene_id.read().await.clone();
+        if active_scene_id == scene_id {
+            broadcast_fog_memory_reset(&room, &scene_id, &reset_revisions, target_pid.as_deref())
+                .await;
+        }
+    }
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "scene_id": scene_id,
+        "player_id": target_pid,
+    })))
+}
+
+#[derive(Deserialize)]
 pub struct ImportManualRequest {
     pub id: Option<String>,
     pub title: String,
@@ -1104,6 +1254,11 @@ async fn build_welcome_snapshot(room: &Room, player_id: &str, state: &AppState) 
         fog_enabled: fog_snapshot.enabled,
         fog_explorer: fog_snapshot.explorer_mode,
         fog_reveals: fog_snapshot.reveals,
+        fog_memory: FogMemorySnapshot {
+            scene_id: active_scene_id.clone(),
+            revision: 0,
+            shapes: Vec::new(),
+        },
         walls: walls_snapshot,
         templates: templates_snapshot,
         drawings: drawings_snapshot,
@@ -1168,12 +1323,48 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
             }
             Some(evt) = recv_room_msg(&mut rx_room) => {
                 if let Some(ref identity) = auth_identity {
-                    let projected_msgs = filter_broadcast_for_player(
+                    let mut projected_msgs = filter_broadcast_for_player(
                         &evt,
                         identity,
                         &mut visible_tokens_for_conn,
                         &mut combat_view_for_conn,
                     );
+                    if !identity.role.is_dm() {
+                        for projected in &mut projected_msgs {
+                            if let ServerMessage::SceneSwitched {
+                                active_scene_id,
+                                fog_enabled,
+                                fog_explorer,
+                                fog_memory,
+                                ..
+                            } = projected
+                            {
+                                if *fog_enabled && *fog_explorer {
+                                    if let Some(ref snap) = evt.visibility_snapshot {
+                                        let candidates =
+                                            compute_player_active_memory_shapes(snap, identity);
+                                        let _ = state.db.merge_player_fog_memory(
+                                            &identity.room_id,
+                                            active_scene_id,
+                                            &identity.player_id,
+                                            &candidates,
+                                        );
+                                    }
+                                    *fog_memory = state.db.load_player_fog_memory(
+                                        &identity.room_id,
+                                        active_scene_id,
+                                        &identity.player_id,
+                                    );
+                                } else {
+                                    *fog_memory = FogMemorySnapshot {
+                                        scene_id: active_scene_id.clone(),
+                                        revision: 0,
+                                        shapes: Vec::new(),
+                                    };
+                                }
+                            }
+                        }
+                    }
                     for projected in projected_msgs {
                         if let Ok(json) = serde_json::to_string(&projected) {
                             if ws_sender.send(Message::Text(json.into())).await.is_err() {
@@ -1567,7 +1758,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 _ => (HashMap::new(), 1),
                             };
 
-                            let Some(projected_welcome) = filter_for_player(
+                            let Some(mut projected_welcome) = filter_for_player(
                                 &welcome,
                                 &identity,
                                 &welcome_layers,
@@ -1587,6 +1778,30 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             };
 
                             if !is_gm {
+                                let room_vis_snap = room.visibility_snapshot().await;
+                                if room_vis_snap.fog_enabled && room_vis_snap.fog_explorer {
+                                    let candidates = compute_player_active_memory_shapes(
+                                        &room_vis_snap,
+                                        &identity,
+                                    );
+                                    let _ = state.db.merge_player_fog_memory(
+                                        &room.id,
+                                        &room_vis_snap.scene_id,
+                                        &identity.player_id,
+                                        &candidates,
+                                    );
+                                    let loaded_mem = state.db.load_player_fog_memory(
+                                        &room.id,
+                                        &room_vis_snap.scene_id,
+                                        &identity.player_id,
+                                    );
+                                    if let ServerMessage::Welcome {
+                                        ref mut fog_memory, ..
+                                    } = projected_welcome
+                                    {
+                                        *fog_memory = loaded_mem;
+                                    }
+                                }
                                 if let ServerMessage::Welcome {
                                     ref tokens,
                                     round: proj_round,
@@ -2333,9 +2548,15 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                         y,
                                         last_trail: trail,
                                     },
-                                    vis_snapshot,
+                                    vis_snapshot.clone(),
                                 ),
                             );
+                            record_and_broadcast_fog_memory_for_snapshot(
+                                room_clone,
+                                &state_clone,
+                                &vis_snapshot,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -2442,9 +2663,15 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 room_clone,
                                 RoomBroadcast::with_snapshot(
                                     ServerMessage::TokensMoved { moves },
-                                    vis_snapshot,
+                                    vis_snapshot.clone(),
                                 ),
                             );
+                            record_and_broadcast_fog_memory_for_snapshot(
+                                room_clone,
+                                &state_clone,
+                                &vis_snapshot,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -2494,9 +2721,15 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             room_clone,
                             RoomBroadcast::with_snapshot(
                                 ServerMessage::TokenAdded { token },
-                                vis_snapshot,
+                                vis_snapshot.clone(),
                             ),
                         );
+                        record_and_broadcast_fog_memory_for_snapshot(
+                            room_clone,
+                            &state_clone,
+                            &vis_snapshot,
+                        )
+                        .await;
                     }
                 }
                 ClientMessage::FocusCamera { x, y, zoom } => {
@@ -2610,9 +2843,15 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         room_clone,
                         RoomBroadcast::with_snapshot(
                             ServerMessage::WallsUpdated { walls },
-                            vis_snapshot,
+                            vis_snapshot.clone(),
                         ),
                     );
+                    record_and_broadcast_fog_memory_for_snapshot(
+                        room_clone,
+                        &state_clone,
+                        &vis_snapshot,
+                    )
+                    .await;
                 }
                 ClientMessage::AwardXp {
                     token_ids,
@@ -2976,9 +3215,15 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         room_clone,
                         RoomBroadcast::with_snapshot(
                             ServerMessage::TokenAdded { token },
-                            vis_snapshot,
+                            vis_snapshot.clone(),
                         ),
                     );
+                    record_and_broadcast_fog_memory_for_snapshot(
+                        room_clone,
+                        &state_clone,
+                        &vis_snapshot,
+                    )
+                    .await;
                 }
                 ClientMessage::UpdateToken {
                     id,
@@ -3317,7 +3562,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                     room_clone,
                                     RoomBroadcast::players_only_with_snapshot(
                                         ServerMessage::TokenAdded { token },
-                                        vis_snapshot,
+                                        vis_snapshot.clone(),
                                         RoomChatVisibility::Unrestricted,
                                     ),
                                 );
@@ -3326,10 +3571,16 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                     room_clone,
                                     RoomBroadcast::with_snapshot(
                                         ServerMessage::TokenUpdated { token },
-                                        vis_snapshot,
+                                        vis_snapshot.clone(),
                                     ),
                                 );
                             }
+                            record_and_broadcast_fog_memory_for_snapshot(
+                                room_clone,
+                                &state_clone,
+                                &vis_snapshot,
+                            )
+                            .await;
                         }
                     }
                 }
@@ -3368,9 +3619,15 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             ServerMessage::LayerStateUpdated {
                                 layers_state: snapshot.clone(),
                             },
-                            vis_snapshot,
+                            vis_snapshot.clone(),
                         ),
                     );
+                    record_and_broadcast_fog_memory_for_snapshot(
+                        room_clone,
+                        &state_clone,
+                        &vis_snapshot,
+                    )
+                    .await;
                     let now_hidden = is_layer_hidden_for_players(&snapshot, &layer);
                     if prev_hidden != now_hidden && !layer.trim().eq_ignore_ascii_case("gm") {
                         let props_list = room_clone.props.read().await.clone();
@@ -4092,11 +4349,12 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         continue;
                     }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
-                    let snapshot = {
+                    let (prev_enabled, prev_explorer, snapshot) = {
                         let mut fog = room_clone.fog.write().await;
+                        let prev = (fog.enabled, fog.explorer_mode);
                         fog.enabled = enabled;
                         fog.explorer_mode = explorer_mode;
-                        fog.clone()
+                        (prev.0, prev.1, fog.clone())
                     };
                     state_clone.db.save_fog(
                         &room_clone.id,
@@ -4115,9 +4373,26 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 reveals: snapshot.reveals,
                                 reset_memory: false,
                             },
-                            vis_snapshot,
+                            vis_snapshot.clone(),
                         ),
                     );
+                    if snapshot.enabled && snapshot.explorer_mode {
+                        if !prev_enabled || !prev_explorer {
+                            send_full_fog_memory_to_connected_players(
+                                room_clone,
+                                &state_clone,
+                                &vis_snapshot,
+                            )
+                            .await;
+                        } else {
+                            record_and_broadcast_fog_memory_for_snapshot(
+                                room_clone,
+                                &state_clone,
+                                &vis_snapshot,
+                            )
+                            .await;
+                        }
+                    }
                 }
                 ClientMessage::RevealFog { x, y, r } => {
                     if !require_dm_ws(identity, tx_direct_clone, "revelar niebla de guerra") {
@@ -4173,6 +4448,10 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         snapshot.explorer_mode,
                         &snapshot.reveals,
                     );
+                    let reset_revisions = state_clone
+                        .db
+                        .reset_fog_memory(&room_clone.id, &scene_id, None)
+                        .unwrap_or_default();
                     let vis_snapshot = room_clone.visibility_snapshot().await;
                     send_room_broadcast(
                         room_clone,
@@ -4186,6 +4465,158 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             vis_snapshot,
                         ),
                     );
+                    broadcast_fog_memory_reset(room_clone, &scene_id, &reset_revisions, None).await;
+                }
+                ClientMessage::ResetFogMemory { player_id, scene_id } => {
+                    if !require_dm_ws(
+                        identity,
+                        tx_direct_clone,
+                        "limpiar la memoria explorada de niebla",
+                    ) {
+                        continue;
+                    }
+                    let active_scene_id = room_clone.active_scene_id.read().await.clone();
+                    let target_scene_id = match scene_id {
+                        Some(ref raw) => {
+                            let trimmed = raw.trim();
+                            if trimmed.is_empty()
+                                || !state_clone
+                                    .db
+                                    .scene_belongs_to_room(&room_clone.id, trimmed)
+                            {
+                                send_auth_error(
+                                    tx_direct_clone,
+                                    "not_found",
+                                    "La escena especificada no pertenece a esta campaña.",
+                                );
+                                continue;
+                            }
+                            trimmed.to_string()
+                        }
+                        None => active_scene_id.clone(),
+                    };
+                    let target_pid = match player_id {
+                        Some(ref raw) => {
+                            let trimmed = raw.trim();
+                            if trimmed.is_empty()
+                                || !state_clone
+                                    .db
+                                    .player_belongs_to_room(&room_clone.id, trimmed)
+                            {
+                                send_auth_error(
+                                    tx_direct_clone,
+                                    "not_found",
+                                    "El jugador especificado no pertenece a esta sala.",
+                                );
+                                continue;
+                            }
+                            Some(trimmed.to_string())
+                        }
+                        None => None,
+                    };
+                    let reset_revisions = state_clone
+                        .db
+                        .reset_fog_memory(&room_clone.id, &target_scene_id, target_pid.as_deref())
+                        .unwrap_or_default();
+                    if target_scene_id == active_scene_id {
+                        broadcast_fog_memory_reset(
+                            room_clone,
+                            &target_scene_id,
+                            &reset_revisions,
+                            target_pid.as_deref(),
+                        )
+                        .await;
+                    }
+                }
+                ClientMessage::RequestFogMemory { scene_id, player_id } => {
+                    let active_scene_id = room_clone.active_scene_id.read().await.clone();
+                    let target_scene_id = match scene_id {
+                        Some(ref raw) => {
+                            let trimmed = raw.trim();
+                            if trimmed.is_empty()
+                                || !state_clone
+                                    .db
+                                    .scene_belongs_to_room(&identity.room_id, trimmed)
+                            {
+                                send_auth_error(
+                                    tx_direct_clone,
+                                    "forbidden",
+                                    "La escena solicitada no pertenece a tu campaña.",
+                                );
+                                continue;
+                            }
+                            trimmed.to_string()
+                        }
+                        None => active_scene_id.clone(),
+                    };
+
+                    let target_pid = if !identity.role.is_dm() {
+                        if let Some(ref req_pid) = player_id {
+                            let trimmed = req_pid.trim();
+                            if !trimmed.is_empty()
+                                && !trimmed.eq_ignore_ascii_case(&identity.player_id)
+                            {
+                                send_auth_error(
+                                    tx_direct_clone,
+                                    "forbidden",
+                                    "No tenés permiso para consultar la memoria de otro jugador.",
+                                );
+                                continue;
+                            }
+                        }
+                        identity.player_id.clone()
+                    } else if let Some(ref req_pid) = player_id {
+                        let trimmed = req_pid.trim();
+                        if trimmed.is_empty()
+                            || !state_clone
+                                .db
+                                .player_belongs_to_room(&identity.room_id, trimmed)
+                        {
+                            send_auth_error(
+                                tx_direct_clone,
+                                "not_found",
+                                "El jugador especificado no pertenece a esta sala.",
+                            );
+                            continue;
+                        }
+                        trimmed.to_string()
+                    } else {
+                        identity.player_id.clone()
+                    };
+
+                    let is_active_explorer = if target_scene_id == active_scene_id {
+                        let fog = room_clone.fog.read().await;
+                        fog.enabled && fog.explorer_mode
+                    } else {
+                        state_clone
+                            .db
+                            .load_scene_for_room(&identity.room_id, &target_scene_id)
+                            .map(|s| s.fog_enabled && s.fog_explorer)
+                            .unwrap_or(false)
+                    };
+
+                    let snap = if !identity.role.is_dm() && !is_active_explorer {
+                        FogMemorySnapshot {
+                            scene_id: target_scene_id.clone(),
+                            revision: 0,
+                            shapes: Vec::new(),
+                        }
+                    } else {
+                        state_clone.db.load_player_fog_memory(
+                            &identity.room_id,
+                            &target_scene_id,
+                            &target_pid,
+                        )
+                    };
+
+                    if let Ok(json) = serde_json::to_string(&ServerMessage::FogMemoryUpdated {
+                        scene_id: snap.scene_id,
+                        revision: snap.revision,
+                        reset: true,
+                        added_shapes: snap.shapes,
+                    }) {
+                        let _ = tx_direct_clone.send(json);
+                    }
                 }
                 ClientMessage::AddWall {
                     x1,
@@ -4225,9 +4656,15 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             ServerMessage::WallsUpdated {
                                 walls: walls_snapshot,
                             },
-                            vis_snapshot,
+                            vis_snapshot.clone(),
                         ),
                     );
+                    record_and_broadcast_fog_memory_for_snapshot(
+                        room_clone,
+                        &state_clone,
+                        &vis_snapshot,
+                    )
+                    .await;
                 }
                 ClientMessage::ToggleDoor { id } => {
                     if !require_dm_ws(identity, tx_direct_clone, "abrir o cerrar puertas") {
@@ -4253,9 +4690,15 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             ServerMessage::WallsUpdated {
                                 walls: walls_snapshot,
                             },
-                            vis_snapshot,
+                            vis_snapshot.clone(),
                         ),
                     );
+                    record_and_broadcast_fog_memory_for_snapshot(
+                        room_clone,
+                        &state_clone,
+                        &vis_snapshot,
+                    )
+                    .await;
                 }
                 ClientMessage::RemoveWall { id } => {
                     if !require_dm_ws(identity, tx_direct_clone, "eliminar muros o puertas") {
@@ -4277,9 +4720,15 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             ServerMessage::WallsUpdated {
                                 walls: walls_snapshot,
                             },
-                            vis_snapshot,
+                            vis_snapshot.clone(),
                         ),
                     );
+                    record_and_broadcast_fog_memory_for_snapshot(
+                        room_clone,
+                        &state_clone,
+                        &vis_snapshot,
+                    )
+                    .await;
                 }
                 ClientMessage::ClearWalls => {
                     if !require_dm_ws(identity, tx_direct_clone, "limpiar los muros de la escena") {
@@ -4296,9 +4745,15 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         room_clone,
                         RoomBroadcast::with_snapshot(
                             ServerMessage::WallsUpdated { walls: Vec::new() },
-                            vis_snapshot,
+                            vis_snapshot.clone(),
                         ),
                     );
+                    record_and_broadcast_fog_memory_for_snapshot(
+                        room_clone,
+                        &state_clone,
+                        &vis_snapshot,
+                    )
+                    .await;
                 }
                 ClientMessage::AddTemplate {
                     kind,
@@ -4913,9 +5368,15 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             room_clone,
                             RoomBroadcast::with_snapshot(
                                 ServerMessage::TokensAdded { tokens: spawned },
-                                vis_snapshot,
+                                vis_snapshot.clone(),
                             ),
                         );
+                        record_and_broadcast_fog_memory_for_snapshot(
+                            room_clone,
+                            &state_clone,
+                            &vis_snapshot,
+                        )
+                        .await;
                     }
                 }
                     ClientMessage::PingMap {
@@ -5778,13 +6239,18 @@ async fn apply_loaded_scene(
         room,
         RoomBroadcast::with_snapshot(
             ServerMessage::SceneSwitched {
-                active_scene_id: active_id,
+                active_scene_id: active_id.clone(),
                 tokens: tokens_vec,
                 map_url: loaded.map_url,
                 grid: loaded.grid,
                 fog_enabled: loaded.fog_enabled,
                 fog_explorer: loaded.fog_explorer,
                 fog_reveals: loaded.fog_reveals,
+                fog_memory: FogMemorySnapshot {
+                    scene_id: active_id,
+                    revision: 0,
+                    shapes: Vec::new(),
+                },
                 walls: loaded.walls,
                 templates: loaded.templates,
                 drawings: loaded.drawings,
@@ -5799,6 +6265,135 @@ async fn apply_loaded_scene(
             vis_snapshot,
         ),
     );
+}
+
+fn build_player_identity_for_memory(room_id: &str, user: &RoomUser) -> SessionIdentity {
+    SessionIdentity {
+        session_id: String::new(),
+        room_id: room_id.to_string(),
+        player_id: user.user_id.clone(),
+        player_name: user.user_name.clone(),
+        role: if user.is_gm {
+            SessionRole::Dm
+        } else {
+            SessionRole::Player
+        },
+        authenticated: true,
+        created_at: 0,
+        expires_at: i64::MAX,
+    }
+}
+
+async fn record_and_broadcast_fog_memory_for_snapshot(
+    room: &Room,
+    state: &AppState,
+    snap: &SceneVisibilitySnapshot,
+) {
+    if !snap.fog_enabled || !snap.fog_explorer || snap.scene_id.trim().is_empty() {
+        return;
+    }
+    let players: Vec<RoomUser> = {
+        let users = room.users.read().await;
+        users.values().filter(|u| !u.is_gm).cloned().collect()
+    };
+    for user in players {
+        let p_ident = build_player_identity_for_memory(&room.id, &user);
+        let candidates = compute_player_active_memory_shapes(snap, &p_ident);
+        if let Some((revision, added_shapes)) = state.db.merge_player_fog_memory(
+            &room.id,
+            &snap.scene_id,
+            &user.user_id,
+            &candidates,
+        ) {
+            send_room_broadcast(
+                room,
+                RoomBroadcast::for_users(
+                    ServerMessage::FogMemoryUpdated {
+                        scene_id: snap.scene_id.clone(),
+                        revision,
+                        reset: false,
+                        added_shapes,
+                    },
+                    HashSet::from([user.user_id]),
+                ),
+            );
+        }
+    }
+}
+
+async fn send_full_fog_memory_to_connected_players(
+    room: &Room,
+    state: &AppState,
+    snap: &SceneVisibilitySnapshot,
+) {
+    if !snap.fog_enabled || !snap.fog_explorer || snap.scene_id.trim().is_empty() {
+        return;
+    }
+    let players: Vec<RoomUser> = {
+        let users = room.users.read().await;
+        users.values().filter(|u| !u.is_gm).cloned().collect()
+    };
+    for user in players {
+        let p_ident = build_player_identity_for_memory(&room.id, &user);
+        let candidates = compute_player_active_memory_shapes(snap, &p_ident);
+        let _ = state.db.merge_player_fog_memory(
+            &room.id,
+            &snap.scene_id,
+            &user.user_id,
+            &candidates,
+        );
+        let loaded = state
+            .db
+            .load_player_fog_memory(&room.id, &snap.scene_id, &user.user_id);
+        send_room_broadcast(
+            room,
+            RoomBroadcast::for_users(
+                ServerMessage::FogMemoryUpdated {
+                    scene_id: loaded.scene_id,
+                    revision: loaded.revision,
+                    reset: true,
+                    added_shapes: loaded.shapes,
+                },
+                HashSet::from([user.user_id]),
+            ),
+        );
+    }
+}
+
+async fn broadcast_fog_memory_reset(
+    room: &Room,
+    scene_id: &str,
+    reset_revisions: &[(String, u64)],
+    target_player_id: Option<&str>,
+) {
+    let players: Vec<RoomUser> = {
+        let users = room.users.read().await;
+        users.values().filter(|u| !u.is_gm).cloned().collect()
+    };
+    let rev_map: HashMap<&str, u64> = reset_revisions
+        .iter()
+        .map(|(pid, rev)| (pid.as_str(), *rev))
+        .collect();
+    for user in players {
+        if let Some(target_pid) = target_player_id {
+            if !user.user_id.eq_ignore_ascii_case(target_pid) {
+                continue;
+            }
+        }
+        let revision = rev_map.get(user.user_id.as_str()).copied().unwrap_or(0);
+        send_room_broadcast(
+            room,
+            RoomBroadcast::for_users(
+                ServerMessage::FogMemoryUpdated {
+                    scene_id: scene_id.to_string(),
+                    revision,
+                    reset: true,
+                    added_shapes: Vec::new(),
+                },
+                HashSet::from([user.user_id]),
+            ),
+        );
+    }
 }
 
 fn next_level_xp_5e(level: u32) -> u32 {
