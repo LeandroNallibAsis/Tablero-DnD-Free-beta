@@ -5324,7 +5324,11 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                                     .sheet
                                                     .inventory
                                                     .iter_mut()
-                                                    .find(|i| i.name.eq_ignore_ascii_case(item.name.trim()))
+                                                    .find(|i| {
+                                                        i.name
+                                                            .trim()
+                                                            .eq_ignore_ascii_case(item.name.trim())
+                                                    })
                                                 {
                                                     existing.quantity = existing
                                                         .quantity

@@ -1539,3 +1539,104 @@ async fn inventory_limit_enforced_in_grant_loot_and_buy_shop_item() {
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn grant_loot_matches_existing_trimmed_name_at_inventory_limit() {
+    let (_tmp, state, _app, _ws_base, server_handle, _dm_tok, _players, mut dm_ws) =
+        setup_room_with_dm_and_players("s1e_loot_trim", "mesa-s1e-loot-trim", &[]).await;
+
+    dm_ws
+        .send(Message::Text(
+            json!({
+                "type": "add_token",
+                "label": "HeroeEspacios",
+                "color": "#3b82f6",
+                "size": 1,
+                "layer": "tokens",
+                "x": 50.0,
+                "y": 50.0,
+                "team": "players"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let tok_id = recv_json_of_type(&mut dm_ws, "token_added").await["token"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let mut initial_items = Vec::with_capacity(MAX_INVENTORY_ITEMS);
+    initial_items.push(json!({
+        "id": "item-padded",
+        "name": "  Espada  ",
+        "quantity": 2,
+        "weight": 3.0,
+        "equipped": false,
+        "attuned": false
+    }));
+    for idx in 1..MAX_INVENTORY_ITEMS {
+        initial_items.push(json!({
+            "id": format!("item-trim-{}", idx),
+            "name": format!("Objeto {}", idx),
+            "quantity": 1,
+            "weight": 0.1,
+            "equipped": false,
+            "attuned": false
+        }));
+    }
+
+    dm_ws
+        .send(Message::Text(
+            json!({
+                "type": "update_token",
+                "id": tok_id,
+                "sheet": {
+                    "inventory": initial_items
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = recv_json_of_type(&mut dm_ws, "token_updated").await;
+    drain_until_quiet(&mut dm_ws).await;
+
+    // Otorgar "espada" sin espacios con el inventario en MAX_INVENTORY_ITEMS (500):
+    // debe incrementar "  Espada  " (2 -> 5) sin insertar un elemento 501 y conservando su nombre original.
+    dm_ws
+        .send(Message::Text(
+            json!({
+                "type": "grant_loot",
+                "token_ids": [tok_id],
+                "items": [
+                    { "name": "espada", "quantity": 3, "weight": 3.0 }
+                ]
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+
+    let updated = recv_json_of_type(&mut dm_ws, "token_updated").await;
+    let inv = updated["token"]["sheet"]["inventory"].as_array().unwrap();
+    assert_eq!(inv.len(), MAX_INVENTORY_ITEMS);
+    let sword = inv.iter().find(|i| i["id"] == "item-padded").unwrap();
+    assert_eq!(sword["name"], "  Espada  ");
+    assert_eq!(sword["quantity"], 5);
+
+    let room_snapshot = state.db.load_existing_room("mesa-s1e-loot-trim").unwrap();
+    let persisted_inv = &room_snapshot.active_scene.tokens[&tok_id].sheet.inventory;
+    assert_eq!(persisted_inv.len(), MAX_INVENTORY_ITEMS);
+    let persisted_sword = persisted_inv
+        .iter()
+        .find(|i| i.id == "item-padded")
+        .unwrap();
+    assert_eq!(persisted_sword.name, "  Espada  ");
+    assert_eq!(persisted_sword.quantity, 5);
+
+    server_handle.abort();
+}
