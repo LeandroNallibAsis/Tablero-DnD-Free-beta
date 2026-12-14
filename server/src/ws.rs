@@ -37,8 +37,8 @@ use crate::{
     state::{AppState, Room, RoomAudience, RoomBroadcast, SessionControl},
     validation::{
         MAX_AC, MAX_AURA_RADIUS, MAX_BATCH_SIZE, MAX_CHAT_LEN, MAX_ECONOMY_AMOUNT, MAX_HP,
-        MAX_INITIATIVE, MAX_ITEM_QTY, MAX_LABEL_LEN, MAX_RADIUS, MAX_TEXT_LEN, MAX_TOKEN_SIZE,
-        MAX_UVTT_WALLS, MAX_WEIGHT, MIN_AC, MIN_INITIATIVE, ValidationError,
+        MAX_INITIATIVE, MAX_INVENTORY_ITEMS, MAX_ITEM_QTY, MAX_LABEL_LEN, MAX_RADIUS, MAX_TEXT_LEN,
+        MAX_TOKEN_SIZE, MAX_UVTT_WALLS, MAX_WEIGHT, MIN_AC, MIN_INITIATIVE, ValidationError,
         movement_blocked_by_walls, parse_whisper_command, validate_ambience,
         validate_character_sheet, validate_coord, validate_display_2d, validate_display_3d,
         validate_drawing, validate_finite_range, validate_grid, validate_layer, validate_monster,
@@ -5242,7 +5242,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         let outcome: Result<Vec<Token>, (&'static str, &'static str)> = {
                             let mut tokens = room_clone.tokens.write().await;
                             let mut pre_err: Option<(&'static str, &'static str)> = None;
-                            for tid in &token_ids {
+                            for (idx, tid) in token_ids.iter().enumerate() {
                                 match tokens.get(tid) {
                                     None => {
                                         pre_err = Some((
@@ -5276,6 +5276,35 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                                 "La suma de monedas excede el límite permitido.",
                                             ));
                                             break;
+                                        }
+                                        if idx == 0 && !items.is_empty() {
+                                            let existing_names: HashSet<String> = tok
+                                                .sheet
+                                                .inventory
+                                                .iter()
+                                                .map(|i| i.name.trim().to_ascii_lowercase())
+                                                .collect();
+                                            let mut new_names: HashSet<String> = HashSet::new();
+                                            for item in &items {
+                                                let normalized =
+                                                    item.name.trim().to_ascii_lowercase();
+                                                if !existing_names.contains(&normalized) {
+                                                    new_names.insert(normalized);
+                                                }
+                                            }
+                                            if tok
+                                                .sheet
+                                                .inventory
+                                                .len()
+                                                .saturating_add(new_names.len())
+                                                > MAX_INVENTORY_ITEMS
+                                            {
+                                                pre_err = Some((
+                                                    "invalid_input",
+                                                    "El inventario excede el límite máximo de objetos.",
+                                                ));
+                                                break;
+                                            }
                                         }
                                     }
                                 }
@@ -5429,20 +5458,30 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 ))
                             }
                             Some(tok) => {
-                                if tok.sheet.currency.gp < price_gp {
+                                let existing_idx = tok
+                                    .sheet
+                                    .inventory
+                                    .iter()
+                                    .position(|i| i.name.eq_ignore_ascii_case(name.trim()));
+                                if existing_idx.is_none()
+                                    && tok.sheet.inventory.len() >= MAX_INVENTORY_ITEMS
+                                {
+                                    Err((
+                                        "invalid_input",
+                                        "El inventario excede el límite máximo de objetos.",
+                                    ))
+                                } else if tok.sheet.currency.gp < price_gp {
                                     Ok(Err(format!(
                                         "{} no tiene suficiente oro (necesita {} PO, tiene {} PO).",
                                         tok.label, price_gp, tok.sheet.currency.gp
                                     )))
                                 } else {
                                     tok.sheet.currency.gp = tok.sheet.currency.gp.saturating_sub(price_gp);
-                                    if let Some(existing) = tok
-                                        .sheet
-                                        .inventory
-                                        .iter_mut()
-                                        .find(|i| i.name.eq_ignore_ascii_case(name.trim()))
-                                    {
-                                        existing.quantity = existing.quantity.saturating_add(1).min(MAX_ITEM_QTY);
+                                    if let Some(idx) = existing_idx {
+                                        tok.sheet.inventory[idx].quantity = tok.sheet.inventory[idx]
+                                            .quantity
+                                            .saturating_add(1)
+                                            .min(MAX_ITEM_QTY);
                                     } else {
                                         tok.sheet.inventory.push(InventoryItem {
                                             id: Uuid::new_v4().to_string(),

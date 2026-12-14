@@ -10,7 +10,12 @@ use tokio::net::TcpListener;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tower::ServiceExt;
 use uuid::Uuid;
-use vtt_server::{build_router, db::Db, state::AppState};
+use vtt_server::{
+    build_router,
+    db::Db,
+    state::AppState,
+    validation::{MAX_INVENTORY_ITEMS, MAX_ITEM_QTY},
+};
 
 struct TempDbFile {
     path: PathBuf,
@@ -1224,4 +1229,313 @@ async fn rest_handlers_enforce_validation_fallbacks_and_no_persistence_on_400() 
     .await;
     assert_eq!(st_fld_bad, StatusCode::BAD_REQUEST);
     assert_eq!(state.db.list_asset_folders().len(), 1);
+}
+
+#[tokio::test]
+async fn inventory_limit_enforced_in_grant_loot_and_buy_shop_item() {
+    let (_tmp, state, _app, _ws_base, server_handle, _dm_tok, mut players, mut dm_ws) =
+        setup_room_with_dm_and_players("s1e_inv_limit", "mesa-s1e-inv", &["Héroe", "Aliado"]).await;
+    let (p1_id, _, mut p1_ws) = players.remove(0);
+    let (p2_id, _, mut p2_ws) = players.remove(0);
+
+    // Crear dos tokens: Héroe (p1) y Aliado (p2)
+    dm_ws
+        .send(Message::Text(
+            json!({
+                "type": "add_token",
+                "label": "HeroeLleno",
+                "color": "#3b82f6",
+                "size": 1,
+                "layer": "tokens",
+                "x": 50.0,
+                "y": 50.0,
+                "owner": p1_id,
+                "team": "players"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let tok_full_id = recv_json_of_type(&mut dm_ws, "token_added").await["token"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = recv_json_of_type(&mut p1_ws, "token_added").await;
+    let _ = recv_json_of_type(&mut p2_ws, "token_added").await;
+
+    dm_ws
+        .send(Message::Text(
+            json!({
+                "type": "add_token",
+                "label": "AliadoLibre",
+                "color": "#10b981",
+                "size": 1,
+                "layer": "tokens",
+                "x": 100.0,
+                "y": 50.0,
+                "owner": p2_id,
+                "team": "players"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let tok_other_id = recv_json_of_type(&mut dm_ws, "token_added").await["token"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let _ = recv_json_of_type(&mut p1_ws, "token_added").await;
+    let _ = recv_json_of_type(&mut p2_ws, "token_added").await;
+
+    // Precargar inventario de HeroeLleno con MAX_INVENTORY_ITEMS - 1 objetos y 100 PO
+    let mut initial_items = Vec::with_capacity(MAX_INVENTORY_ITEMS - 1);
+    initial_items.push(json!({
+        "id": "item-cap",
+        "name": "PociónBase",
+        "quantity": MAX_ITEM_QTY - 1,
+        "weight": 0.5,
+        "equipped": false,
+        "attuned": false
+    }));
+    for idx in 1..(MAX_INVENTORY_ITEMS - 1) {
+        initial_items.push(json!({
+            "id": format!("item-{}", idx),
+            "name": format!("Objeto {}", idx),
+            "quantity": 1,
+            "weight": 0.1,
+            "equipped": false,
+            "attuned": false
+        }));
+    }
+    dm_ws
+        .send(Message::Text(
+            json!({
+                "type": "update_token",
+                "id": tok_full_id,
+                "sheet": {
+                    "currency": { "gp": 100 },
+                    "inventory": initial_items
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = recv_json_of_type(&mut dm_ws, "token_updated").await;
+    let _ = recv_json_of_type(&mut p1_ws, "token_updated").await;
+    let _ = recv_json_of_type(&mut p2_ws, "token_updated").await;
+    drain_until_quiet(&mut dm_ws).await;
+    drain_until_quiet(&mut p1_ws).await;
+    drain_until_quiet(&mut p2_ws).await;
+
+    // 1. GrantLoot con 2 entradas del mismo nombre repetido ("ItemNuevo", "itemnuevo") ocupa solo 1 ranura -> llega exactamente a MAX_INVENTORY_ITEMS
+    dm_ws
+        .send(Message::Text(
+            json!({
+                "type": "grant_loot",
+                "token_ids": [tok_full_id],
+                "items": [
+                    { "name": "ItemNuevo", "quantity": 1, "weight": 1.0 },
+                    { "name": "itemnuevo", "quantity": 2, "weight": 1.0 }
+                ]
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let loot_fit = recv_json_of_type(&mut dm_ws, "token_updated").await;
+    let inv_after_fit = loot_fit["token"]["sheet"]["inventory"].as_array().unwrap();
+    assert_eq!(inv_after_fit.len(), MAX_INVENTORY_ITEMS);
+    let consolidated = inv_after_fit
+        .iter()
+        .find(|i| i["name"] == "ItemNuevo")
+        .unwrap();
+    assert_eq!(consolidated["quantity"], 3);
+    let _ = recv_json_of_type(&mut p1_ws, "token_updated").await;
+    let _ = recv_json_of_type(&mut p2_ws, "token_updated").await;
+    drain_until_quiet(&mut dm_ws).await;
+    drain_until_quiet(&mut p1_ws).await;
+    drain_until_quiet(&mut p2_ws).await;
+
+    // 2. GrantLoot con inventario lleno y un objeto nuevo -> rechazo total sin mutar ni difundir
+    dm_ws
+        .send(Message::Text(
+            json!({
+                "type": "grant_loot",
+                "token_ids": [tok_full_id],
+                "gp": 25,
+                "items": [{ "name": "ObjetoSobrante", "quantity": 1, "weight": 1.0 }]
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let err_full = recv_json_of_type(&mut dm_ws, "auth_error").await;
+    assert_eq!(err_full["code"], "invalid_input");
+    assert_no_messages(&mut p1_ws, "P1 tras GrantLoot excediendo inventario").await;
+    assert_no_messages(&mut p2_ws, "P2 tras GrantLoot excediendo inventario").await;
+
+    // 3. GrantLoot con múltiples tokens donde el receptor de ítems excede -> rechazo atómico (AliadoLibre tampoco recibe monedas)
+    dm_ws
+        .send(Message::Text(
+            json!({
+                "type": "grant_loot",
+                "token_ids": [tok_full_id, tok_other_id],
+                "gp": 50,
+                "split_coins": false,
+                "items": [{ "name": "OtroSobrante", "quantity": 1, "weight": 1.0 }]
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let err_batch = recv_json_of_type(&mut dm_ws, "auth_error").await;
+    assert_eq!(err_batch["code"], "invalid_input");
+    assert_no_messages(&mut p1_ws, "P1 tras lote multi-token rechazado").await;
+    assert_no_messages(&mut p2_ws, "P2 tras lote multi-token rechazado").await;
+
+    // Verificar en SQLite que ni HeroeLleno ni AliadoLibre sufrieron mutaciones parciales
+    let room_snapshot_1 = state.db.load_existing_room("mesa-s1e-inv").unwrap();
+    assert_eq!(
+        room_snapshot_1.active_scene.tokens[&tok_full_id]
+            .sheet
+            .currency
+            .gp,
+        100
+    );
+    assert_eq!(
+        room_snapshot_1.active_scene.tokens[&tok_full_id]
+            .sheet
+            .inventory
+            .len(),
+        MAX_INVENTORY_ITEMS
+    );
+    assert_eq!(
+        room_snapshot_1.active_scene.tokens[&tok_other_id]
+            .sheet
+            .currency
+            .gp,
+        0
+    );
+    assert!(
+        room_snapshot_1.active_scene.tokens[&tok_other_id]
+            .sheet
+            .inventory
+            .is_empty()
+    );
+
+    // 4. GrantLoot con inventario lleno y un objeto YA existente ("ItemNuevo") -> permitido e incrementa cantidad
+    dm_ws
+        .send(Message::Text(
+            json!({
+                "type": "grant_loot",
+                "token_ids": [tok_full_id],
+                "items": [{ "name": "itemnuevo", "quantity": 2, "weight": 1.0 }]
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let loot_stack = recv_json_of_type(&mut dm_ws, "token_updated").await;
+    let stack_inv = loot_stack["token"]["sheet"]["inventory"]
+        .as_array()
+        .unwrap();
+    assert_eq!(stack_inv.len(), MAX_INVENTORY_ITEMS);
+    let item_stacked = stack_inv.iter().find(|i| i["name"] == "ItemNuevo").unwrap();
+    assert_eq!(item_stacked["quantity"], 5);
+    let _ = recv_json_of_type(&mut p1_ws, "token_updated").await;
+    let _ = recv_json_of_type(&mut p2_ws, "token_updated").await;
+    drain_until_quiet(&mut dm_ws).await;
+    drain_until_quiet(&mut p1_ws).await;
+    drain_until_quiet(&mut p2_ws).await;
+
+    // 5. BuyShopItem con inventario lleno y objeto nuevo -> rechazo sin descontar oro ni persistir
+    p1_ws
+        .send(Message::Text(
+            json!({
+                "type": "buy_shop_item",
+                "token_id": tok_full_id,
+                "name": "EscudoNuevo",
+                "price_gp": 10,
+                "weight": 6.0
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let buy_err = recv_json_of_type(&mut p1_ws, "auth_error").await;
+    assert_eq!(buy_err["code"], "invalid_input");
+    assert_no_messages(&mut dm_ws, "DM tras BuyShopItem rechazado").await;
+    assert_no_messages(&mut p2_ws, "P2 tras BuyShopItem rechazado").await;
+
+    let room_snapshot_2 = state.db.load_existing_room("mesa-s1e-inv").unwrap();
+    assert_eq!(
+        room_snapshot_2.active_scene.tokens[&tok_full_id]
+            .sheet
+            .currency
+            .gp,
+        100
+    );
+    assert_eq!(
+        room_snapshot_2.active_scene.tokens[&tok_full_id]
+            .sheet
+            .inventory
+            .len(),
+        MAX_INVENTORY_ITEMS
+    );
+
+    // 6. BuyShopItem con inventario lleno y objeto existente ("pociónbase") -> permitido y cantidad acotada a MAX_ITEM_QTY
+    for expected_gp in [90, 80] {
+        p1_ws
+            .send(Message::Text(
+                json!({
+                    "type": "buy_shop_item",
+                    "token_id": tok_full_id,
+                    "name": "pociónbase",
+                    "price_gp": 10,
+                    "weight": 0.5
+                })
+                .to_string()
+                .into(),
+            ))
+            .await
+            .unwrap();
+        let bought = recv_json_of_type(&mut dm_ws, "token_updated").await;
+        assert_eq!(bought["token"]["sheet"]["currency"]["gp"], expected_gp);
+        let bought_inv = bought["token"]["sheet"]["inventory"].as_array().unwrap();
+        assert_eq!(bought_inv.len(), MAX_INVENTORY_ITEMS);
+        let pot = bought_inv.iter().find(|i| i["id"] == "item-cap").unwrap();
+        assert_eq!(pot["quantity"], MAX_ITEM_QTY);
+        let _ = recv_json_of_type(&mut p1_ws, "token_updated").await;
+        let _ = recv_json_of_type(&mut p2_ws, "token_updated").await;
+        drain_until_quiet(&mut dm_ws).await;
+        drain_until_quiet(&mut p1_ws).await;
+        drain_until_quiet(&mut p2_ws).await;
+    }
+
+    let room_snapshot_3 = state.db.load_existing_room("mesa-s1e-inv").unwrap();
+    assert_eq!(
+        room_snapshot_3.active_scene.tokens[&tok_full_id]
+            .sheet
+            .currency
+            .gp,
+        80
+    );
+    assert_eq!(
+        room_snapshot_3.active_scene.tokens[&tok_full_id]
+            .sheet
+            .inventory[0]
+            .quantity,
+        MAX_ITEM_QTY
+    );
+
+    server_handle.abort();
 }
