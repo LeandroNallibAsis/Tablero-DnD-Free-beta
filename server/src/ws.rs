@@ -36,14 +36,14 @@ use crate::{
     },
     state::{AppState, Room, RoomAudience, RoomBroadcast, SessionControl},
     validation::{
+        MAX_AC, MAX_AURA_RADIUS, MAX_BATCH_SIZE, MAX_CHAT_LEN, MAX_ECONOMY_AMOUNT, MAX_HP,
+        MAX_INITIATIVE, MAX_ITEM_QTY, MAX_LABEL_LEN, MAX_RADIUS, MAX_TEXT_LEN, MAX_TOKEN_SIZE,
+        MAX_UVTT_WALLS, MAX_WEIGHT, MIN_AC, MIN_INITIATIVE, ValidationError,
         movement_blocked_by_walls, parse_whisper_command, validate_ambience,
         validate_character_sheet, validate_coord, validate_display_2d, validate_display_3d,
         validate_drawing, validate_finite_range, validate_grid, validate_layer, validate_monster,
         validate_non_empty_text, validate_pin, validate_prop, validate_team, validate_template,
-        validate_text_len, validate_timed_effects, validate_wall, ValidationError, MAX_AC,
-        MAX_AURA_RADIUS, MAX_BATCH_SIZE, MAX_CHAT_LEN, MAX_ECONOMY_AMOUNT, MAX_HP, MAX_INITIATIVE,
-        MAX_ITEM_QTY, MAX_LABEL_LEN, MAX_RADIUS, MAX_TEXT_LEN, MAX_TOKEN_SIZE, MAX_UVTT_WALLS,
-        MAX_WEIGHT, MIN_AC, MIN_INITIATIVE,
+        validate_text_len, validate_timed_effects, validate_wall,
     },
 };
 
@@ -274,6 +274,11 @@ pub async fn create_campaign_handler(
     }
     if let Err(err) = validate_text_len(&payload.description, MAX_TEXT_LEN, "description") {
         return Err(api_error(StatusCode::BAD_REQUEST, err.code, err.message));
+    }
+    if let Some(ref rid) = payload.room_id {
+        if let Err(err) = validate_text_len(rid, 100, "room_id") {
+            return Err(api_error(StatusCode::BAD_REQUEST, err.code, err.message));
+        }
     }
     let raw_id = payload
         .room_id
@@ -653,7 +658,18 @@ pub async fn import_manual_handler(
     State(state): State<AppState>,
     Json(payload): Json<ImportManualRequest>,
 ) -> Result<(StatusCode, Json<ManualInfo>), (StatusCode, Json<ApiErrorResponse>)> {
+    if let Some(ref mid) = payload.id {
+        if let Err(err) = validate_text_len(mid, 100, "id") {
+            return Err(api_error(StatusCode::BAD_REQUEST, err.code, err.message));
+        }
+    }
     if let Err(err) = validate_text_len(&payload.title, MAX_LABEL_LEN, "title") {
+        return Err(api_error(StatusCode::BAD_REQUEST, err.code, err.message));
+    }
+    if let Err(err) = validate_text_len(&payload.version, 64, "version") {
+        return Err(api_error(StatusCode::BAD_REQUEST, err.code, err.message));
+    }
+    if let Err(err) = validate_text_len(&payload.author, MAX_LABEL_LEN, "author") {
         return Err(api_error(StatusCode::BAD_REQUEST, err.code, err.message));
     }
     if let Err(err) = validate_text_len(&payload.description, MAX_TEXT_LEN, "description") {
@@ -771,6 +787,12 @@ pub async fn upsert_compendium_handler(
     if let Err(err) = validate_non_empty_text(&entry.category, 64, "category") {
         return Err(api_error(StatusCode::BAD_REQUEST, err.code, err.message));
     }
+    if let Err(err) = validate_text_len(&entry.data_json, 200_000, "data_json") {
+        return Err(api_error(StatusCode::BAD_REQUEST, err.code, err.message));
+    }
+    if let Err(err) = validate_text_len(&entry.mechanics_json, 200_000, "mechanics_json") {
+        return Err(api_error(StatusCode::BAD_REQUEST, err.code, err.message));
+    }
     if entry.id.trim().is_empty() {
         entry.id = Uuid::new_v4().to_string();
     }
@@ -815,7 +837,13 @@ pub async fn create_asset_handler(
     if let Err(err) = validate_non_empty_text(&asset.name, MAX_LABEL_LEN, "name") {
         return Err(api_error(StatusCode::BAD_REQUEST, err.code, err.message));
     }
-    if let Err(err) = validate_non_empty_text(&asset.url, 4_096, "url") {
+    if let Err(err) = validate_non_empty_text(&asset.url, 4_000_000, "url") {
+        return Err(api_error(StatusCode::BAD_REQUEST, err.code, err.message));
+    }
+    if let Err(err) = validate_text_len(&asset.category, 64, "category") {
+        return Err(api_error(StatusCode::BAD_REQUEST, err.code, err.message));
+    }
+    if let Err(err) = validate_text_len(&asset.folder, MAX_LABEL_LEN, "folder") {
         return Err(api_error(StatusCode::BAD_REQUEST, err.code, err.message));
     }
     if asset.id.trim().is_empty() {
@@ -864,6 +892,9 @@ pub async fn save_asset_folder_handler(
     Json(mut folder): Json<AssetFolder>,
 ) -> Result<(StatusCode, Json<AssetFolder>), (StatusCode, Json<ApiErrorResponse>)> {
     if let Err(err) = validate_text_len(&folder.name, MAX_LABEL_LEN, "name") {
+        return Err(api_error(StatusCode::BAD_REQUEST, err.code, err.message));
+    }
+    if let Err(err) = validate_text_len(&folder.category, 64, "category") {
         return Err(api_error(StatusCode::BAD_REQUEST, err.code, err.message));
     }
     if folder.id.trim().is_empty() {

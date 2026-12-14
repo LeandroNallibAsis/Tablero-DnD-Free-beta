@@ -1033,3 +1033,195 @@ async fn whisper_routes_privately_without_leaks_and_preserves_s1d_gmroll() {
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn rest_handlers_enforce_validation_fallbacks_and_no_persistence_on_400() {
+    let tmp = TempDbFile::new("s1e_rest");
+    let db = Db::open(tmp.path_str()).unwrap();
+    let state = AppState::new(db);
+    let app = build_router(state.clone());
+
+    // 1. POST /api/campaigns: nombre vacío usa fallback al room_id
+    let (st_ok, camp_ok) = http_json(
+        &app,
+        Method::POST,
+        "/api/campaigns",
+        None,
+        Some(json!({
+            "name": "   ",
+            "room_id": "sala-fallback-nombre",
+            "gm_secret": "ClaveRestS1E2026!"
+        })),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::CREATED);
+    assert_eq!(camp_ok["name"], "sala-fallback-nombre");
+    let dm_tok = camp_ok["session_token"].as_str().unwrap().to_string();
+
+    // Rechaza longitudes excesivas sin persistir en DB
+    let long_250 = "x".repeat(250);
+    let (st_bad_camp, _) = http_json(
+        &app,
+        Method::POST,
+        "/api/campaigns",
+        None,
+        Some(json!({
+            "name": long_250,
+            "room_id": "sala-invalida-larga",
+            "gm_secret": "ClaveRestS1E2026!"
+        })),
+    )
+    .await;
+    assert_eq!(st_bad_camp, StatusCode::BAD_REQUEST);
+    assert!(!state.db.room_exists("sala-invalida-larga"));
+
+    let long_room = "r".repeat(120);
+    let (st_bad_rid, _) = http_json(
+        &app,
+        Method::POST,
+        "/api/campaigns",
+        None,
+        Some(json!({
+            "name": "Sala Larga",
+            "room_id": long_room,
+            "gm_secret": "ClaveRestS1E2026!"
+        })),
+    )
+    .await;
+    assert_eq!(st_bad_rid, StatusCode::BAD_REQUEST);
+    assert!(!state.db.room_exists(&long_room));
+
+    // 2. POST /api/manuals/import: título vacío conserva fallback a manual_id
+    let (st_man_ok, man_ok) = http_json(
+        &app,
+        Method::POST,
+        "/api/manuals/import",
+        Some(&dm_tok),
+        Some(json!({
+            "id": "manual-fallback-title",
+            "title": "   ",
+            "entries": [{
+                "id": "ent-ok",
+                "category": "feat",
+                "name": "Dote Válida"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st_man_ok, StatusCode::CREATED);
+    assert_eq!(man_ok["title"], "manual-fallback-title");
+
+    // Manual con entrada sin nombre o título excesivo -> 400 sin persistencia
+    let (st_man_bad, _) = http_json(
+        &app,
+        Method::POST,
+        "/api/manuals/import",
+        Some(&dm_tok),
+        Some(json!({
+            "id": "manual-rechazado",
+            "title": "Manual Bueno",
+            "entries": [{
+                "id": "ent-bad",
+                "category": "feat",
+                "name": "   "
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st_man_bad, StatusCode::BAD_REQUEST);
+    assert!(
+        !state
+            .db
+            .list_manuals()
+            .iter()
+            .any(|m| m.id == "manual-rechazado")
+    );
+
+    // 3. POST /api/compendium: name/category vacíos -> 400 sin persistir
+    let comp_count_before = state.db.list_compendium(true).len();
+    for bad_comp in [
+        json!({ "id": "c-bad-1", "manual_id": "custom-homebrew", "category": "spell", "name": "" }),
+        json!({ "id": "c-bad-2", "manual_id": "custom-homebrew", "category": "  ", "name": "Hechizo" }),
+    ] {
+        let (st, _) = http_json(
+            &app,
+            Method::POST,
+            "/api/compendium",
+            Some(&dm_tok),
+            Some(bad_comp),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(state.db.list_compendium(true).len(), comp_count_before);
+
+    // 4. POST /api/assets: rechaza name/url vacíos y acepta data URL > 4 KB (WebP de cliente)
+    for bad_asset in [
+        json!({ "id": "a-bad-1", "name": "  ", "category": "prop", "url": "/img.png" }),
+        json!({ "id": "a-bad-2", "name": "Token", "category": "token", "url": "" }),
+    ] {
+        let (st, _) = http_json(
+            &app,
+            Method::POST,
+            "/api/assets",
+            Some(&dm_tok),
+            Some(bad_asset),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+    }
+    assert!(state.db.list_assets().is_empty());
+
+    let large_webp_data_url = format!("data:image/webp;base64,{}", "A".repeat(8_000));
+    let (st_asset_ok, saved_asset) = http_json(
+        &app,
+        Method::POST,
+        "/api/assets",
+        Some(&dm_tok),
+        Some(json!({
+            "id": "a-webp-ok",
+            "name": "Retrato WebP",
+            "category": "token",
+            "url": large_webp_data_url,
+            "folder": "Personajes",
+            "visibility": "private"
+        })),
+    )
+    .await;
+    assert_eq!(st_asset_ok, StatusCode::CREATED);
+    assert_eq!(saved_asset["id"], "a-webp-ok");
+    assert_eq!(state.db.list_assets().len(), 1);
+
+    // 5. POST /api/asset-folders: nombre vacío usa fallback "Nueva carpeta"; nombre excesivo -> 400 sin persistir
+    let (st_fld_ok, saved_folder) = http_json(
+        &app,
+        Method::POST,
+        "/api/asset-folders",
+        Some(&dm_tok),
+        Some(json!({
+            "id": "fld-fallback",
+            "name": "   ",
+            "category": "prop",
+            "visibility": "private"
+        })),
+    )
+    .await;
+    assert_eq!(st_fld_ok, StatusCode::CREATED);
+    assert_eq!(saved_folder["name"], "Nueva carpeta");
+
+    let (st_fld_bad, _) = http_json(
+        &app,
+        Method::POST,
+        "/api/asset-folders",
+        Some(&dm_tok),
+        Some(json!({
+            "id": "fld-too-long",
+            "name": long_250,
+            "category": "prop",
+            "visibility": "private"
+        })),
+    )
+    .await;
+    assert_eq!(st_fld_bad, StatusCode::BAD_REQUEST);
+    assert_eq!(state.db.list_asset_folders().len(), 1);
+}
