@@ -13,10 +13,10 @@ use uuid::Uuid;
 use vtt_server::{
     build_router,
     db::Db,
-    fog_memory::is_point_in_fog_memory,
-    protocol::{CharacterSheet, DrawPoint, FogMemoryShape, Token},
+    fog_memory::{is_point_in_fog_memory, is_point_in_polygon, polygon_has_self_intersection},
+    protocol::{CharacterSheet, DrawPoint, FogMemoryShape, Token, Wall},
     state::AppState,
-    validation::validate_fog_memory_shape,
+    validation::{MAX_FOG_MEMORY_POLYGON_VERTICES, validate_fog_memory_shape},
 };
 
 struct TempDbFile {
@@ -1147,6 +1147,285 @@ async fn reconnect_without_owned_tokens_or_after_memory_reset_never_reveals_acci
     let re_shapes = parse_shapes(&w_re["fog_memory"]["shapes"]);
     assert!(!is_point_in_fog_memory(200.0, 200.0, &re_shapes));
     assert!(is_point_in_fog_memory(800.0, 800.0, &re_shapes));
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn long_wall_blocks_memory_in_360_cone_and_reconnect_while_window_allows_s2a_vision() {
+    let (_tmp, state, ws_base, server_handle, dm_tok, p1_tok, p2_tok, p1_id, p2_id) =
+        setup_room_with_two_players("s2b_long_wall", "mesa-s2b-long-wall").await;
+
+    let room = state.get_existing_room("mesa-s2b-long-wall").await.unwrap();
+    let scene_id = room.active_scene_id.read().await.clone();
+    room.tokens.write().await.clear();
+
+    let pc1 = make_token(
+        "pc-1",
+        "Vigia",
+        "tokens",
+        "players",
+        Some(&p1_id),
+        200.0,
+        200.0,
+        180.0,
+    );
+    let pc2 = make_token(
+        "pc-2",
+        "Aliado Lejano",
+        "tokens",
+        "players",
+        Some(&p2_id),
+        950.0,
+        950.0,
+        120.0,
+    );
+    let rival_behind = make_token(
+        "rival-behind",
+        "Acechador",
+        "rivals",
+        "rivals",
+        None,
+        290.0,
+        200.0,
+        180.0,
+    );
+    room.tokens
+        .write()
+        .await
+        .insert(pc1.id.clone(), pc1.clone());
+    room.tokens
+        .write()
+        .await
+        .insert(pc2.id.clone(), pc2.clone());
+    room.tokens
+        .write()
+        .await
+        .insert(rival_behind.id.clone(), rival_behind.clone());
+    state
+        .db
+        .save_tokens_in_scene("mesa-s2b-long-wall", &scene_id, &[pc1, pc2, rival_behind]);
+
+    let long_wall = Wall {
+        id: "w-long".to_string(),
+        x1: 250.0,
+        y1: -1000.0,
+        x2: 250.0,
+        y2: 1000.0,
+        kind: "wall".to_string(),
+        open: false,
+    };
+    room.walls.write().await.push(long_wall.clone());
+    state
+        .db
+        .save_walls("mesa-s2b-long-wall", &scene_id, &[long_wall]);
+    room.fog.write().await.enabled = true;
+    room.fog.write().await.explorer_mode = true;
+    state
+        .db
+        .save_fog("mesa-s2b-long-wall", &scene_id, true, true, &[]);
+
+    // 1. Visión 360° con muro largo: bloquea detrás y oculta rival-behind; DM ve todo
+    let (mut dm_ws, dm_w) = connect_and_auth(&ws_base, "mesa-s2b-long-wall", &dm_tok).await;
+    assert!(
+        dm_w["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"] == "rival-behind")
+    );
+
+    let (mut p1_ws, p1_w) = connect_and_auth(&ws_base, "mesa-s2b-long-wall", &p1_tok).await;
+    let (_p2_ws, p2_w) = connect_and_auth(&ws_base, "mesa-s2b-long-wall", &p2_tok).await;
+    assert!(!p1_w.to_string().contains("rival-behind"));
+    let shapes_360 = parse_shapes(&p1_w["fog_memory"]["shapes"]);
+    assert!(is_point_in_fog_memory(220.0, 200.0, &shapes_360));
+    assert!(!is_point_in_fog_memory(260.0, 200.0, &shapes_360));
+    assert!(!is_point_in_fog_memory(300.0, 200.0, &shapes_360));
+    let p2_shapes = parse_shapes(&p2_w["fog_memory"]["shapes"]);
+    assert!(!is_point_in_fog_memory(220.0, 200.0, &p2_shapes));
+
+    // 2. Reiniciar memoria de P1 y cambiar a cono de 90° mirando al muro (rotation = 90°)
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "reset_fog_memory", "scene_id": scene_id, "player_id": p1_id })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = recv_json_of_type(&mut p1_ws, "fog_memory_updated").await;
+
+    dm_ws
+        .send(Message::Text(
+            json!({
+                "type": "update_token",
+                "id": "pc-1",
+                "rotation": 90.0,
+                "vision_angle": 90.0
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let p1_cone_mem = recv_json_of_type(&mut p1_ws, "fog_memory_updated").await;
+    let cone_shapes = parse_shapes(&p1_cone_mem["added_shapes"]);
+    assert!(is_point_in_fog_memory(235.0, 200.0, &cone_shapes));
+    assert!(!is_point_in_fog_memory(260.0, 200.0, &cone_shapes));
+    assert!(!is_point_in_fog_memory(300.0, 200.0, &cone_shapes));
+    assert!(!is_point_in_fog_memory(120.0, 200.0, &cone_shapes));
+
+    // 3. Reconectar: conserva memoria en cono y sigue sin filtrar al rival
+    let _ = p1_ws.close(None).await;
+    let (mut p1_re, p1_re_w) = connect_and_auth(&ws_base, "mesa-s2b-long-wall", &p1_tok).await;
+    assert!(!p1_re_w.to_string().contains("rival-behind"));
+    let re_shapes = parse_shapes(&p1_re_w["fog_memory"]["shapes"]);
+    assert!(is_point_in_fog_memory(235.0, 200.0, &re_shapes));
+    assert!(!is_point_in_fog_memory(260.0, 200.0, &re_shapes));
+
+    // 4. Sustituir muro sólido por ventana larga: según S2-A, la ventana permite visión y revela rival
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "remove_wall", "id": "w-long" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = recv_json_of_type(&mut p1_re, "walls_updated").await;
+    let _ = recv_json_of_type(&mut p1_re, "fog_memory_updated").await;
+    dm_ws
+        .send(Message::Text(
+            json!({
+                "type": "add_wall",
+                "x1": 250.0,
+                "y1": -1000.0,
+                "x2": 250.0,
+                "y2": 1000.0,
+                "kind": "window"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = recv_json_of_type(&mut p1_re, "walls_updated").await;
+    let db_after_window = state
+        .db
+        .load_player_fog_memory("mesa-s2b-long-wall", &scene_id, &p1_id);
+    assert!(is_point_in_fog_memory(
+        290.0,
+        200.0,
+        &db_after_window.shapes
+    ));
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn dense_obstacles_persist_safe_polygon_within_256_vertices_and_hide_rivals() {
+    let (_tmp, state, ws_base, server_handle, _dm_tok, p1_tok, _p2_tok, p1_id, _p2_id) =
+        setup_room_with_two_players("s2b_dense", "mesa-s2b-dense").await;
+
+    let room = state.get_existing_room("mesa-s2b-dense").await.unwrap();
+    let scene_id = room.active_scene_id.read().await.clone();
+    room.tokens.write().await.clear();
+
+    let pc1 = make_token(
+        "pc-1",
+        "Centro",
+        "tokens",
+        "players",
+        Some(&p1_id),
+        500.0,
+        500.0,
+        220.0,
+    );
+    let mut walls = Vec::new();
+    let mut hidden_pts = Vec::new();
+    for i in 0..64 {
+        let a = (i as f64 / 64.0) * 2.0 * std::f64::consts::PI;
+        let dist = 120.0;
+        let cx = 500.0 + dist * a.cos();
+        let cy = 500.0 + dist * a.sin();
+        let tx = -a.sin();
+        let ty = a.cos();
+        walls.push(Wall {
+            id: format!("pillar-{}", i),
+            x1: cx - tx * 4.0,
+            y1: cy - ty * 4.0,
+            x2: cx + tx * 4.0,
+            y2: cy + ty * 4.0,
+            kind: "wall".to_string(),
+            open: false,
+        });
+        let bx = 500.0 + (dist + 12.0) * a.cos();
+        let by = 500.0 + (dist + 12.0) * a.sin();
+        hidden_pts.push((bx, by));
+    }
+    // Muro ancho adicional (140 px) tras el cual un token completo (huella ±20 px) queda 100% oculto
+    walls.push(Wall {
+        id: "wide-cover".to_string(),
+        x1: 660.0,
+        y1: 430.0,
+        x2: 660.0,
+        y2: 570.0,
+        kind: "wall".to_string(),
+        open: false,
+    });
+    hidden_pts.push((685.0, 500.0));
+    let all_tokens = vec![
+        pc1.clone(),
+        make_token(
+            "rival-behind-wide",
+            "OcultoTrasPilar",
+            "rivals",
+            "rivals",
+            None,
+            685.0,
+            500.0,
+            100.0,
+        ),
+    ];
+
+    for t in &all_tokens {
+        room.tokens.write().await.insert(t.id.clone(), t.clone());
+    }
+    state
+        .db
+        .save_tokens_in_scene("mesa-s2b-dense", &scene_id, &all_tokens);
+    *room.walls.write().await = walls.clone();
+    state.db.save_walls("mesa-s2b-dense", &scene_id, &walls);
+    room.fog.write().await.enabled = true;
+    room.fog.write().await.explorer_mode = true;
+    state
+        .db
+        .save_fog("mesa-s2b-dense", &scene_id, true, true, &[]);
+
+    let (_p1_ws, p1_w) = connect_and_auth(&ws_base, "mesa-s2b-dense", &p1_tok).await;
+    assert!(!p1_w.to_string().contains("OcultoTrasPilar"));
+
+    let persisted = state
+        .db
+        .load_player_fog_memory("mesa-s2b-dense", &scene_id, &p1_id);
+    assert_eq!(persisted.shapes.len(), 1);
+    match &persisted.shapes[0] {
+        FogMemoryShape::Polygon { points } => {
+            assert!(points.len() >= 3 && points.len() <= MAX_FOG_MEMORY_POLYGON_VERTICES);
+            assert!(!polygon_has_self_intersection(points));
+            assert!(is_point_in_polygon(500.0, 500.0, points));
+            for (bx, by) in hidden_pts {
+                assert!(
+                    !is_point_in_polygon(bx, by, points),
+                    "punto detrás de pilar ({}, {}) quedó persistido en SQLite",
+                    bx,
+                    by
+                );
+            }
+        }
+        other => panic!("forma inesperada: {:?}", other),
+    }
 
     server_handle.abort();
 }
