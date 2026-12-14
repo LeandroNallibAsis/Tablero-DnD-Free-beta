@@ -19,10 +19,11 @@ use vtt_server::{
         AmbientSettings, AudioState, CampaignInfo, CharacterSheet, GridConfig, ServerMessage,
         Token, Wall,
     },
-    state::AppState,
+    state::{AppState, RoomBroadcast},
     visibility::{
-        can_observer_see_token, filter_for_player, is_point_in_vision_cone,
-        is_point_in_vision_range, line_of_sight_clear, segment_blocked_by_walls,
+        PlayerCombatView, can_observer_see_token, filter_broadcast_for_player, filter_for_player,
+        is_point_in_vision_cone, is_point_in_vision_range, line_of_sight_clear,
+        segment_blocked_by_walls,
     },
 };
 
@@ -1785,6 +1786,341 @@ async fn hidden_only_rounds_do_not_inflate_round_and_fog_off_combat_works() {
         assert_eq!(dm_ev["round"], exp_r);
         assert_eq!(dm_ev["active_turn_id"], exp_id);
         assert_eq!(p1_ev["round"], exp_r);
+        assert_eq!(p1_ev["active_turn_id"], exp_id);
+    }
+
+    server_handle.abort();
+}
+
+#[test]
+fn turn_updated_without_snapshot_never_leaks_internal_round_or_hidden_turns() {
+    fn expect_turn_updates(msgs: Vec<ServerMessage>) -> Vec<(u32, Option<String>)> {
+        msgs.into_iter()
+            .map(|m| match m {
+                ServerMessage::TurnUpdated {
+                    round,
+                    active_turn_id,
+                } => (round, active_turn_id),
+                other => panic!("mensaje inesperado distinto de TurnUpdated: {:?}", other),
+            })
+            .collect()
+    }
+
+    let player = SessionIdentity {
+        session_id: "s-p1".into(),
+        room_id: "r-1".into(),
+        player_id: "p-1".into(),
+        player_name: "Jugador".into(),
+        role: SessionRole::Player,
+        authenticated: true,
+        created_at: 1,
+        expires_at: i64::MAX,
+    };
+    let dm = SessionIdentity {
+        session_id: "s-dm".into(),
+        room_id: "r-1".into(),
+        player_id: "dm-1".into(),
+        player_name: "DM".into(),
+        role: SessionRole::Dm,
+        authenticated: true,
+        created_at: 1,
+        expires_at: i64::MAX,
+    };
+    let layers = HashMap::new();
+    let visible = HashSet::from(["tok-pc".to_string()]);
+
+    // 1. filter_for_player sin estado no debe filtrar round > 1 con active_turn_id = None
+    let leak_probe = ServerMessage::TurnUpdated {
+        round: 5,
+        active_turn_id: None,
+    };
+    assert!(filter_for_player(&leak_probe, &player, &layers, Some(&visible)).is_none());
+    assert_eq!(
+        expect_turn_updates(
+            filter_for_player(&leak_probe, &dm, &layers, Some(&visible))
+                .into_iter()
+                .collect()
+        ),
+        vec![(5, None)]
+    );
+    let explicit_reset = ServerMessage::TurnUpdated {
+        round: 1,
+        active_turn_id: None,
+    };
+    assert_eq!(
+        expect_turn_updates(
+            filter_for_player(&explicit_reset, &player, &layers, Some(&visible))
+                .into_iter()
+                .collect()
+        ),
+        vec![(1, None)]
+    );
+
+    // 2. filter_broadcast_for_player sin snapshot (event.visibility_snapshot == None):
+    //    jugador inactivo no debe recibir TurnUpdated { round: 5, active_turn_id: None }
+    let mut known_idle = visible.clone();
+    let mut view_idle = PlayerCombatView::default();
+    let probe_broadcast = RoomBroadcast::public(ServerMessage::TurnUpdated {
+        round: 5,
+        active_turn_id: None,
+    });
+    assert!(probe_broadcast.visibility_snapshot.is_none());
+    assert!(
+        filter_broadcast_for_player(&probe_broadcast, &player, &mut known_idle, &mut view_idle)
+            .is_empty()
+    );
+    let mut dm_known = HashSet::new();
+    let mut dm_view = PlayerCombatView::default();
+    assert_eq!(
+        expect_turn_updates(filter_broadcast_for_player(
+            &probe_broadcast,
+            &dm,
+            &mut dm_known,
+            &mut dm_view
+        )),
+        vec![(5, None)]
+    );
+
+    // 3. Con turno visible activo (public_round: 2), TurnUpdated { round: 5, active_turn_id: None } sin snapshot
+    //    limpia usando la ronda pública (2), nunca la ronda interna (5), y no repite señales luego
+    let mut known = HashSet::from(["tok-pc".to_string()]);
+    let mut view = PlayerCombatView {
+        public_round: 2,
+        active_turn_id: Some("tok-pc".to_string()),
+        last_seen_internal_round: Some(2),
+        last_emitted_round: Some(2),
+    };
+    let cleared = filter_broadcast_for_player(&probe_broadcast, &player, &mut known, &mut view);
+    assert_eq!(expect_turn_updates(cleared), vec![(2, None)]);
+    assert_eq!(view.active_turn_id, None);
+    assert_eq!(view.public_round, 2);
+
+    let probe_round_6 = RoomBroadcast::public(ServerMessage::TurnUpdated {
+        round: 6,
+        active_turn_id: None,
+    });
+    assert!(filter_broadcast_for_player(&probe_round_6, &player, &mut known, &mut view).is_empty());
+
+    // 4. Turno oculto sin snapshot después de un turno visible: limpia una vez sin filtrar ID ni ronda interna,
+    //    incluso si event.visible_token_ids traía visibilidad de capa más amplia que known_visible_tokens
+    let mut view_active = PlayerCombatView {
+        public_round: 2,
+        active_turn_id: Some("tok-pc".to_string()),
+        last_seen_internal_round: Some(2),
+        last_emitted_round: Some(2),
+    };
+    let wider_layer_vis = HashSet::from(["tok-pc".to_string(), "tok-hidden".to_string()]);
+    let hidden_no_snap = RoomBroadcast::with_visible_tokens(
+        ServerMessage::TurnUpdated {
+            round: 3,
+            active_turn_id: Some("tok-hidden".to_string()),
+        },
+        HashMap::new(),
+        wider_layer_vis,
+    );
+    let out_h1 =
+        filter_broadcast_for_player(&hidden_no_snap, &player, &mut known, &mut view_active);
+    assert_eq!(expect_turn_updates(out_h1), vec![(2, None)]);
+    assert_eq!(
+        expect_turn_updates(filter_broadcast_for_player(
+            &hidden_no_snap,
+            &dm,
+            &mut dm_known,
+            &mut dm_view
+        )),
+        vec![(3, Some("tok-hidden".to_string()))]
+    );
+
+    // Segundo turno oculto consecutivo sin snapshot: 0 mensajes (sin señales repetidas)
+    let hidden_no_snap_2 = RoomBroadcast::public(ServerMessage::TurnUpdated {
+        round: 4,
+        active_turn_id: Some("tok-hidden-2".to_string()),
+    });
+    assert!(
+        filter_broadcast_for_player(&hidden_no_snap_2, &player, &mut known, &mut view_active)
+            .is_empty()
+    );
+
+    // Al volver a un turno visible sin snapshot en internal_round = 5, public_round avanza +1 (de 2 a 3)
+    let visible_again = RoomBroadcast::public(ServerMessage::TurnUpdated {
+        round: 5,
+        active_turn_id: Some("tok-pc".to_string()),
+    });
+    assert_eq!(
+        expect_turn_updates(filter_broadcast_for_player(
+            &visible_again,
+            &player,
+            &mut known,
+            &mut view_active
+        )),
+        vec![(3, Some("tok-pc".to_string()))]
+    );
+}
+
+#[tokio::test]
+async fn reconnect_during_visible_turn_and_fog_off_preserve_combat_rounds() {
+    let (_tmp, state, ws_base, server_handle, dm_tok, p1_tok, _p2_tok, p1_id, _p2_id) =
+        setup_room_with_two_players("s2a_reconn", "mesa-s2a-reconn").await;
+    let room = state.get_existing_room("mesa-s2a-reconn").await.unwrap();
+    let scene_id = room.active_scene_id.read().await.clone();
+
+    room.tokens.write().await.clear();
+    room.fog.write().await.enabled = true;
+    state
+        .db
+        .save_fog("mesa-s2a-reconn", &scene_id, true, false, &[]);
+
+    let mut pc1 = make_token(
+        "pc-1",
+        "Guerrero",
+        "tokens",
+        "players",
+        Some(&p1_id),
+        100.0,
+        100.0,
+    );
+    pc1.initiative = Some(20);
+    let mut r_hidden = make_token(
+        "r-hidden",
+        "Asesino Oculto",
+        "rivals",
+        "rivals",
+        None,
+        900.0,
+        900.0,
+    );
+    r_hidden.initiative = Some(15);
+    let mut pc2 = make_token(
+        "pc-2",
+        "Clérigo",
+        "tokens",
+        "players",
+        Some(&p1_id),
+        140.0,
+        100.0,
+    );
+    pc2.initiative = Some(10);
+
+    for t in [&pc1, &r_hidden, &pc2] {
+        assert!(state.db.save_token("mesa-s2a-reconn", &scene_id, t));
+        room.tokens.write().await.insert(t.id.clone(), t.clone());
+    }
+
+    let (mut dm_ws, _) = connect_and_auth(&ws_base, "mesa-s2a-reconn", &dm_tok).await;
+    let (mut p1_ws, _) = connect_and_auth(&ws_base, "mesa-s2a-reconn", &p1_tok).await;
+
+    // Avanzar combate hasta Ronda 2 en pc-1 (orden: pc-1 -> r-hidden -> pc-2 -> [R2] pc-1)
+    for (exp_round, exp_id) in [(1, "pc-1"), (1, "r-hidden"), (1, "pc-2"), (2, "pc-1")] {
+        dm_ws
+            .send(Message::Text(
+                json!({ "type": "next_turn" }).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let dm_ev = recv_json_of_type(&mut dm_ws, "turn_updated").await;
+        assert_eq!(dm_ev["round"], exp_round);
+        assert_eq!(dm_ev["active_turn_id"], exp_id);
+        let p1_ev = recv_json_of_type(&mut p1_ws, "turn_updated").await;
+        if exp_id == "r-hidden" {
+            assert_eq!(p1_ev["round"], 1);
+            assert_eq!(p1_ev["active_turn_id"], Value::Null);
+        } else {
+            assert_eq!(p1_ev["round"], exp_round);
+            assert_eq!(p1_ev["active_turn_id"], exp_id);
+        }
+    }
+
+    // Desconectar y reconectar durante el turno visible pc-1 en ronda 2
+    drop(p1_ws);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let (mut p1_reconn, p1_welcome) = connect_and_auth(&ws_base, "mesa-s2a-reconn", &p1_tok).await;
+    assert_eq!(p1_welcome["round"], 2);
+    assert_eq!(p1_welcome["active_turn_id"], "pc-1");
+
+    // Continuar combate tras reconectar: r-hidden limpia sin revelar ID, pc-2 sigue en ronda 2, pc-1 pasa a ronda 3
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "next_turn" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let dm_r2_h = recv_json_of_type(&mut dm_ws, "turn_updated").await;
+    assert_eq!(dm_r2_h["round"], 2);
+    assert_eq!(dm_r2_h["active_turn_id"], "r-hidden");
+    let p1_r2_clear = recv_json_of_type(&mut p1_reconn, "turn_updated").await;
+    assert_eq!(p1_r2_clear["round"], 2);
+    assert_eq!(p1_r2_clear["active_turn_id"], Value::Null);
+
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "next_turn" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let dm_r2_pc2 = recv_json_of_type(&mut dm_ws, "turn_updated").await;
+    let p1_r2_pc2 = recv_json_of_type(&mut p1_reconn, "turn_updated").await;
+    assert_eq!(dm_r2_pc2["round"], 2);
+    assert_eq!(dm_r2_pc2["active_turn_id"], "pc-2");
+    assert_eq!(p1_r2_pc2["round"], 2);
+    assert_eq!(p1_r2_pc2["active_turn_id"], "pc-2");
+
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "next_turn" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let dm_r3_pc1 = recv_json_of_type(&mut dm_ws, "turn_updated").await;
+    let p1_r3_pc1 = recv_json_of_type(&mut p1_reconn, "turn_updated").await;
+    assert_eq!(dm_r3_pc1["round"], 3);
+    assert_eq!(dm_r3_pc1["active_turn_id"], "pc-1");
+    assert_eq!(p1_r3_pc1["round"], 3);
+    assert_eq!(p1_r3_pc1["active_turn_id"], "pc-1");
+
+    // Combate normal con niebla desactivada conserva rondas reales (1 -> 2 -> 3)
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "set_fog", "enabled": false, "explorer_mode": false })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = recv_json_of_type(&mut dm_ws, "fog_updated").await;
+    let _ = recv_json_of_type(&mut p1_reconn, "fog_updated").await;
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "reset_combat" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let dm_rst = recv_json_of_type(&mut dm_ws, "turn_updated").await;
+    let p1_rst = recv_json_of_type(&mut p1_reconn, "turn_updated").await;
+    assert_eq!(dm_rst["round"], 1);
+    assert_eq!(p1_rst["round"], 1);
+    drain_until_quiet(&mut dm_ws).await;
+    drain_until_quiet(&mut p1_reconn).await;
+
+    for (exp_round, exp_id) in [
+        (1, "pc-1"),
+        (1, "r-hidden"),
+        (1, "pc-2"),
+        (2, "pc-1"),
+        (2, "r-hidden"),
+        (2, "pc-2"),
+        (3, "pc-1"),
+    ] {
+        dm_ws
+            .send(Message::Text(
+                json!({ "type": "next_turn" }).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let dm_ev = recv_json_of_type(&mut dm_ws, "turn_updated").await;
+        let p1_ev = recv_json_of_type(&mut p1_reconn, "turn_updated").await;
+        assert_eq!(dm_ev["round"], exp_round);
+        assert_eq!(dm_ev["active_turn_id"], exp_id);
+        assert_eq!(p1_ev["round"], exp_round);
         assert_eq!(p1_ev["active_turn_id"], exp_id);
     }
 

@@ -779,10 +779,11 @@ pub fn filter_for_player(
             round,
             active_turn_id,
         } => match active_turn_id {
-            None => Some(ServerMessage::TurnUpdated {
-                round: *round,
+            None if *round == 1 => Some(ServerMessage::TurnUpdated {
+                round: 1,
                 active_turn_id: None,
             }),
+            None => None,
             Some(tid) => {
                 if visible_token_ids.is_some_and(|vis| vis.contains(tid)) {
                     Some(ServerMessage::TurnUpdated {
@@ -990,6 +991,38 @@ fn apply_turn_projection(
     }
 }
 
+fn handle_turn_updated_broadcast(
+    round: u32,
+    active_turn_id: &Option<String>,
+    visible_ids: &HashSet<String>,
+    allow_noop_reset: bool,
+    combat_view: &mut PlayerCombatView,
+    out: &mut Vec<ServerMessage>,
+) {
+    let is_explicit_reset = active_turn_id.is_none() && round == 1;
+    if is_explicit_reset {
+        let changed = combat_view.active_turn_id.is_some() || combat_view.public_round != 1;
+        *combat_view = PlayerCombatView {
+            public_round: 1,
+            active_turn_id: None,
+            last_seen_internal_round: None,
+            last_emitted_round: Some(1),
+        };
+        if changed || allow_noop_reset {
+            out.push(ServerMessage::TurnUpdated {
+                round: 1,
+                active_turn_id: None,
+            });
+        }
+    } else {
+        let filtered_turn = active_turn_id
+            .as_ref()
+            .filter(|tid| visible_ids.contains(*tid))
+            .cloned();
+        apply_turn_projection(round, filtered_turn, combat_view, out);
+    }
+}
+
 fn reconcile_visible_turn(
     snap: &SceneVisibilitySnapshot,
     new_visible_ids: &HashSet<String>,
@@ -1049,6 +1082,29 @@ pub fn filter_broadcast_for_player(
     let Some(ref snap) = event.visibility_snapshot else {
         if !chat_visibility_allows(&event.chat_visibility, known_visible_tokens) {
             return Vec::new();
+        }
+        if let ServerMessage::TurnUpdated {
+            round,
+            active_turn_id,
+        } = &event.message
+        {
+            let effective_visible: HashSet<String> = match &event.visible_token_ids {
+                Some(event_vis) => known_visible_tokens
+                    .intersection(event_vis)
+                    .cloned()
+                    .collect(),
+                None => known_visible_tokens.clone(),
+            };
+            let mut out = Vec::new();
+            handle_turn_updated_broadcast(
+                *round,
+                active_turn_id,
+                &effective_visible,
+                false,
+                combat_view,
+                &mut out,
+            );
+            return out;
         }
         return filter_for_player(
             &event.message,
@@ -1324,28 +1380,14 @@ pub fn filter_broadcast_for_player(
             round,
             active_turn_id,
         } => {
-            let is_explicit_reset = active_turn_id.is_none() && *round == 1;
-            if is_explicit_reset {
-                let changed = combat_view.active_turn_id.is_some() || combat_view.public_round != 1;
-                *combat_view = PlayerCombatView {
-                    public_round: 1,
-                    active_turn_id: None,
-                    last_seen_internal_round: None,
-                    last_emitted_round: Some(1),
-                };
-                if changed || !snap.fog_enabled {
-                    out.push(ServerMessage::TurnUpdated {
-                        round: 1,
-                        active_turn_id: None,
-                    });
-                }
-            } else {
-                let filtered_turn = active_turn_id
-                    .as_ref()
-                    .filter(|tid| new_visible_ids.contains(*tid))
-                    .cloned();
-                apply_turn_projection(*round, filtered_turn, combat_view, &mut out);
-            }
+            handle_turn_updated_broadcast(
+                *round,
+                active_turn_id,
+                &new_visible_ids,
+                !snap.fog_enabled,
+                combat_view,
+                &mut out,
+            );
         }
         _ => {
             if let Some(projected) = filter_for_player(
