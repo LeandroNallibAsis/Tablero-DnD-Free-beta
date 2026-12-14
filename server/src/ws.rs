@@ -2397,7 +2397,11 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                         "Iniciativa: {} ({})",
                                         rolled.total, rolled.formula
                                     );
-                                    if !is_token_visible_to_players(&target, &layers_snapshot) {
+                                    let target_is_rival =
+                                        target.team.trim().eq_ignore_ascii_case("rivals");
+                                    if !is_token_visible_to_players(&target, &layers_snapshot)
+                                        || target_is_rival
+                                    {
                                         send_room_broadcast(
                                             room_clone,
                                             RoomBroadcast::dm_only(ServerMessage::Chat {
@@ -2438,6 +2442,20 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                         .iter()
                                         .filter(|t| is_token_visible_to_players(t, &layers_snapshot))
                                         .count();
+                                    let visible_non_rival_members = updated
+                                        .iter()
+                                        .filter(|t| {
+                                            is_token_visible_to_players(t, &layers_snapshot)
+                                                && !t.team.trim().eq_ignore_ascii_case("rivals")
+                                        })
+                                        .count();
+                                    let has_any_hidden = visible_members < total_members;
+                                    let has_any_rival = updated
+                                        .iter()
+                                        .any(|t| t.team.trim().eq_ignore_ascii_case("rivals"));
+                                    let has_any_hide_name = updated.iter().any(|t| t.hide_name);
+                                    let all_public =
+                                        !has_any_hidden && !has_any_rival && !has_any_hide_name;
                                     let dm_text = format!(
                                         "Iniciativa de patrulla ({} tokens): {} ({})",
                                         total_members,
@@ -2451,19 +2469,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                             layers_snapshot.clone(),
                                         ),
                                     );
-                                    if visible_members == 0 {
-                                        send_room_broadcast(
-                                            room_clone,
-                                            RoomBroadcast::dm_only(ServerMessage::Chat {
-                                                sender: target.label,
-                                                text: dm_text,
-                                            }),
-                                        );
-                                    } else if visible_members == total_members
-                                        && !target.hide_name
-                                        && !target.team.eq_ignore_ascii_case("rivals")
-                                        && is_token_visible_to_players(&target, &layers_snapshot)
-                                    {
+                                    if all_public {
                                         send_room_broadcast(
                                             room_clone,
                                             RoomBroadcast::public(ServerMessage::Chat {
@@ -2475,34 +2481,26 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                         send_room_broadcast(
                                             room_clone,
                                             RoomBroadcast::dm_only(ServerMessage::Chat {
-                                                sender: target.label.clone(),
+                                                sender: target.label,
                                                 text: dm_text,
                                             }),
                                         );
-                                        let player_sender = if target.hide_name
-                                            || !is_token_visible_to_players(
-                                                &target,
-                                                &layers_snapshot,
-                                            )
-                                        {
-                                            "Criatura desconocida".to_string()
-                                        } else {
-                                            target.label
-                                        };
-                                        let player_text = format!(
-                                            "Iniciativa: {} ({})",
-                                            rolled.total, rolled.formula
-                                        );
-                                        send_room_broadcast(
-                                            room_clone,
-                                            RoomBroadcast::players_only(
-                                                ServerMessage::Chat {
-                                                    sender: player_sender,
-                                                    text: player_text,
-                                                },
-                                                layers_snapshot,
-                                            ),
-                                        );
+                                        if visible_non_rival_members > 0 {
+                                            let player_text = format!(
+                                                "Iniciativa: {} ({})",
+                                                rolled.total, rolled.formula
+                                            );
+                                            send_room_broadcast(
+                                                room_clone,
+                                                RoomBroadcast::players_only(
+                                                    ServerMessage::Chat {
+                                                        sender: "Criatura desconocida".to_string(),
+                                                        text: player_text,
+                                                    },
+                                                    layers_snapshot,
+                                                ),
+                                            );
+                                        }
                                     }
                                 }
                             }
