@@ -1012,7 +1012,12 @@ fn project_token_for_player(
     }
     projected.patrol_id = None;
 
-    let is_unowned_or_dm_or_rival = projected.team.trim().eq_ignore_ascii_case("rivals")
+    let is_rival = projected.team.trim().eq_ignore_ascii_case("rivals");
+    if is_rival {
+        projected.initiative = None;
+    }
+
+    let is_unowned_or_dm_or_rival = is_rival
         || projected
             .owner
             .as_deref()
@@ -6525,6 +6530,91 @@ mod tests {
                 "el mensaje público legítimo debe llegar al jugador: {:?}",
                 msg
             );
+        }
+    }
+
+    #[test]
+    fn projection_hides_rival_initiative_while_preserving_public_initiatives() {
+        let player = dummy_identity(SessionRole::Player, "p1");
+        let dm = dummy_identity(SessionRole::Dm, "dm1");
+        let layers = HashMap::new();
+
+        let make_tok = |id: &str, team: &str, owner: Option<&str>, init: i32| Token {
+            id: id.into(),
+            label: format!("Tok-{}", id),
+            x: 10.0,
+            y: 10.0,
+            color: "#fff".into(),
+            size: 1,
+            layer: "tokens".into(),
+            hp: 10,
+            max_hp: 10,
+            ac: 12,
+            initiative: Some(init),
+            avatar: None,
+            aura_radius: 0,
+            aura_color: "#38bdf8".into(),
+            vision_range: 250.0,
+            conditions: vec![],
+            patrol_id: Some("patrol-1".into()),
+            owner: owner.map(|s| s.into()),
+            temp_hp: 0,
+            rotation: 0.0,
+            vision_angle: 360.0,
+            timed_effects: vec![],
+            team: team.into(),
+            hide_name: false,
+            light_radius: 0.0,
+            light_color: "#f59e0b".into(),
+            display_2d: "circle".into(),
+            display_3d: "standee".into(),
+            model_id: None,
+            last_trail: vec![],
+            sheet: CharacterSheet::default(),
+        };
+
+        let own_pc = make_tok("own", "players", Some("p1"), 18);
+        let other_pc = make_tok("other", "players", Some("p2"), 14);
+        let ally_npc = make_tok("ally", "allies", None, 11);
+        let rival = make_tok("rival", "rivals", None, 19);
+        let rival_ws = make_tok("rival-ws", " RIVALS ", None, 16);
+
+        assert_eq!(
+            project_token_for_player(&own_pc, &player, &layers)
+                .unwrap()
+                .initiative,
+            Some(18)
+        );
+        assert_eq!(
+            project_token_for_player(&other_pc, &player, &layers)
+                .unwrap()
+                .initiative,
+            Some(14)
+        );
+        assert_eq!(
+            project_token_for_player(&ally_npc, &player, &layers)
+                .unwrap()
+                .initiative,
+            Some(11)
+        );
+
+        for r in [&rival, &rival_ws] {
+            let proj = project_token_for_player(r, &player, &layers).unwrap();
+            assert_eq!(proj.initiative, None);
+            assert_eq!(proj.patrol_id, None);
+            assert!(proj.sheet.actions.is_empty());
+
+            match project_server_message_for_recipient(
+                &ServerMessage::TokenUpdated { token: r.clone() },
+                &dm,
+                &layers,
+                None,
+            ) {
+                Some(ServerMessage::TokenUpdated { token }) => {
+                    assert_eq!(token.initiative, r.initiative);
+                }
+                other => panic!("el DM debe recibir la iniciativa real: {:?}", other),
+            }
         }
     }
 }

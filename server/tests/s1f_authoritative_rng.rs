@@ -1370,14 +1370,14 @@ fn build_test_token(
 async fn individual_initiative_protects_rivals_and_hide_name_privacy() {
     let rng = Arc::new(SequenceRng::new(vec![15, 11]));
     let (
-        _tmp,
+        tmp,
         state,
         _app,
-        _ws_base,
+        ws_base,
         server_handle,
         _dm_tok,
         _a_tok,
-        _b_tok,
+        b_tok,
         a_player_id,
         _b_player_id,
         mut dm_ws,
@@ -1421,7 +1421,7 @@ async fn individual_initiative_protects_rivals_and_hide_name_privacy() {
         tokens.insert(hidden_name_id.clone(), hidden_name_tok);
     }
 
-    // 1. Token rival en capa visible: DM recibe nombre y resultado en chat; jugadores NO reciben chat
+    // 1. Token rival en capa visible: DM recibe iniciativa real y chat; jugadores reciben token_updated SIN iniciativa y sin chat
     dm_ws
         .send(Message::Text(
             json!({ "type": "roll_initiative", "token_id": rival_id })
@@ -1441,11 +1441,21 @@ async fn individual_initiative_protects_rivals_and_hide_name_privacy() {
     for (who, ws) in [("a", &mut a_ws), ("b", &mut b_ws)] {
         let upd = recv_json_of_type(ws, "token_updated").await;
         assert_eq!(upd["token"]["id"], rival_id, "{}", who);
-        assert_eq!(upd["token"]["initiative"], 17, "{}", who);
+        assert!(
+            upd["token"]["initiative"].is_null(),
+            "{}: token_updated de rival no debe exponer iniciativa: {}",
+            who,
+            upd
+        );
+        assert!(upd["token"]["patrol_id"].is_null(), "{}", who);
         assert_no_messages(ws, "jugadores no deben recibir chat de iniciativa rival").await;
     }
 
-    // 2. Token no rival con hide_name: DM ve nombre real; jugadores reciben únicamente remitente genérico
+    // SQLite conserva el valor real persistido en el servidor
+    let (_, db_rival) = load_token_from_sqlite(tmp.path_str(), &rival_id).unwrap();
+    assert_eq!(db_rival["initiative"], 17);
+
+    // 2. Token no rival con hide_name: DM ve nombre real; jugadores reciben únicamente remitente genérico y conservan iniciativa pública
     a_ws.send(Message::Text(
         json!({ "type": "roll_initiative", "token_id": hidden_name_id })
             .to_string()
@@ -1454,18 +1464,44 @@ async fn individual_initiative_protects_rivals_and_hide_name_privacy() {
     .await
     .unwrap();
 
-    let _ = recv_json_of_type(&mut dm_ws, "token_updated").await;
+    let dm_hide_upd = recv_json_of_type(&mut dm_ws, "token_updated").await;
+    assert_eq!(dm_hide_upd["token"]["initiative"], 12);
     let dm_hide_chat = recv_json_of_type(&mut dm_ws, "chat").await;
     assert_eq!(dm_hide_chat["sender"], "Espía Encubierto");
     assert_eq!(dm_hide_chat["text"], "Iniciativa: 12 (1d20+1)");
 
     for (who, ws) in [("a", &mut a_ws), ("b", &mut b_ws)] {
-        let _ = recv_json_of_type(ws, "token_updated").await;
+        let upd = recv_json_of_type(ws, "token_updated").await;
+        assert_eq!(upd["token"]["id"], hidden_name_id, "{}", who);
+        assert_eq!(upd["token"]["initiative"], 12, "{}", who);
+        if who == "b" {
+            assert_eq!(upd["token"]["label"], "Criatura desconocida");
+        }
         let chat = recv_json_of_type(ws, "chat").await;
         assert_eq!(chat["sender"], "Criatura desconocida", "{}", who);
         assert_eq!(chat["text"], "Iniciativa: 12 (1d20+1)", "{}", who);
         assert_no_messages(ws, "sin chat duplicado para hide_name").await;
     }
+
+    // 3. Reconexión (Welcome): el jugador B sigue viendo null la iniciativa rival y conserva la iniciativa pública
+    drop(b_ws);
+    let (mut b_reconn, _) = connect_async(format!("{}/mesa-s1f-priv-ind", ws_base))
+        .await
+        .unwrap();
+    b_reconn
+        .send(Message::Text(
+            json!({ "type": "authenticate", "session_token": b_tok })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let welcome = recv_json_of_type(&mut b_reconn, "welcome").await;
+    let w_tokens = welcome["tokens"].as_array().unwrap();
+    let w_rival = w_tokens.iter().find(|t| t["id"] == rival_id).unwrap();
+    assert!(w_rival["initiative"].is_null());
+    let w_hidden = w_tokens.iter().find(|t| t["id"] == hidden_name_id).unwrap();
+    assert_eq!(w_hidden["initiative"], 12);
 
     server_handle.abort();
 }
@@ -1474,7 +1510,7 @@ async fn individual_initiative_protects_rivals_and_hide_name_privacy() {
 async fn patrol_initiative_respects_privacy_across_mixed_rival_and_public_patrols() {
     let rng = Arc::new(SequenceRng::new(vec![10, 13, 8, 16]));
     let (
-        _tmp,
+        tmp,
         state,
         _app,
         _ws_base,
@@ -1614,7 +1650,7 @@ async fn patrol_initiative_respects_privacy_across_mixed_rival_and_public_patrol
     }
 
     // 1. Patrulla mixta iniciada por token visible no rival:
-    //    no debe filtrar ni el nombre del rival ni la cantidad de miembros ("2 tokens")
+    //    DM recibe ambos valores reales; jugadores reciben null para el miembro rival y sin nombre/conteo en chat
     dm_ws
         .send(Message::Text(
             json!({ "type": "roll_initiative", "token_id": mix_ally_id })
@@ -1624,16 +1660,44 @@ async fn patrol_initiative_respects_privacy_across_mixed_rival_and_public_patrol
         .await
         .unwrap();
 
-    let _ = recv_json_of_type(&mut dm_ws, "tokens_updated").await;
+    let dm_upd1 = recv_json_of_type(&mut dm_ws, "tokens_updated").await;
+    let dm_toks1 = dm_upd1["tokens"].as_array().unwrap();
+    assert_eq!(dm_toks1.len(), 2);
+    for t in dm_toks1 {
+        assert_eq!(t["initiative"], 12);
+    }
     let dm_chat1 = recv_json_of_type(&mut dm_ws, "chat").await;
     assert_eq!(dm_chat1["sender"], "Explorador Aliado");
     assert_eq!(
         dm_chat1["text"],
         "Iniciativa de patrulla (2 tokens): 12 (1d20+2)"
     );
+    assert_eq!(
+        load_token_from_sqlite(tmp.path_str(), &mix_ally_id)
+            .unwrap()
+            .1["initiative"],
+        12
+    );
+    assert_eq!(
+        load_token_from_sqlite(tmp.path_str(), &mix_rival_id)
+            .unwrap()
+            .1["initiative"],
+        12
+    );
 
     for (who, ws) in [("a", &mut a_ws), ("b", &mut b_ws)] {
-        let _ = recv_json_of_type(ws, "tokens_updated").await;
+        let upd = recv_json_of_type(ws, "tokens_updated").await;
+        let toks = upd["tokens"].as_array().unwrap();
+        let p_ally = toks.iter().find(|t| t["id"] == mix_ally_id).unwrap();
+        let p_rival = toks.iter().find(|t| t["id"] == mix_rival_id).unwrap();
+        assert_eq!(p_ally["initiative"], 12, "{}", who);
+        assert!(
+            p_rival["initiative"].is_null(),
+            "{}: miembro rival en tokens_updated no debe exponer iniciativa: {}",
+            who,
+            p_rival
+        );
+        assert!(p_rival["patrol_id"].is_null(), "{}", who);
         let chat = recv_json_of_type(ws, "chat").await;
         assert_eq!(chat["sender"], "Criatura desconocida", "{}", who);
         assert_eq!(chat["text"], "Iniciativa: 12 (1d20+2)", "{}", who);
@@ -1645,7 +1709,7 @@ async fn patrol_initiative_respects_privacy_across_mixed_rival_and_public_patrol
     }
 
     // 2. Patrulla iniciada por token rivals (todos rivals):
-    //    DM recibe detalle; jugadores no reciben chat con nombre ni conteo
+    //    DM recibe valores reales y detalle; jugadores reciben null en todos los rivales y sin chat
     dm_ws
         .send(Message::Text(
             json!({ "type": "roll_initiative", "token_id": r1_id })
@@ -1655,17 +1719,40 @@ async fn patrol_initiative_respects_privacy_across_mixed_rival_and_public_patrol
         .await
         .unwrap();
 
-    let _ = recv_json_of_type(&mut dm_ws, "tokens_updated").await;
+    let dm_upd2 = recv_json_of_type(&mut dm_ws, "tokens_updated").await;
+    let dm_toks2 = dm_upd2["tokens"].as_array().unwrap();
+    assert_eq!(dm_toks2.len(), 2);
+    for t in dm_toks2 {
+        assert_eq!(t["initiative"], 15);
+    }
     let dm_chat2 = recv_json_of_type(&mut dm_ws, "chat").await;
     assert_eq!(dm_chat2["sender"], "Jefe Goblin");
     assert_eq!(
         dm_chat2["text"],
         "Iniciativa de patrulla (2 tokens): 15 (1d20+2)"
     );
+    assert_eq!(
+        load_token_from_sqlite(tmp.path_str(), &r1_id).unwrap().1["initiative"],
+        15
+    );
+    assert_eq!(
+        load_token_from_sqlite(tmp.path_str(), &r2_id).unwrap().1["initiative"],
+        15
+    );
 
     for (who, ws) in [("a", &mut a_ws), ("b", &mut b_ws)] {
         let upd = recv_json_of_type(ws, "tokens_updated").await;
-        assert_eq!(upd["tokens"].as_array().unwrap().len(), 2, "{}", who);
+        let toks = upd["tokens"].as_array().unwrap();
+        assert_eq!(toks.len(), 2, "{}", who);
+        for t in toks {
+            assert!(
+                t["initiative"].is_null(),
+                "{}: patrulla 100% rival no debe filtrar iniciativa en tokens_updated: {}",
+                who,
+                t
+            );
+            assert!(t["patrol_id"].is_null(), "{}", who);
+        }
         assert_no_messages(
             ws,
             "jugadores no deben recibir chat en patrulla 100% rivals",
@@ -1674,7 +1761,7 @@ async fn patrol_initiative_respects_privacy_across_mixed_rival_and_public_patrol
     }
 
     // 3. Patrulla mixta iniciada por un token rivals + miembro visible no rival:
-    //    no debe publicar nombre real del rival ni conteo de miembros
+    //    DM recibe ambos valores; jugadores reciben null en el iniciador rival, valor real en el no rival y chat genérico
     dm_ws
         .send(Message::Text(
             json!({ "type": "roll_initiative", "token_id": mr_init_id })
@@ -1684,7 +1771,10 @@ async fn patrol_initiative_respects_privacy_across_mixed_rival_and_public_patrol
         .await
         .unwrap();
 
-    let _ = recv_json_of_type(&mut dm_ws, "tokens_updated").await;
+    let dm_upd3 = recv_json_of_type(&mut dm_ws, "tokens_updated").await;
+    for t in dm_upd3["tokens"].as_array().unwrap() {
+        assert_eq!(t["initiative"], 11);
+    }
     let dm_chat3 = recv_json_of_type(&mut dm_ws, "chat").await;
     assert_eq!(dm_chat3["sender"], "Comandante Drow");
     assert_eq!(
@@ -1693,7 +1783,12 @@ async fn patrol_initiative_respects_privacy_across_mixed_rival_and_public_patrol
     );
 
     for (who, ws) in [("a", &mut a_ws), ("b", &mut b_ws)] {
-        let _ = recv_json_of_type(ws, "tokens_updated").await;
+        let upd = recv_json_of_type(ws, "tokens_updated").await;
+        let toks = upd["tokens"].as_array().unwrap();
+        let p_rival = toks.iter().find(|t| t["id"] == mr_init_id).unwrap();
+        let p_ally = toks.iter().find(|t| t["id"] == mr_ally_id).unwrap();
+        assert!(p_rival["initiative"].is_null(), "{}", who);
+        assert_eq!(p_ally["initiative"], 11, "{}", who);
         let chat = recv_json_of_type(ws, "chat").await;
         assert_eq!(chat["sender"], "Criatura desconocida", "{}", who);
         assert_eq!(chat["text"], "Iniciativa: 11 (1d20+3)", "{}", who);
@@ -1719,7 +1814,11 @@ async fn patrol_initiative_respects_privacy_across_mixed_rival_and_public_patrol
 
     for (who, ws) in [("dm", &mut dm_ws), ("a", &mut a_ws), ("b", &mut b_ws)] {
         let upd = recv_json_of_type(ws, "tokens_updated").await;
-        assert_eq!(upd["tokens"].as_array().unwrap().len(), 2, "{}", who);
+        let toks = upd["tokens"].as_array().unwrap();
+        assert_eq!(toks.len(), 2, "{}", who);
+        for t in toks {
+            assert_eq!(t["initiative"], 17, "{}", who);
+        }
         let chat = recv_json_of_type(ws, "chat").await;
         assert_eq!(chat["sender"], "Guardia Uno", "{}", who);
         assert_eq!(
