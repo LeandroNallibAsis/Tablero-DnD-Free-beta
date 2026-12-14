@@ -2,10 +2,10 @@
 
 > **Repositorio:** `LeandroNallibAsis/Tablero-DnD-Free-beta`<br>
 > **Última actualización:** 2026-12-14<br>
-> **Rama base:** `main` (`d9d8f667dbbb8317b3aeaa43e1de7fcbbf86ca76`, con PR #7, PR #8, PR #9, PR #11 [`S1-A`], `f95669c` [`S1-B`], PR #13 [`S1-C`], PR #14 [`S1-D`], PR #15, PR #16 y PR #17 [`S1-E`] fusionados)<br>
+> **Rama base:** `main` (`8493dcb5b4e60d5b1c114a0259e644119a4157fa`, con PR #7, PR #8, PR #9, PR #11 [`S1-A`], `f95669c` [`S1-B`], PR #13 [`S1-C`], PR #14 [`S1-D`], PR #15, PR #16, PR #17 [`S1-E`] y PR #18 [`S1-F`, tip `b6dab4a`] fusionados)<br>
 > **Documento hermano:** [MASTER_FEATURE_CATALOG.md](./MASTER_FEATURE_CATALOG.md)<br>
 > **Base comparativa externa (PR #15):** [MASTER_REFERENCE_SPECIFICATION.md](./reverse-engineering/MASTER_REFERENCE_SPECIFICATION.md) · [Nivel20](./reverse-engineering/REVERSE_ENGINEERING_NIVEL20.md) · [Roll20](./reverse-engineering/REVERSE_ENGINEERING_ROLL20.md) · [QuarkMat](./reverse-engineering/REVERSE_ENGINEERING_QUARKMAT.md) · [Crosshead/Nimblehold](./reverse-engineering/REVERSE_ENGINEERING_CROSSHEAD.md) · [Dungeondraft](./reverse-engineering/REVERSE_ENGINEERING_DUNGEONDRAFT.md)<br>
-> **Estado de ejecución:** Etapa 0 **aprobada y fusionada** (PR #9). En la línea paralela de seguridad, **`S1-A`, `S1-B`, `S1-C`, `S1-D`, `S1-E` (PR #17 `d9d8f66`) y `S1-F` (`security/s1-f-authoritative-rng`) están completados**, cerrando el **Hito S1 global**. **`S2`** y **`S3`** permanecen pendientes.
+> **Estado de ejecución:** Etapa 0 **aprobada y fusionada** (PR #9). En la línea paralela de seguridad, **`S1-A`, `S1-B`, `S1-C`, `S1-D`, `S1-E` (PR #17 `d9d8f66`) y `S1-F` (PR #18 `8493dcb`, tip `b6dab4a`) están completados e integrados en `main`**, cerrando el **Hito S1 global**. **`S2`** y **`S3`** permanecen pendientes.
 
 ---
 
@@ -20,7 +20,7 @@ flowchart TD
     E0 --> E4P["Etapa 4A: Prototipo local Editor de Mapas 2D (Paralela)"]
 
     S1D["S1-A..D: Auth, Authz REST/WS, Aislamiento y /gmroll (Completados en main)"] --> S1E["S1-E (Completado PR #17): Validación payloads, rangos, /w, colisiones y Option&lt;Option&lt;T&gt;&gt;"]
-    S1D --> S1F["S1-F (Completado): RNG autoritativo servidor (iniciativa, patrullas, recargas)"]
+    S1D --> S1F["S1-F (Completado PR #18): RNG autoritativo servidor (iniciativa, patrullas, recargas)"]
     S1D --> S2["Hito S2 (Pendiente): Filtrado autoritativo de escena, capa gm, hide_name y FOG-002"]
     S1D --> S3["Hito S3 (Pendiente): Seguridad de recursos, URLs/MIME y subida binaria"]
 
@@ -137,15 +137,15 @@ flowchart TD
 - **Trazabilidad documental:** [Roll20](./reverse-engineering/REVERSE_ENGINEERING_ROLL20.md) (`/w`, `/sr`, `/ssr` sobre `/gmroll` ya cubierto en `S1-D`); [QuarkMat](./reverse-engineering/REVERSE_ENGINEERING_QUARKMAT.md) (`Pedir tirada` grupal).
 - **Objetivo:** Completar las modalidades de tiradas privadas `/sr` y `/ssr` y la solicitud grupal de iniciativa sobre la base de RNG autoritativo (`S1-F`) y enrutamiento `/w` (`S1-E`).
 - **Alcance e IDs cubiertos:**
-  - **`S1-F`** (**Completado** en `security/s1-f-authoritative-rng`): `rollTokenInitiative`, `handleRollSheetInitiative` y recargas (`recharge`) migrados a `server/src/dice.rs` mediante `roll_initiative` y `roll_recharge`, eliminando `Math.random()` en `App.svelte`.
+  - **`S1-F`** (**Completado e integrado** en PR #18 `8493dcb`, tip `b6dab4a`): `rollTokenInitiative`, `handleRollSheetInitiative` y recargas (`recharge`) migrados a `server/src/dice.rs` mediante `roll_initiative` y `roll_recharge`, eliminando `Math.random()` en `App.svelte`, con redacción de iniciativa `rivals` para jugadores.
   - Pendiente (`INI-002`, `CHT-002` `/sr` y `/ssr`): solicitud grupal de tirada/iniciativa (`Pedir tirada`), modalidades `/sr` y `/ssr`, y migración opcional de `handleShortRest`/`rollDeathSave` en `CharacterSheetModal.svelte`.
 - **Archivos previsibles:** `server/src/dice.rs`, `server/src/ws.rs`, `server/src/protocol.rs`, `client/src/App.svelte`.
-- **Dependencias reales:** Subetapa 2A + `S1-D` (completado) + `S1-E` (completado) + `S1-F` (**Completado**). **Bloqueo de seguridad:** Ninguno pendiente en Hito S1.
+- **Dependencias reales:** Subetapa 2A + `S1-D` (completado) + `S1-E` (completado) + `S1-F` (**Completado e integrado en `main`**). **Bloqueo de seguridad:** Ninguno pendiente en Hito S1.
 - **Riesgos:** Fuga de tiradas `/sr`/`/ssr` por broadcast erróneo; mitigar replicando el patrón de pruebas reales WS de `s1d_secret_dice.rs` y `s1e_validation.rs`.
 - **Criterios de aceptación:** `/w`, `/gmroll`, `/sr` y `/ssr` entregan únicamente a los destinatarios autorizados; todas las tiradas de juego pasan por `dice.rs`.
 - **Pruebas necesarias:** `cargo test` con suite de integración WS para `/sr` y `/ssr`; `npm run check`.
 - **Ramas pequeñas sugeridas:**
-  1. `security/s1-f-authoritative-rng` (`DAD-001`, `ATA-001`, `INI-001`) — **Completada**
+  1. `security/s1-f-authoritative-rng` (`DAD-001`, `ATA-001`, `INI-001`) — **Completada y fusionada (PR #18)**
   2. `feat/group-initiative-prompt-and-secret-roll-modes` (`INI-002`, `CHT-002` `/sr` y `/ssr`)
 
 ---
@@ -258,7 +258,7 @@ flowchart TD
 
 ---
 
-## 3. Línea de Trabajo Independiente: Seguridad Paralela *(Estado @ `S1-F`)*
+## 3. Línea de Trabajo Independiente: Seguridad Paralela *(Estado @ `main` `8493dcb` — Hito S1 completado)*
 
 | Hito | Estado real | Qué cubre / desbloquea | Qué permanece bloqueado mientras siga pendiente |
 |---|---|---|---|
@@ -267,14 +267,14 @@ flowchart TD
 | **S1-C — Aislamiento y privacidad DM** | **Completado** (PR #13 `a0a8fa8`) | Aislamiento `room_id`, broadcasts y `private_notes` proyectados (`s1c_isolation.rs`). | — |
 | **S1-D — Tiradas secretas `/gmroll`** | **Completado** (PR #14 `4f2c1d1`) | Entrega exclusiva de `/gmroll` al emisor y DM autenticado (`s1d_secret_dice.rs`). | — |
 | **S1-E — Validación de entradas/acciones en servidor** | **Completado** (PR #17 `d9d8f66`) | `deserialize_double_option` (`UpdateToken`), finitud/rangos REST/WS (`server/src/validation.rs`), economía (`BuyShopItem`/`GrantLoot`), aritmética segura (`GroupHpAdjust`), colisiones muro/puerta en servidor y susurros `/w` (`s1e_validation.rs`). | — |
-| **S1-F — RNG autoritativo del servidor** | **Completado** (`security/s1-f-authoritative-rng`) | RNG CSPRNG en servidor (`dice.rs`, `AppState.rng`) para iniciativa (`roll_initiative`), iniciativa atómica de patrulla (`save_tokens_in_scene`), recargas (`roll_recharge` con guardas de concurrencia) y ataque/daño vía `roll_dice`; elimina `Math.random()` de `App.svelte` (`s1f_authoritative_rng.rs`). | — |
-| **Hito S1 global** | **Completado** | Cierre integral del primer bloque de seguridad en servidor (`S1-A..S1-F`). | — |
+| **S1-F — RNG autoritativo del servidor** | **Completado e integrado** (PR #18 `8493dcb`, tip `b6dab4a`) | RNG CSPRNG en servidor (`dice.rs`, `AppState.rng`) para iniciativa (`roll_initiative`), iniciativa atómica de patrulla (`save_tokens_in_scene`), recargas (`roll_recharge` con guardas de concurrencia), ataque/daño vía `roll_dice` y privacidad de iniciativa `rivals` en chat y `project_token_for_player()`; elimina `Math.random()` de `App.svelte` (`s1f_authoritative_rng.rs`). | — |
+| **Hito S1 global** | **Completado e integrado en `main`** | Cierre integral del primer bloque de seguridad en servidor (`S1-A..S1-F`). | — |
 | **Hito S2 — Visibilidad y filtrado de escena DM** | **Pendiente** | Proyección `filter_for_player` para capa `gm`, `hide_name`, pines/handouts ocultos, puertas `Secret` y tokens fuera de línea de visión / tras niebla (`FOG-002`, `VIS-004`). | **Etapa 5** completa y niebla 3D autoritativa (`B3D-004`) en **Etapa 6**. |
 | **Hito S3 — Seguridad de recursos y archivos** | **Pendiente** | Validación espejo de URLs/MIME en servidor, endpoint multipart seguro, límites de `.glb`/medios animados y saneamiento completo de `AssetsPropsModal` / `localStorage`. | Carga/importación segura de assets y mesas en **Etapa 4B**, mapas animados (`AMB-003`), modelos `.glb` (`B3D-005`) y cierre de **Etapa 7**. |
 
 | Área de seguridad | Estado actual | Acción pendiente | Hito límite |
 |---|---|---|---|
-| **Autenticación, authz REST/WS, aislamiento, `/gmroll`, validación `S1-E` y RNG `S1-F`** | **Mitigado** (`S1-A..E` en `main` + `S1-F` en `security/s1-f-authoritative-rng` con `s1a`..`s1f`). | Mantener cobertura en nuevas mutaciones; completar UI de rollback/barreras en 1B y migrar `handleShortRest`/`rollDeathSave` de ficha si se integran en combate de Etapa 2/3. | **Completado (`Hito S1`)** |
+| **Autenticación, authz REST/WS, aislamiento, `/gmroll`, validación `S1-E` y RNG `S1-F`** | **Mitigado e integrado en `main`** (`S1-A..F` hasta PR #18 `8493dcb` con suites `s1a`..`s1f`). | Mantener cobertura en nuevas mutaciones; completar UI de rollback/barreras en 1B y migrar `handleShortRest`/`rollDeathSave` de ficha si se integran en combate de Etapa 2/3. | **Completado (`Hito S1`)** |
 | **RNG autoritativo de juego** | Iniciativa, patrullas, recargas y tiradas de ataque/daño operan con `dice.rs` en servidor (`S1-F`). | Integrar tiradas futuras de combate automático (Etapa 3) y flujos locales secundarios de ficha (`handleShortRest`/`rollDeathSave`) sobre `dice.rs`. | **Completado (`S1-F`)** |
 | **Filtrado de escena DM y visibilidad** | Tokens en capa `gm`, `hide_name` reales, pines ocultos, broadcasts de handouts y enemigos tras muros/niebla se envían sin recorte espacial. | Implementar proyección por rol y línea de visión (`filter_for_player`, `FOG-002`). | **Hito S2 (Pendiente)** |
 | **Seguridad de recursos y archivos** | Sin endpoint binario multipart; falta validación espejo de URLs/MIME en servidor y saneamiento puntual en `AssetsPropsModal` / `localStorage`. | Validar esquemas/tamaño/MIME en servidor y cliente antes de persistir o renderizar medios. | **Hito S3 (Pendiente)** |
@@ -331,8 +331,11 @@ flowchart TD
 - Cliente (`client/`): `npm run check` (0 errores, 0 advertencias), `npm run build` (completado) y `node --test tests/board2d.test.ts tests/security.test.ts` (**18/18 pasaron**).
 - Repositorio: `git status`, `git diff --check`, sin cambios funcionales fuera de `S1-E` ni implementación de `S1-F`/`S2`/`S3`.
 
-### Validaciones ejecutadas en esta rama (`security/s1-f-authoritative-rng`)
-- Servidor (`server/`): `cargo check --all-targets` (0 errores, 0 advertencias) y `cargo test` (**64/64 pasaron**: 24 unitarios incluyendo `dice::tests`, 6 `s1a_auth`, 9 `s1b_authz`, 3 `s1c_isolation`, 8 `s1d_secret_dice`, 8 `s1e_validation`, 6 `s1f_authoritative_rng`).
-- Formato Rust: `rustfmt --edition 2024 --check` verificado sobre `dice.rs`, `state.rs`, `db.rs`, `protocol.rs` y `tests/s1f_authoritative_rng.rs`.
+### Validaciones reportadas para `security/s1-f-authoritative-rng` antes de fusionar PR #18 (tip `b6dab4a`, fusionado en `8493dcb`)
+- Servidor (`server/`): `cargo check --all-targets` (0 errores, 0 advertencias) y `cargo test` (**67/67 pasaron**: 25 unitarios incluyendo `dice::tests` y `ws::tests::projection_hides_rival_initiative_while_preserving_public_initiatives`, 6 `s1a_auth`, 9 `s1b_authz`, 3 `s1c_isolation`, 8 `s1d_secret_dice`, 8 `s1e_validation`, 8 `s1f_authoritative_rng`).
+- Formato Rust: `rustfmt --edition 2024 --check` verificado sobre `tests/s1f_authoritative_rng.rs` (0 diferencias); `src/ws.rs` conservó únicamente deuda de formato heredada previa en líneas ajenas a `S1-F`.
 - Cliente (`client/`): `npm run check` (0 errores, 0 advertencias), `npm run build` (completado) y `node --test tests/board2d.test.ts tests/security.test.ts` (**18/18 pasaron**).
 - Repositorio: `git diff --check` limpio, auditoría de `Math.random()` en `client/src` ejecutada y clasificada, sin cambios fuera de `S1-F`.
+
+### Sincronización documental post-fusión (`docs/sync-s1-completion-state`)
+- En esta rama documental únicamente se actualizaron `docs/MASTER_FEATURE_CATALOG.md` y `docs/PHASE_ROADMAP.md` para reflejar el merge de PR #18 (`8493dcb5b4e60d5b1c114a0259e644119a4157fa`), sin modificar código funcional ni re-ejecutar compilaciones de servidor/cliente; verificado `git diff --check` y consistencia cruzada entre documentos.
