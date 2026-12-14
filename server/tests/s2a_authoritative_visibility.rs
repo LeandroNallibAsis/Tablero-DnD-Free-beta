@@ -5,19 +5,24 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use tokio::net::TcpListener;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use tower::ServiceExt;
 use uuid::Uuid;
 use vtt_server::{
+    auth::{SessionIdentity, SessionRole},
     build_router,
     db::Db,
-    protocol::{CharacterSheet, GridConfig, Token, Wall},
+    protocol::{
+        AmbientSettings, AudioState, CampaignInfo, CharacterSheet, GridConfig, ServerMessage,
+        Token, Wall,
+    },
     state::AppState,
     visibility::{
-        can_observer_see_token, is_point_in_vision_cone, is_point_in_vision_range,
-        line_of_sight_clear, segment_blocked_by_walls,
+        can_observer_see_token, filter_for_player, is_point_in_vision_cone,
+        is_point_in_vision_range, line_of_sight_clear, segment_blocked_by_walls,
     },
 };
 
@@ -863,8 +868,12 @@ async fn incremental_updates_and_movements_never_leak_hidden_tokens() {
         .unwrap();
     let dm_turn = recv_json_of_type(&mut dm_ws, "turn_updated").await;
     assert_eq!(dm_turn["active_turn_id"], "riv-1");
-    let p1_turn = recv_json_of_type(&mut p1_ws, "turn_updated").await;
-    assert_eq!(p1_turn["active_turn_id"], Value::Null);
+    let p1_silent_turn = collect_messages_briefly(&mut p1_ws, 200).await;
+    assert_no_forbidden_reference(
+        &p1_silent_turn,
+        &["turn_updated", "riv-1"],
+        "turno inicial de rival oculto no debe emitir turn_updated al jugador",
+    );
 
     // TokensMoved en lote con pc-1 (visible) y riv-1 (oculto) -> P1 recibe solo pc-1
     dm_ws
@@ -1360,6 +1369,424 @@ async fn two_players_receive_independent_spatial_projections() {
         .collect();
     assert!(p2_new_ids.contains(&"tok-a"));
     assert!(p2_new_ids.contains(&"riv-l"));
+
+    server_handle.abort();
+}
+
+#[test]
+fn filter_for_player_suppresses_hidden_turn_and_redacts_welcome_round() {
+    let player = SessionIdentity {
+        session_id: "s-1".into(),
+        room_id: "r-1".into(),
+        player_id: "p-1".into(),
+        player_name: "Jugador".into(),
+        role: SessionRole::Player,
+        authenticated: true,
+        created_at: 1,
+        expires_at: i64::MAX,
+    };
+    let layers = HashMap::new();
+    let visible = HashSet::from(["tok-pc".to_string()]);
+
+    // TurnUpdated de entidad oculta no debe proyectarse al jugador (fail-closed)
+    let hidden_turn = ServerMessage::TurnUpdated {
+        round: 4,
+        active_turn_id: Some("tok-hidden".to_string()),
+    };
+    assert!(filter_for_player(&hidden_turn, &player, &layers, Some(&visible)).is_none());
+
+    // TurnUpdated de entidad visible o limpieza explícita sí se proyecta
+    let vis_turn = ServerMessage::TurnUpdated {
+        round: 2,
+        active_turn_id: Some("tok-pc".to_string()),
+    };
+    assert!(filter_for_player(&vis_turn, &player, &layers, Some(&visible)).is_some());
+
+    // Welcome mientras el turno activo es de un token oculto en ronda 5 debe redactar round -> 1 y turn -> None
+    let pc = make_token(
+        "tok-pc",
+        "Héroe",
+        "tokens",
+        "players",
+        Some("p-1"),
+        100.0,
+        100.0,
+    );
+    let hidden = make_token(
+        "tok-hidden",
+        "Sombra",
+        "rivals",
+        "rivals",
+        None,
+        900.0,
+        900.0,
+    );
+    let welcome = ServerMessage::Welcome {
+        user_id: "p-1".into(),
+        room_id: "r-1".into(),
+        tokens: vec![pc, hidden],
+        map_url: None,
+        grid: GridConfig::default(),
+        round: 5,
+        active_turn_id: Some("tok-hidden".into()),
+        fog_enabled: true,
+        fog_explorer: false,
+        fog_reveals: vec![],
+        walls: vec![],
+        templates: vec![],
+        drawings: vec![],
+        weather: "none".into(),
+        ambient_light: "day".into(),
+        props: vec![],
+        pins: vec![],
+        layers_state: HashMap::new(),
+        camera_locked: false,
+        spawn_zone: None,
+        ambience: AmbientSettings::default(),
+        audio: AudioState::default(),
+        scenes: vec![],
+        active_scene_id: "sc-1".into(),
+        bestiary: vec![],
+        campaign: CampaignInfo {
+            id: "r-1".into(),
+            name: "Mesa".into(),
+            description: String::new(),
+            has_gm_pin: false,
+            scene_count: 1,
+            private_notes: String::new(),
+            allow_guest: false,
+            disabled_manuals: vec![],
+        },
+        users: vec![],
+        handouts: vec![],
+    };
+    match filter_for_player(&welcome, &player, &layers, None) {
+        Some(ServerMessage::Welcome {
+            round,
+            active_turn_id,
+            ..
+        }) => {
+            assert_eq!(round, 1);
+            assert_eq!(active_turn_id, None);
+        }
+        other => panic!("Welcome inesperado: {:?}", other),
+    }
+}
+
+#[tokio::test]
+async fn hidden_turns_and_round_progression_never_leak_to_players() {
+    let (_tmp, state, ws_base, server_handle, dm_tok, p1_tok, p2_tok, p1_id, p2_id) =
+        setup_room_with_two_players("s2a_turns_mix", "mesa-s2a-turns-mix").await;
+    let room = state.get_existing_room("mesa-s2a-turns-mix").await.unwrap();
+    let scene_id = room.active_scene_id.read().await.clone();
+
+    room.tokens.write().await.clear();
+    room.fog.write().await.enabled = true;
+    state
+        .db
+        .save_fog("mesa-s2a-turns-mix", &scene_id, true, false, &[]);
+
+    // Orden por iniciativa: HiddenTop (25) -> PC1 (15) -> HiddenMid (10) -> HiddenLow (5)
+    let mut h_top = make_token(
+        "h-top",
+        "Acechador 1",
+        "rivals",
+        "rivals",
+        None,
+        900.0,
+        900.0,
+    );
+    h_top.initiative = Some(25);
+    let mut pc1 = make_token(
+        "pc-1",
+        "Paladín",
+        "tokens",
+        "players",
+        Some(&p1_id),
+        100.0,
+        100.0,
+    );
+    pc1.initiative = Some(15);
+    let mut h_mid = make_token(
+        "h-mid",
+        "Acechador 2",
+        "rivals",
+        "rivals",
+        None,
+        920.0,
+        920.0,
+    );
+    h_mid.initiative = Some(10);
+    let mut h_low = make_token(
+        "h-low",
+        "Acechador 3",
+        "rivals",
+        "rivals",
+        None,
+        940.0,
+        940.0,
+    );
+    h_low.initiative = Some(5);
+
+    let mut pc2_obs = make_token(
+        "pc-2",
+        "Explorador 2",
+        "tokens",
+        "players",
+        Some(&p2_id),
+        120.0,
+        100.0,
+    );
+    pc2_obs.initiative = None;
+
+    for t in [&h_top, &pc1, &pc2_obs, &h_mid, &h_low] {
+        assert!(state.db.save_token("mesa-s2a-turns-mix", &scene_id, t));
+        room.tokens.write().await.insert(t.id.clone(), t.clone());
+    }
+
+    let (mut dm_ws, _) = connect_and_auth(&ws_base, "mesa-s2a-turns-mix", &dm_tok).await;
+    let (mut p1_ws, _) = connect_and_auth(&ws_base, "mesa-s2a-turns-mix", &p1_tok).await;
+
+    // 1. Inicio en turno oculto (h-top): DM recibe turn_updated real; P1 NO recibe evento
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "next_turn" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let dm_t1 = recv_json_of_type(&mut dm_ws, "turn_updated").await;
+    assert_eq!(dm_t1["round"], 1);
+    assert_eq!(dm_t1["active_turn_id"], "h-top");
+    let p1_after_t1 = collect_messages_briefly(&mut p1_ws, 200).await;
+    assert_no_forbidden_reference(
+        &p1_after_t1,
+        &["turn_updated", "h-top"],
+        "turno oculto inicial no debe emitir turn_updated al jugador",
+    );
+
+    // 2. Transición oculto -> visible (pc-1): ambos reciben pc-1 en ronda 1
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "next_turn" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let dm_t2 = recv_json_of_type(&mut dm_ws, "turn_updated").await;
+    assert_eq!(dm_t2["round"], 1);
+    assert_eq!(dm_t2["active_turn_id"], "pc-1");
+    let p1_t2 = recv_json_of_type(&mut p1_ws, "turn_updated").await;
+    assert_eq!(p1_t2["round"], 1);
+    assert_eq!(p1_t2["active_turn_id"], "pc-1");
+
+    // 3. Transición visible -> oculto (h-mid): P1 recibe UNA sola limpieza (null) para no dejar resaltado pc-1
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "next_turn" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let dm_t3 = recv_json_of_type(&mut dm_ws, "turn_updated").await;
+    assert_eq!(dm_t3["round"], 1);
+    assert_eq!(dm_t3["active_turn_id"], "h-mid");
+    let p1_t3 = recv_json_of_type(&mut p1_ws, "turn_updated").await;
+    assert_eq!(p1_t3["round"], 1);
+    assert_eq!(p1_t3["active_turn_id"], Value::Null);
+    let p1_t3_extra = collect_messages_briefly(&mut p1_ws, 160).await;
+    assert_no_forbidden_reference(
+        &p1_t3_extra,
+        &["turn_updated", "h-mid"],
+        "no debe haber eventos extra ni fuga de h-mid",
+    );
+
+    // 4. Turnos ocultos sucesivos (h-low en r1, luego wrap a h-top en r2): P1 recibe CERO eventos
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "next_turn" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let dm_t4 = recv_json_of_type(&mut dm_ws, "turn_updated").await;
+    assert_eq!(dm_t4["round"], 1);
+    assert_eq!(dm_t4["active_turn_id"], "h-low");
+
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "next_turn" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let dm_t5 = recv_json_of_type(&mut dm_ws, "turn_updated").await;
+    assert_eq!(dm_t5["round"], 2);
+    assert_eq!(dm_t5["active_turn_id"], "h-top");
+
+    let p1_hidden_chain = collect_messages_briefly(&mut p1_ws, 240).await;
+    assert_no_forbidden_reference(
+        &p1_hidden_chain,
+        &["turn_updated", "h-low", "h-top"],
+        "turnos ocultos sucesivos y cambio oculto de ronda no deben notificar al jugador",
+    );
+
+    // Un segundo jugador que conecta durante la ronda 2 oculta tampoco recibe round: 2 ni turno oculto
+    let (mut p2_late_ws, p2_late_welcome) =
+        connect_and_auth(&ws_base, "mesa-s2a-turns-mix", &p2_tok).await;
+    assert_eq!(p2_late_welcome["round"], 1);
+    assert_eq!(p2_late_welcome["active_turn_id"], Value::Null);
+
+    // 5. Reanudación de turno visible (pc-1 en ronda 2): DM y p1_ws reciben ronda 2, pc-1; p2_late empieza en ronda pública 1
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "next_turn" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let dm_t6 = recv_json_of_type(&mut dm_ws, "turn_updated").await;
+    assert_eq!(dm_t6["round"], 2);
+    assert_eq!(dm_t6["active_turn_id"], "pc-1");
+
+    let p1_t6 = recv_json_of_type(&mut p1_ws, "turn_updated").await;
+    assert_eq!(p1_t6["round"], 2);
+    assert_eq!(p1_t6["active_turn_id"], "pc-1");
+
+    let p2_late_t6 = recv_json_of_type(&mut p2_late_ws, "turn_updated").await;
+    assert_eq!(p2_late_t6["round"], 1);
+    assert_eq!(p2_late_t6["active_turn_id"], "pc-1");
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn hidden_only_rounds_do_not_inflate_round_and_fog_off_combat_works() {
+    let (_tmp, state, ws_base, server_handle, dm_tok, p1_tok, _p2_tok, p1_id, _p2_id) =
+        setup_room_with_two_players("s2a_rounds", "mesa-s2a-rounds").await;
+    let room = state.get_existing_room("mesa-s2a-rounds").await.unwrap();
+    let scene_id = room.active_scene_id.read().await.clone();
+
+    room.tokens.write().await.clear();
+    room.fog.write().await.enabled = true;
+    state
+        .db
+        .save_fog("mesa-s2a-rounds", &scene_id, true, false, &[]);
+
+    let mut h1 = make_token("h-1", "Espectro A", "rivals", "rivals", None, 900.0, 900.0);
+    h1.initiative = Some(20);
+    let mut h2 = make_token("h-2", "Espectro B", "rivals", "rivals", None, 950.0, 950.0);
+    h2.initiative = Some(10);
+    // PC inicialmente sin iniciativa para simular rondas puramente ocultas 1 -> 2 -> 3
+    let mut pc = make_token(
+        "pc-late",
+        "Clériga",
+        "tokens",
+        "players",
+        Some(&p1_id),
+        100.0,
+        100.0,
+    );
+    pc.initiative = None;
+
+    for t in [&h1, &h2, &pc] {
+        assert!(state.db.save_token("mesa-s2a-rounds", &scene_id, t));
+        room.tokens.write().await.insert(t.id.clone(), t.clone());
+    }
+
+    let (mut dm_ws, _) = connect_and_auth(&ws_base, "mesa-s2a-rounds", &dm_tok).await;
+    let (mut p1_ws, _) = connect_and_auth(&ws_base, "mesa-s2a-rounds", &p1_tok).await;
+
+    // Avanzar 5 turnos entre h1 y h2 -> DM llega a Ronda 3; P1 no recibe ningún turn_updated
+    let expected_dm = [(1, "h-1"), (1, "h-2"), (2, "h-1"), (2, "h-2"), (3, "h-1")];
+    for (exp_r, exp_id) in expected_dm {
+        dm_ws
+            .send(Message::Text(
+                json!({ "type": "next_turn" }).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let dm_ev = recv_json_of_type(&mut dm_ws, "turn_updated").await;
+        assert_eq!(dm_ev["round"], exp_r);
+        assert_eq!(dm_ev["active_turn_id"], exp_id);
+    }
+    let p1_silent = collect_messages_briefly(&mut p1_ws, 240).await;
+    assert_no_forbidden_reference(
+        &p1_silent,
+        &["turn_updated", "h-1", "h-2"],
+        "rondas exclusivamente ocultas no deben emitir turn_updated al jugador",
+    );
+
+    // Ahora PC entra a iniciativa (init 5) y toma su primer turno en ronda interna 3 -> P1 ve ronda pública 1 (sin salto a 3)
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "update_token", "id": "pc-late", "initiative": 5 })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = recv_json_of_type(&mut p1_ws, "token_updated").await;
+
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "next_turn" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let dm_h2 = recv_json_of_type(&mut dm_ws, "turn_updated").await;
+    assert_eq!(dm_h2["round"], 3);
+    assert_eq!(dm_h2["active_turn_id"], "h-2");
+
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "next_turn" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let dm_pc = recv_json_of_type(&mut dm_ws, "turn_updated").await;
+    assert_eq!(dm_pc["round"], 3);
+    assert_eq!(dm_pc["active_turn_id"], "pc-late");
+
+    let p1_pc = recv_json_of_type(&mut p1_ws, "turn_updated").await;
+    assert_eq!(p1_pc["round"], 1);
+    assert_eq!(p1_pc["active_turn_id"], "pc-late");
+
+    // 7. Regresión con niebla desactivada: reinicio y avance normal de combate funciona para todos los tokens públicos
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "reset_combat" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let dm_rst = recv_json_of_type(&mut dm_ws, "turn_updated").await;
+    let p1_rst = recv_json_of_type(&mut p1_ws, "turn_updated").await;
+    assert_eq!(dm_rst["round"], 1);
+    assert_eq!(dm_rst["active_turn_id"], Value::Null);
+    assert_eq!(p1_rst["round"], 1);
+    assert_eq!(p1_rst["active_turn_id"], Value::Null);
+
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "set_fog", "enabled": false, "explorer_mode": false })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = recv_json_of_type(&mut dm_ws, "fog_updated").await;
+    let _ = recv_json_of_type(&mut p1_ws, "fog_updated").await;
+    drain_until_quiet(&mut dm_ws).await;
+    drain_until_quiet(&mut p1_ws).await;
+
+    for (exp_r, exp_id) in [(1, "h-1"), (1, "h-2"), (1, "pc-late"), (2, "h-1")] {
+        dm_ws
+            .send(Message::Text(
+                json!({ "type": "next_turn" }).to_string().into(),
+            ))
+            .await
+            .unwrap();
+        let dm_ev = recv_json_of_type(&mut dm_ws, "turn_updated").await;
+        let p1_ev = recv_json_of_type(&mut p1_ws, "turn_updated").await;
+        assert_eq!(dm_ev["round"], exp_r);
+        assert_eq!(dm_ev["active_turn_id"], exp_id);
+        assert_eq!(p1_ev["round"], exp_r);
+        assert_eq!(p1_ev["active_turn_id"], exp_id);
+    }
 
     server_handle.abort();
 }

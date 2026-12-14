@@ -34,6 +34,44 @@ pub enum RoomChatVisibility {
     RequireAllTokensVisible(Vec<String>),
 }
 
+/// Estado público de combate proyectado por conexión de jugador, desacoplado de rondas y turnos ocultos.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlayerCombatView {
+    pub public_round: u32,
+    pub active_turn_id: Option<String>,
+    pub last_seen_internal_round: Option<u32>,
+    pub last_emitted_round: Option<u32>,
+}
+
+impl Default for PlayerCombatView {
+    fn default() -> Self {
+        Self {
+            public_round: 1,
+            active_turn_id: None,
+            last_seen_internal_round: None,
+            last_emitted_round: None,
+        }
+    }
+}
+
+impl PlayerCombatView {
+    /// Inicializa el estado público de combate a partir del `Welcome` ya proyectado.
+    pub fn from_welcome(
+        projected_round: u32,
+        projected_turn: Option<String>,
+        internal_round: u32,
+    ) -> Self {
+        let public_round = projected_round.max(1);
+        let last_seen_internal_round = projected_turn.as_ref().map(|_| internal_round);
+        Self {
+            public_round,
+            active_turn_id: projected_turn,
+            last_seen_internal_round,
+            last_emitted_round: Some(public_round),
+        }
+    }
+}
+
 /// Verifica que un punto 2D tenga coordenadas finitas válidas.
 pub fn is_valid_point(x: f64, y: f64) -> bool {
     x.is_finite() && y.is_finite()
@@ -483,6 +521,11 @@ pub fn filter_for_player(
                 .as_ref()
                 .filter(|tid| computed_vis.contains(*tid))
                 .cloned();
+            let projected_round = if filtered_turn.is_some() {
+                (*round).max(1)
+            } else {
+                1
+            };
             let filtered_props = props
                 .iter()
                 .filter(|p| !is_layer_hidden_for_players(eff_layers, &p.layer))
@@ -514,7 +557,7 @@ pub fn filter_for_player(
                 tokens: proj_tokens,
                 map_url: map_url.clone(),
                 grid: grid.clone(),
-                round: *round,
+                round: projected_round,
                 active_turn_id: filtered_turn,
                 fog_enabled: *fog_enabled,
                 fog_explorer: *fog_explorer,
@@ -735,16 +778,22 @@ pub fn filter_for_player(
         ServerMessage::TurnUpdated {
             round,
             active_turn_id,
-        } => {
-            let filtered_turn = match (active_turn_id, visible_token_ids) {
-                (Some(tid), Some(vis)) if vis.contains(tid) => Some(tid.clone()),
-                _ => None,
-            };
-            Some(ServerMessage::TurnUpdated {
+        } => match active_turn_id {
+            None => Some(ServerMessage::TurnUpdated {
                 round: *round,
-                active_turn_id: filtered_turn,
-            })
-        }
+                active_turn_id: None,
+            }),
+            Some(tid) => {
+                if visible_token_ids.is_some_and(|vis| vis.contains(tid)) {
+                    Some(ServerMessage::TurnUpdated {
+                        round: *round,
+                        active_turn_id: Some(tid.clone()),
+                    })
+                } else {
+                    None
+                }
+            }
+        },
         ServerMessage::LayerStateUpdated {
             layers_state: updated_layers,
         } => Some(ServerMessage::LayerStateUpdated {
@@ -894,10 +943,57 @@ fn push_entered_and_left_diffs(
     }
 }
 
+/// Aplica la política de privacidad de combate sobre un turno ya filtrado:
+/// - Los turnos ocultos no avanzan `public_round` ni emiten eventos si no había un turno visible previo.
+/// - Al pasar de un turno visible a uno oculto, emite una única limpieza (`active_turn_id: None`)
+///   conservando la ronda pública para no dejar resaltado el token anterior.
+/// - Los incrementos de `public_round` solo ocurren (+1) cuando un turno visible progresa de ronda interna.
+fn apply_turn_projection(
+    internal_round: u32,
+    filtered_turn: Option<String>,
+    combat_view: &mut PlayerCombatView,
+    out: &mut Vec<ServerMessage>,
+) {
+    match filtered_turn {
+        Some(vis_tid) => {
+            match combat_view.last_seen_internal_round {
+                None => {
+                    combat_view.last_seen_internal_round = Some(internal_round);
+                }
+                Some(prev_internal) if internal_round > prev_internal => {
+                    combat_view.public_round = combat_view.public_round.saturating_add(1);
+                    combat_view.last_seen_internal_round = Some(internal_round);
+                }
+                Some(_) => {}
+            }
+            if combat_view.active_turn_id.as_deref() != Some(vis_tid.as_str())
+                || combat_view.last_emitted_round != Some(combat_view.public_round)
+            {
+                combat_view.active_turn_id = Some(vis_tid.clone());
+                combat_view.last_emitted_round = Some(combat_view.public_round);
+                out.push(ServerMessage::TurnUpdated {
+                    round: combat_view.public_round,
+                    active_turn_id: Some(vis_tid),
+                });
+            }
+        }
+        None => {
+            if combat_view.active_turn_id.is_some() {
+                combat_view.active_turn_id = None;
+                combat_view.last_emitted_round = Some(combat_view.public_round);
+                out.push(ServerMessage::TurnUpdated {
+                    round: combat_view.public_round,
+                    active_turn_id: None,
+                });
+            }
+        }
+    }
+}
+
 fn reconcile_visible_turn(
     snap: &SceneVisibilitySnapshot,
     new_visible_ids: &HashSet<String>,
-    known_visible_turn: &mut Option<String>,
+    combat_view: &mut PlayerCombatView,
     out: &mut Vec<ServerMessage>,
 ) {
     let next_vis_turn = snap
@@ -905,13 +1001,7 @@ fn reconcile_visible_turn(
         .as_ref()
         .filter(|tid| new_visible_ids.contains(*tid))
         .cloned();
-    if next_vis_turn != *known_visible_turn {
-        *known_visible_turn = next_vis_turn.clone();
-        out.push(ServerMessage::TurnUpdated {
-            round: snap.round,
-            active_turn_id: next_vis_turn,
-        });
-    }
+    apply_turn_projection(snap.round, next_vis_turn, combat_view, out);
 }
 
 /// Filtra y reconcilia un `RoomBroadcast` para una conexión específica manteniendo consistencia
@@ -920,7 +1010,7 @@ pub fn filter_broadcast_for_player(
     event: &RoomBroadcast,
     identity: &SessionIdentity,
     known_visible_tokens: &mut HashSet<String>,
-    known_visible_turn: &mut Option<String>,
+    combat_view: &mut PlayerCombatView,
 ) -> Vec<ServerMessage> {
     match &event.audience {
         RoomAudience::DmOnly if !identity.role.is_dm() => return Vec::new(),
@@ -949,13 +1039,9 @@ pub fn filter_broadcast_for_player(
         }
         let mut out = vec![projected];
         if let Some(ref snap) = event.visibility_snapshot {
-            reconcile_visible_turn(snap, known_visible_tokens, known_visible_turn, &mut out);
-        } else if known_visible_turn.is_some() {
-            *known_visible_turn = None;
-            out.push(ServerMessage::TurnUpdated {
-                round: 1,
-                active_turn_id: None,
-            });
+            reconcile_visible_turn(snap, known_visible_tokens, combat_view, &mut out);
+        } else {
+            apply_turn_projection(1, None, combat_view, &mut out);
         }
         return out;
     }
@@ -1017,7 +1103,7 @@ pub fn filter_broadcast_for_player(
                 snap,
                 identity,
             );
-            reconcile_visible_turn(snap, &new_visible_ids, known_visible_turn, &mut out);
+            reconcile_visible_turn(snap, &new_visible_ids, combat_view, &mut out);
         }
         ServerMessage::TokensAdded { tokens } => {
             let mut ordered_enter: Vec<String> = Vec::with_capacity(entered_ids.len());
@@ -1044,7 +1130,7 @@ pub fn filter_broadcast_for_player(
                 snap,
                 identity,
             );
-            reconcile_visible_turn(snap, &new_visible_ids, known_visible_turn, &mut out);
+            reconcile_visible_turn(snap, &new_visible_ids, combat_view, &mut out);
         }
         ServerMessage::TokenRemoved { id } => {
             if left_ids.iter().any(|l| l == id) {
@@ -1059,10 +1145,8 @@ pub fn filter_broadcast_for_player(
                 snap,
                 identity,
             );
-            if known_visible_turn.as_deref() == Some(id.as_str()) {
-                *known_visible_turn = None;
-            } else {
-                reconcile_visible_turn(snap, &new_visible_ids, known_visible_turn, &mut out);
+            if snap.active_turn_id.as_deref() != Some(id.as_str()) {
+                reconcile_visible_turn(snap, &new_visible_ids, combat_view, &mut out);
             }
         }
         ServerMessage::TokenMoved {
@@ -1099,7 +1183,7 @@ pub fn filter_broadcast_for_player(
                 snap,
                 identity,
             );
-            reconcile_visible_turn(snap, &new_visible_ids, known_visible_turn, &mut out);
+            reconcile_visible_turn(snap, &new_visible_ids, combat_view, &mut out);
         }
         ServerMessage::TokensMoved { moves } => {
             let stayed_moves: Vec<_> = moves
@@ -1121,7 +1205,7 @@ pub fn filter_broadcast_for_player(
                 snap,
                 identity,
             );
-            reconcile_visible_turn(snap, &new_visible_ids, known_visible_turn, &mut out);
+            reconcile_visible_turn(snap, &new_visible_ids, combat_view, &mut out);
         }
         ServerMessage::TokenUpdated { token } => {
             if !snap.fog_enabled {
@@ -1136,7 +1220,7 @@ pub fn filter_broadcast_for_player(
                         id: token.id.clone(),
                     });
                 }
-                reconcile_visible_turn(snap, &new_visible_ids, known_visible_turn, &mut out);
+                reconcile_visible_turn(snap, &new_visible_ids, combat_view, &mut out);
             } else {
                 let stayed =
                     known_visible_tokens.contains(&token.id) && new_visible_ids.contains(&token.id);
@@ -1169,7 +1253,7 @@ pub fn filter_broadcast_for_player(
                     snap,
                     identity,
                 );
-                reconcile_visible_turn(snap, &new_visible_ids, known_visible_turn, &mut out);
+                reconcile_visible_turn(snap, &new_visible_ids, combat_view, &mut out);
             }
         }
         ServerMessage::TokensUpdated { tokens } => {
@@ -1187,7 +1271,7 @@ pub fn filter_broadcast_for_player(
                         out.push(ServerMessage::TokenRemoved { id: t.id.clone() });
                     }
                 }
-                reconcile_visible_turn(snap, &new_visible_ids, known_visible_turn, &mut out);
+                reconcile_visible_turn(snap, &new_visible_ids, combat_view, &mut out);
             } else {
                 let stayed_tokens: Vec<Token> = tokens
                     .iter()
@@ -1210,7 +1294,7 @@ pub fn filter_broadcast_for_player(
                     snap,
                     identity,
                 );
-                reconcile_visible_turn(snap, &new_visible_ids, known_visible_turn, &mut out);
+                reconcile_visible_turn(snap, &new_visible_ids, combat_view, &mut out);
             }
         }
         ServerMessage::FogUpdated { .. }
@@ -1234,21 +1318,34 @@ pub fn filter_broadcast_for_player(
                 snap,
                 identity,
             );
-            reconcile_visible_turn(snap, &new_visible_ids, known_visible_turn, &mut out);
+            reconcile_visible_turn(snap, &new_visible_ids, combat_view, &mut out);
         }
         ServerMessage::TurnUpdated {
             round,
             active_turn_id,
         } => {
-            let filtered_turn = active_turn_id
-                .as_ref()
-                .filter(|tid| new_visible_ids.contains(*tid))
-                .cloned();
-            *known_visible_turn = filtered_turn.clone();
-            out.push(ServerMessage::TurnUpdated {
-                round: *round,
-                active_turn_id: filtered_turn,
-            });
+            let is_explicit_reset = active_turn_id.is_none() && *round == 1;
+            if is_explicit_reset {
+                let changed = combat_view.active_turn_id.is_some() || combat_view.public_round != 1;
+                *combat_view = PlayerCombatView {
+                    public_round: 1,
+                    active_turn_id: None,
+                    last_seen_internal_round: None,
+                    last_emitted_round: Some(1),
+                };
+                if changed || !snap.fog_enabled {
+                    out.push(ServerMessage::TurnUpdated {
+                        round: 1,
+                        active_turn_id: None,
+                    });
+                }
+            } else {
+                let filtered_turn = active_turn_id
+                    .as_ref()
+                    .filter(|tid| new_visible_ids.contains(*tid))
+                    .cloned();
+                apply_turn_projection(*round, filtered_turn, combat_view, &mut out);
+            }
         }
         _ => {
             if let Some(projected) = filter_for_player(

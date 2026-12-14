@@ -49,7 +49,7 @@ use crate::{
         validate_text_len, validate_timed_effects, validate_wall,
     },
     visibility::{
-        RoomChatVisibility, filter_broadcast_for_player, filter_for_player,
+        PlayerCombatView, RoomChatVisibility, filter_broadcast_for_player, filter_for_player,
         is_layer_hidden_for_players, is_token_owned_by, is_token_visible_to_players,
     },
 };
@@ -1136,7 +1136,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
     let mut rx_room: Option<broadcast::Receiver<RoomBroadcast>> = None;
     let mut expiry_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
     let mut visible_tokens_for_conn: HashSet<String> = HashSet::new();
-    let mut visible_turn_for_conn: Option<String> = None;
+    let mut combat_view_for_conn = PlayerCombatView::default();
 
     info!(
         "Conexión WebSocket entrante en sala '{}' (conn={})",
@@ -1172,7 +1172,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         &evt,
                         identity,
                         &mut visible_tokens_for_conn,
-                        &mut visible_turn_for_conn,
+                        &mut combat_view_for_conn,
                     );
                     for projected in projected_msgs {
                         if let Ok(json) = serde_json::to_string(&projected) {
@@ -1554,16 +1554,17 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             let users_list: Vec<RoomUser> = users_guard.values().cloned().collect();
                             drop(users_guard);
 
-                            let welcome_layers = match &mut welcome {
+                            let (welcome_layers, raw_welcome_round) = match &mut welcome {
                                 ServerMessage::Welcome {
                                     users,
                                     layers_state,
+                                    round,
                                     ..
                                 } => {
                                     *users = users_list.clone();
-                                    layers_state.clone()
+                                    (layers_state.clone(), *round)
                                 }
-                                _ => HashMap::new(),
+                                _ => (HashMap::new(), 1),
                             };
 
                             let Some(projected_welcome) = filter_for_player(
@@ -1588,17 +1589,22 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             if !is_gm {
                                 if let ServerMessage::Welcome {
                                     ref tokens,
+                                    round: proj_round,
                                     ref active_turn_id,
                                     ..
                                 } = projected_welcome
                                 {
                                     visible_tokens_for_conn =
                                         tokens.iter().map(|t| t.id.clone()).collect();
-                                    visible_turn_for_conn = active_turn_id.clone();
+                                    combat_view_for_conn = PlayerCombatView::from_welcome(
+                                        proj_round,
+                                        active_turn_id.clone(),
+                                        raw_welcome_round,
+                                    );
                                 }
                             } else {
                                 visible_tokens_for_conn.clear();
-                                visible_turn_for_conn = None;
+                                combat_view_for_conn = PlayerCombatView::default();
                             }
 
                             let handouts_for_user = match &projected_welcome {
