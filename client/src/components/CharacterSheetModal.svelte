@@ -41,7 +41,7 @@
       sheet: CharacterSheet;
     }) => void;
     onRollFormula: (formula: string, contextLabel: string) => void;
-    onRollInitiative: (token: Token, dexMod: number) => void;
+    onRollInitiative: (token: Token) => void;
     onChatNotice: (sender: string, text: string) => void;
     onSpawnCompanion?: (comp: CompanionEntry) => void;
   }
@@ -832,7 +832,7 @@
             <span>Iniciativa</span>
             <button
               class="init-roll-btn"
-              onclick={() => onRollInitiative(token, abilityMod(dex))}
+              onclick={() => onRollInitiative(token)}
             >
               🎲 {fmtMod(abilityMod(dex))}
             </button>

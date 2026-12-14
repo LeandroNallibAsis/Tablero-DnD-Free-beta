@@ -27,7 +27,10 @@ use crate::{
         MAX_INVITE_USES,
     },
     db::DbWriteError,
-    dice::roll_expression,
+    dice::{
+        parse_recharge_threshold, roll_expression, roll_initiative_from_dex,
+        roll_recharge_with_rule,
+    },
     protocol::{
         AssetFolder, AssetItem, AudioState, AuthSessionResponse, CampaignInfo, CharacterSheet,
         ClientMessage, CompendiumEntry, CreateCampaignResponse, CreateInviteResponse, DrawPoint,
@@ -1688,6 +1691,31 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     }
                 };
 
+                if matches!(
+                    parsed,
+                    ClientMessage::RollInitiative { .. } | ClientMessage::RollRecharge { .. }
+                ) {
+                    let allowed_keys: &[&str] = match parsed {
+                        ClientMessage::RollInitiative { .. } => &["type", "token_id"],
+                        ClientMessage::RollRecharge { .. } => &["type", "token_id", "action_id"],
+                        _ => &[],
+                    };
+                    let has_only_allowed = serde_json::from_str::<serde_json::Value>(&text)
+                        .ok()
+                        .and_then(|v| v.as_object().cloned())
+                        .is_some_and(|obj| {
+                            obj.keys().all(|k| allowed_keys.contains(&k.as_str()))
+                        });
+                    if !has_only_allowed {
+                        send_auth_error(
+                            &tx_direct,
+                            "invalid_payload",
+                            "La solicitud no acepta campos arbitrarios del cliente.",
+                        );
+                        continue;
+                    }
+                }
+
                 if let ClientMessage::Ping { timestamp } = parsed {
                     if let Ok(pong) = serde_json::to_string(&ServerMessage::Pong { timestamp }) {
                         let _ = tx_direct.send(pong);
@@ -2260,6 +2288,411 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             room_clone,
                             tx_direct_clone,
                         );
+                    }
+                    ClientMessage::RollInitiative { token_id } => {
+                        if let Err(err) =
+                            validate_non_empty_text(&token_id, MAX_LABEL_LEN, "token_id")
+                        {
+                            send_validation_error(tx_direct_clone, err);
+                            continue;
+                        }
+                        let scene_id = room_clone.active_scene_id.read().await.clone();
+                        let layers_snapshot = room_clone.layers_state.read().await.clone();
+                        let outcome = {
+                            let mut tokens = room_clone.tokens.write().await;
+                            match tokens.get(&token_id).cloned() {
+                                None => Err((
+                                    "not_found",
+                                    "El token indicado no existe en la escena.",
+                                )),
+                                Some(target) => {
+                                    if !can_control_token(&target, identity, &layers_snapshot) {
+                                        Err((
+                                            "forbidden",
+                                            "No tenés permiso para tirar iniciativa con este token.",
+                                        ))
+                                    } else {
+                                        let patrol_id = target
+                                            .patrol_id
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty())
+                                            .map(str::to_string);
+
+                                        let mut affected_ids: Vec<String> = match patrol_id.as_deref()
+                                        {
+                                            Some(pid) => tokens
+                                                .values()
+                                                .filter(|t| {
+                                                    t.patrol_id.as_deref().map(str::trim)
+                                                        == Some(pid)
+                                                })
+                                                .map(|t| t.id.clone())
+                                                .collect(),
+                                            None => vec![token_id.clone()],
+                                        };
+                                        affected_ids.sort();
+
+                                        let all_allowed = affected_ids.iter().all(|id| {
+                                            tokens.get(id).is_some_and(|m| {
+                                                can_control_token(m, identity, &layers_snapshot)
+                                            })
+                                        });
+                                        if !all_allowed {
+                                            Err((
+                                                "forbidden",
+                                                "No tenés permiso para tirar iniciativa para todos los miembros de la patrulla.",
+                                            ))
+                                        } else {
+                                            let rolled = roll_initiative_from_dex(
+                                                target.sheet.dex,
+                                                state_clone.rng.as_ref(),
+                                            );
+                                            let mut candidates: Vec<Token> =
+                                                Vec::with_capacity(affected_ids.len());
+                                            for id in &affected_ids {
+                                                if let Some(m) = tokens.get(id) {
+                                                    let mut cand = m.clone();
+                                                    cand.initiative = Some(rolled.total);
+                                                    candidates.push(cand);
+                                                }
+                                            }
+                                            if !state_clone.db.save_tokens_in_scene(
+                                                &room_clone.id,
+                                                &scene_id,
+                                                &candidates,
+                                            ) {
+                                                Err((
+                                                    "internal_error",
+                                                    "No se pudo persistir la tirada de iniciativa.",
+                                                ))
+                                            } else {
+                                                for cand in &candidates {
+                                                    tokens.insert(cand.id.clone(), cand.clone());
+                                                }
+                                                Ok((target, candidates, rolled))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        };
+
+                        match outcome {
+                            Err((code, msg)) => {
+                                send_auth_error(tx_direct_clone, code, msg);
+                            }
+                            Ok((target, updated, rolled)) => {
+                                if updated.len() == 1 {
+                                    send_room_broadcast(
+                                        room_clone,
+                                        RoomBroadcast::with_layers(
+                                            ServerMessage::TokenUpdated {
+                                                token: updated[0].clone(),
+                                            },
+                                            layers_snapshot.clone(),
+                                        ),
+                                    );
+                                    let msg_text = format!(
+                                        "Iniciativa: {} ({})",
+                                        rolled.total, rolled.formula
+                                    );
+                                    if !is_token_visible_to_players(&target, &layers_snapshot) {
+                                        send_room_broadcast(
+                                            room_clone,
+                                            RoomBroadcast::dm_only(ServerMessage::Chat {
+                                                sender: target.label,
+                                                text: msg_text,
+                                            }),
+                                        );
+                                    } else if target.hide_name {
+                                        send_room_broadcast(
+                                            room_clone,
+                                            RoomBroadcast::dm_only(ServerMessage::Chat {
+                                                sender: target.label,
+                                                text: msg_text.clone(),
+                                            }),
+                                        );
+                                        send_room_broadcast(
+                                            room_clone,
+                                            RoomBroadcast::players_only(
+                                                ServerMessage::Chat {
+                                                    sender: "Criatura desconocida".to_string(),
+                                                    text: msg_text,
+                                                },
+                                                layers_snapshot,
+                                            ),
+                                        );
+                                    } else {
+                                        send_room_broadcast(
+                                            room_clone,
+                                            RoomBroadcast::public(ServerMessage::Chat {
+                                                sender: target.label,
+                                                text: msg_text,
+                                            }),
+                                        );
+                                    }
+                                } else {
+                                    let total_members = updated.len();
+                                    let visible_members = updated
+                                        .iter()
+                                        .filter(|t| is_token_visible_to_players(t, &layers_snapshot))
+                                        .count();
+                                    let dm_text = format!(
+                                        "Iniciativa de patrulla ({} tokens): {} ({})",
+                                        total_members,
+                                        rolled.total,
+                                        rolled.formula
+                                    );
+                                    send_room_broadcast(
+                                        room_clone,
+                                        RoomBroadcast::with_layers(
+                                            ServerMessage::TokensUpdated { tokens: updated },
+                                            layers_snapshot.clone(),
+                                        ),
+                                    );
+                                    if visible_members == 0 {
+                                        send_room_broadcast(
+                                            room_clone,
+                                            RoomBroadcast::dm_only(ServerMessage::Chat {
+                                                sender: target.label,
+                                                text: dm_text,
+                                            }),
+                                        );
+                                    } else if visible_members == total_members
+                                        && !target.hide_name
+                                        && !target.team.eq_ignore_ascii_case("rivals")
+                                        && is_token_visible_to_players(&target, &layers_snapshot)
+                                    {
+                                        send_room_broadcast(
+                                            room_clone,
+                                            RoomBroadcast::public(ServerMessage::Chat {
+                                                sender: target.label,
+                                                text: dm_text,
+                                            }),
+                                        );
+                                    } else {
+                                        send_room_broadcast(
+                                            room_clone,
+                                            RoomBroadcast::dm_only(ServerMessage::Chat {
+                                                sender: target.label.clone(),
+                                                text: dm_text,
+                                            }),
+                                        );
+                                        let player_sender = if target.hide_name
+                                            || !is_token_visible_to_players(
+                                                &target,
+                                                &layers_snapshot,
+                                            )
+                                        {
+                                            "Criatura desconocida".to_string()
+                                        } else {
+                                            target.label
+                                        };
+                                        let player_text = format!(
+                                            "Iniciativa: {} ({})",
+                                            rolled.total, rolled.formula
+                                        );
+                                        send_room_broadcast(
+                                            room_clone,
+                                            RoomBroadcast::players_only(
+                                                ServerMessage::Chat {
+                                                    sender: player_sender,
+                                                    text: player_text,
+                                                },
+                                                layers_snapshot,
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ClientMessage::RollRecharge {
+                        token_id,
+                        action_id,
+                    } => {
+                        if let Err(err) =
+                            validate_non_empty_text(&token_id, MAX_LABEL_LEN, "token_id").and_then(
+                                |_| validate_non_empty_text(&action_id, MAX_LABEL_LEN, "action_id"),
+                            )
+                        {
+                            send_validation_error(tx_direct_clone, err);
+                            continue;
+                        }
+                        let scene_id = room_clone.active_scene_id.read().await.clone();
+                        let layers_snapshot = room_clone.layers_state.read().await.clone();
+                        let outcome = {
+                            let mut tokens = room_clone.tokens.write().await;
+                            match tokens.get(&token_id).cloned() {
+                                None => Err((
+                                    "not_found",
+                                    "El token indicado no existe en la escena.",
+                                )),
+                                Some(tok) => {
+                                    if !can_control_token(&tok, identity, &layers_snapshot) {
+                                        Err((
+                                            "forbidden",
+                                            "No tenés permiso para tirar recarga con este token.",
+                                        ))
+                                    } else {
+                                        let action_idx_opt = tok
+                                            .sheet
+                                            .actions
+                                            .iter()
+                                            .position(|a| a.id == action_id);
+                                        match action_idx_opt {
+                                            None => Err((
+                                                "not_found",
+                                                "La acción indicada no existe en la ficha del token.",
+                                            )),
+                                            Some(action_idx) => {
+                                                let act = &tok.sheet.actions[action_idx];
+                                                match act.recharge.as_deref() {
+                                                    None => Err((
+                                                        "invalid_input",
+                                                        "La acción indicada no tiene regla de recarga.",
+                                                    )),
+                                                    Some(raw_rule) => {
+                                                        if parse_recharge_threshold(raw_rule).is_none()
+                                                        {
+                                                            Err((
+                                                                "invalid_input",
+                                                                "La acción no posee una regla de recarga 1d6 válida (4-6, 5-6 o 6).",
+                                                            ))
+                                                        } else if act.recharged {
+                                                            Err((
+                                                                "already_recharged",
+                                                                "La habilidad ya está recargada y disponible.",
+                                                            ))
+                                                        } else {
+                                                            match roll_recharge_with_rule(
+                                                                raw_rule,
+                                                                state_clone.rng.as_ref(),
+                                                            ) {
+                                                                Err(msg) => {
+                                                                    Err(("invalid_input", msg))
+                                                                }
+                                                                Ok(rolled) => {
+                                                                    let action_name =
+                                                                        act.name.clone();
+                                                                    if rolled.recharged {
+                                                                        let mut candidate =
+                                                                            tok.clone();
+                                                                        candidate.sheet.actions
+                                                                            [action_idx]
+                                                                            .recharged = true;
+                                                                        if !state_clone
+                                                                            .db
+                                                                            .save_tokens_in_scene(
+                                                                                &room_clone.id,
+                                                                                &scene_id,
+                                                                                std::slice::from_ref(
+                                                                                    &candidate,
+                                                                                ),
+                                                                            )
+                                                                        {
+                                                                            Err((
+                                                                                "internal_error",
+                                                                                "No se pudo persistir el estado de recarga.",
+                                                                            ))
+                                                                        } else {
+                                                                            tokens.insert(
+                                                                                token_id.clone(),
+                                                                                candidate.clone(),
+                                                                            );
+                                                                            Ok((
+                                                                                candidate,
+                                                                                action_name,
+                                                                                rolled,
+                                                                                true,
+                                                                            ))
+                                                                        }
+                                                                    } else {
+                                                                        Ok((
+                                                                            tok,
+                                                                            action_name,
+                                                                            rolled,
+                                                                            false,
+                                                                        ))
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        };
+
+                        match outcome {
+                            Err((code, msg)) => {
+                                send_auth_error(tx_direct_clone, code, msg);
+                            }
+                            Ok((updated_tok, action_name, rolled, state_changed)) => {
+                                if state_changed {
+                                    send_room_broadcast(
+                                        room_clone,
+                                        RoomBroadcast::with_layers(
+                                            ServerMessage::TokenUpdated {
+                                                token: updated_tok.clone(),
+                                            },
+                                            layers_snapshot.clone(),
+                                        ),
+                                    );
+                                }
+                                let text = format!(
+                                    "🎲 Recarga {}: sacó {} en 1d6 — {}",
+                                    action_name,
+                                    rolled.d6,
+                                    if rolled.recharged {
+                                        "¡Habilidad recargada!"
+                                    } else {
+                                        "sigue agotada."
+                                    }
+                                );
+                                if !is_token_visible_to_players(&updated_tok, &layers_snapshot)
+                                    || updated_tok.team.eq_ignore_ascii_case("rivals")
+                                {
+                                    send_room_broadcast(
+                                        room_clone,
+                                        RoomBroadcast::dm_only(ServerMessage::Chat {
+                                            sender: updated_tok.label,
+                                            text,
+                                        }),
+                                    );
+                                } else if updated_tok.hide_name {
+                                    send_room_broadcast(
+                                        room_clone,
+                                        RoomBroadcast::dm_only(ServerMessage::Chat {
+                                            sender: updated_tok.label,
+                                            text: text.clone(),
+                                        }),
+                                    );
+                                    send_room_broadcast(
+                                        room_clone,
+                                        RoomBroadcast::players_only(
+                                            ServerMessage::Chat {
+                                                sender: "Criatura desconocida".to_string(),
+                                                text,
+                                            },
+                                            layers_snapshot,
+                                        ),
+                                    );
+                                } else {
+                                    send_room_broadcast(
+                                        room_clone,
+                                        RoomBroadcast::public(ServerMessage::Chat {
+                                            sender: updated_tok.label,
+                                            text,
+                                        }),
+                                    );
+                                }
+                            }
+                        }
                     }
                 ClientMessage::MoveToken { id, x, y } => {
                     if let Err(err) = validate_coord(x, y) {
@@ -3924,42 +4357,42 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 } else {
                                     tok.label.as_str()
                                 };
-                                let mut rng = rand::rng();
                                 let mut changed = false;
                                 for act in tok.sheet.actions.iter_mut() {
                                     if let Some(ref rec_str) = act.recharge {
                                         if !act.recharged {
-                                            let roll = rng.random_range(1..=6);
-                                            let min_val = if rec_str.starts_with('4') {
-                                                4
-                                            } else if rec_str.starts_with('5') {
-                                                5
-                                            } else {
-                                                6
-                                            };
-                                            if roll >= min_val {
-                                                act.recharged = true;
-                                                changed = true;
-                                                dm_msgs.push(format!(
-                                                    "🎲 Recarga {} ({}): sacó {} en 1d6 — ¡Habilidad recargada!",
-                                                    act.name, tok.label, roll
-                                                ));
-                                                if is_vis && !tok.team.eq_ignore_ascii_case("rivals") {
-                                                    player_msgs.push(format!(
+                                            if let Some(min_val) =
+                                                parse_recharge_threshold(rec_str)
+                                            {
+                                                let roll = state_clone.rng.roll_inclusive(1, 6);
+                                                if roll >= min_val {
+                                                    act.recharged = true;
+                                                    changed = true;
+                                                    dm_msgs.push(format!(
                                                         "🎲 Recarga {} ({}): sacó {} en 1d6 — ¡Habilidad recargada!",
-                                                        act.name, player_tok_name, roll
+                                                        act.name, tok.label, roll
                                                     ));
-                                                }
-                                            } else {
-                                                dm_msgs.push(format!(
-                                                    "🎲 Recarga {} ({}): sacó {} en 1d6 — aún no se recarga.",
-                                                    act.name, tok.label, roll
-                                                ));
-                                                if is_vis && !tok.team.eq_ignore_ascii_case("rivals") {
-                                                    player_msgs.push(format!(
+                                                    if is_vis
+                                                        && !tok.team.eq_ignore_ascii_case("rivals")
+                                                    {
+                                                        player_msgs.push(format!(
+                                                            "🎲 Recarga {} ({}): sacó {} en 1d6 — ¡Habilidad recargada!",
+                                                            act.name, player_tok_name, roll
+                                                        ));
+                                                    }
+                                                } else {
+                                                    dm_msgs.push(format!(
                                                         "🎲 Recarga {} ({}): sacó {} en 1d6 — aún no se recarga.",
-                                                        act.name, player_tok_name, roll
+                                                        act.name, tok.label, roll
                                                     ));
+                                                    if is_vis
+                                                        && !tok.team.eq_ignore_ascii_case("rivals")
+                                                    {
+                                                        player_msgs.push(format!(
+                                                            "🎲 Recarga {} ({}): sacó {} en 1d6 — aún no se recarga.",
+                                                            act.name, player_tok_name, roll
+                                                        ));
+                                                    }
                                                 }
                                             }
                                         }

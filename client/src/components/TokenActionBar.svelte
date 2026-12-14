@@ -14,7 +14,7 @@
     onAddTempHp: (amount: number) => void;
     onOpenSheet: () => void;
     onRollFormula: (formula: string, contextLabel: string) => void;
-    onRollInitiative: (dexMod: number) => void;
+    onRollInitiative: () => void;
     onRollAction: (act: SheetAction) => void;
     onRollMultiattack: () => void;
     onCastSpell: (spell: SpellEntry, consumeSlot: boolean) => void;
@@ -449,7 +449,7 @@
             <button
               type="button"
               class="pill-btn primary"
-              onclick={() => onRollInitiative(abilityMod(scores.DEX))}
+              onclick={() => onRollInitiative()}
               disabled={!connected}
             >
               ⚡ Tirar Iniciativa ({fmtMod(abilityMod(scores.DEX))})
@@ -843,7 +843,7 @@
       <button
         type="button"
         class="hud-btn"
-        onclick={() => onRollInitiative(abilityMod(scores.DEX))}
+        onclick={() => onRollInitiative()}
         disabled={!connected}
         title={`Tirar Iniciativa (${fmtMod(abilityMod(scores.DEX))})`}
       >

@@ -519,6 +519,8 @@ export type ClientMessage =
   | { type: 'logout' }
   | { type: 'chat'; sender: string; text: string }
   | { type: 'roll_dice'; sender: string; formula: string; secret?: boolean }
+  | { type: 'roll_initiative'; token_id: string }
+  | { type: 'roll_recharge'; token_id: string; action_id: string }
   | { type: 'move_token'; id: string; x: number; y: number }
   | { type: 'move_tokens'; moves: TokenMove[] }
   | { type: 'duplicate_token'; id: string }

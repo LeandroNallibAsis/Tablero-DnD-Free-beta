@@ -10,6 +10,7 @@ use tokio::sync::{broadcast, mpsc, RwLock};
 use crate::{
     auth::AuthRateLimiter,
     db::{Db, LoadedRoom},
+    dice::{DiceRng, SystemDiceRng},
     protocol::{
         AmbientSettings, AudioState, FogReveal, GridConfig, LayerConfig, MapDrawing, MapPin,
         MapProp, PinnedTemplate, RoomUser, SceneInfo, ServerMessage, SpawnZone, Token, Wall,
@@ -206,16 +207,23 @@ pub struct AppState {
     pub db: Arc<Db>,
     pub auth_limiter: Arc<AuthRateLimiter>,
     pub active_sessions: Arc<RwLock<HashMap<String, (u64, mpsc::UnboundedSender<SessionControl>)>>>,
+    pub rng: Arc<dyn DiceRng>,
     next_conn_id: Arc<AtomicU64>,
 }
 
 impl AppState {
     pub fn new(db: Db) -> Self {
+        Self::with_rng(db, Arc::new(SystemDiceRng))
+    }
+
+    /// Crea el estado de la aplicación con un generador RNG explícito (uso en pruebas de integración).
+    pub fn with_rng(db: Db, rng: Arc<dyn DiceRng>) -> Self {
         Self {
             rooms: Arc::new(RwLock::new(HashMap::new())),
             db: Arc::new(db),
             auth_limiter: Arc::new(AuthRateLimiter::default()),
             active_sessions: Arc::new(RwLock::new(HashMap::new())),
+            rng,
             next_conn_id: Arc::new(AtomicU64::new(1)),
         }
     }

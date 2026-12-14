@@ -1274,17 +1274,7 @@
 
   function rollTokenInitiative(token: Token) {
     if (status !== 'connected') return;
-    const dexMod = Math.floor(((token.sheet?.dex ?? 10) - 10) / 2);
-    const roll = Math.floor(Math.random() * 20) + 1 + dexMod;
-    if (token.patrol_id) {
-      for (const t of tokens) {
-        if (t.patrol_id === token.patrol_id) {
-          socket.send({ type: 'update_token', id: t.id, initiative: roll });
-        }
-      }
-    } else {
-      socket.send({ type: 'update_token', id: token.id, initiative: roll });
-    }
+    socket.send({ type: 'roll_initiative', token_id: token.id });
   }
 
   function handleUploadAvatarFile(file: File) {
@@ -1700,41 +1690,20 @@
     });
   }
 
-  function handleRollSheetInitiative(token: Token, dexMod: number) {
-    if (status !== 'connected') return;
-    const roll = Math.floor(Math.random() * 20) + 1 + dexMod;
-    socket.send({ type: 'update_token', id: token.id, initiative: roll });
-    const formula = dexMod >= 0 ? `1d20+${dexMod}` : `1d20${dexMod}`;
-    socket.send({
-      type: 'chat',
-      sender: token.label,
-      text: `Iniciativa: ${roll} (${formula})`,
-    });
+  function handleRollSheetInitiative(token: Token) {
+    rollTokenInitiative(token);
   }
 
   function rollActionQuick(token: Token, act: SheetAction) {
     if (status !== 'connected') return;
 
-    // Si es una habilidad con recarga que está agotada, tirar 1d6 manual de recarga
+    // Si es una habilidad con recarga que está agotada, solicitar tirada 1d6 autoritativa al servidor
     if (act.recharge && act.recharged === false) {
-      const d6 = Math.floor(Math.random() * 6) + 1;
-      const minVal = act.recharge.startsWith('4') ? 4 : act.recharge.startsWith('5') ? 5 : 6;
-      const ok = d6 >= minVal;
       socket.send({
-        type: 'chat',
-        sender: token.label,
-        text: `🎲 Recarga ${act.name}: sacó ${d6} en 1d6 — ${ok ? '¡Habilidad recargada!' : 'sigue agotada.'}`,
+        type: 'roll_recharge',
+        token_id: token.id,
+        action_id: act.id,
       });
-      if (ok) {
-        const nextActions = token.sheet.actions.map((a) =>
-          a.id === act.id ? { ...a, recharged: true } : a
-        );
-        socket.send({
-          type: 'update_token',
-          id: token.id,
-          sheet: { ...token.sheet, actions: nextActions },
-        });
-      }
       return;
     }
 
@@ -3926,7 +3895,7 @@
           onAddTempHp={(amt) => addSelectedTempHp(amt)}
           onOpenSheet={() => (openSheetTokenId = selectedToken.id)}
           onRollFormula={handleRollFormula}
-          onRollInitiative={(dexMod) => handleRollSheetInitiative(selectedToken, dexMod)}
+          onRollInitiative={() => handleRollSheetInitiative(selectedToken)}
           onRollAction={(act) => rollActionQuick(selectedToken, act)}
           onRollMultiattack={() => rollMultiattack(selectedToken)}
           onCastSpell={(sp, consume) => handleCastSpellQuick(selectedToken, sp, consume)}
