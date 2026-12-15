@@ -170,6 +170,16 @@ export interface FogReveal {
   r: number;
 }
 
+export type FogMemoryShape =
+  | { kind: 'polygon'; points: DrawPoint[] }
+  | { kind: 'circle'; x: number; y: number; r: number };
+
+export interface FogMemorySnapshot {
+  scene_id: string;
+  revision: number;
+  shapes: FogMemoryShape[];
+}
+
 export type WallKind = 'wall' | 'door' | 'window';
 export type TemplateKind = 'circle' | 'cone' | 'cube' | 'line_aoe';
 
@@ -595,6 +605,8 @@ export type ClientMessage =
   | { type: 'set_fog'; enabled: boolean; explorer_mode: boolean }
   | { type: 'reveal_fog'; x: number; y: number; r: number }
   | { type: 'reset_fog' }
+  | { type: 'reset_fog_memory'; player_id?: string | null; scene_id?: string | null }
+  | { type: 'request_fog_memory'; scene_id?: string | null; player_id?: string | null }
   | { type: 'add_wall'; x1: number; y1: number; x2: number; y2: number; kind: WallKind }
   | { type: 'toggle_door'; id: string }
   | { type: 'remove_wall'; id: string }
@@ -693,6 +705,7 @@ export type ServerMessage =
       fog_enabled: boolean;
       fog_explorer: boolean;
       fog_reveals: FogReveal[];
+      fog_memory?: FogMemorySnapshot;
       walls: Wall[];
       templates: PinnedTemplate[];
       drawings: MapDrawing[];
@@ -753,6 +766,13 @@ export type ServerMessage =
       reveals: FogReveal[];
       reset_memory?: boolean;
     }
+  | {
+      type: 'fog_memory_updated';
+      scene_id: string;
+      revision: number;
+      reset?: boolean;
+      added_shapes?: FogMemoryShape[];
+    }
   | { type: 'walls_updated'; walls: Wall[] }
   | { type: 'templates_updated'; templates: PinnedTemplate[] }
   | { type: 'drawings_updated'; drawings: MapDrawing[] }
@@ -767,6 +787,7 @@ export type ServerMessage =
       fog_enabled: boolean;
       fog_explorer: boolean;
       fog_reveals: FogReveal[];
+      fog_memory?: FogMemorySnapshot;
       walls: Wall[];
       templates: PinnedTemplate[];
       drawings: MapDrawing[];

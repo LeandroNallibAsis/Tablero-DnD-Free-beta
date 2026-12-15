@@ -14,6 +14,7 @@ const UNKNOWN_CREATURE_LABEL: &str = "Criatura desconocida";
 /// Snapshot autoritativo del estado espacial de la escena usado para proyectar visibilidad.
 #[derive(Debug, Clone)]
 pub struct SceneVisibilitySnapshot {
+    pub scene_id: String,
     pub tokens: HashMap<String, Token>,
     pub walls: Vec<Wall>,
     pub grid: GridConfig,
@@ -476,6 +477,7 @@ pub fn filter_for_player(
             fog_enabled,
             fog_explorer,
             fog_reveals,
+            fog_memory,
             walls,
             templates,
             drawings,
@@ -501,6 +503,7 @@ pub fn filter_for_player(
                 welcome_layers
             };
             let snap = SceneVisibilitySnapshot {
+                scene_id: active_scene_id.clone(),
                 tokens: tokens.iter().map(|t| (t.id.clone(), t.clone())).collect(),
                 walls: walls.clone(),
                 grid: grid.clone(),
@@ -562,6 +565,7 @@ pub fn filter_for_player(
                 fog_enabled: *fog_enabled,
                 fog_explorer: *fog_explorer,
                 fog_reveals: fog_reveals.clone(),
+                fog_memory: fog_memory.clone(),
                 walls: walls.clone(),
                 templates: templates.clone(),
                 drawings: filtered_drawings,
@@ -590,6 +594,7 @@ pub fn filter_for_player(
             fog_enabled,
             fog_explorer,
             fog_reveals,
+            fog_memory,
             walls,
             templates,
             drawings,
@@ -607,6 +612,7 @@ pub fn filter_for_player(
                 switched_layers
             };
             let snap = SceneVisibilitySnapshot {
+                scene_id: active_scene_id.clone(),
                 tokens: tokens.iter().map(|t| (t.id.clone(), t.clone())).collect(),
                 walls: walls.clone(),
                 grid: grid.clone(),
@@ -631,6 +637,7 @@ pub fn filter_for_player(
                 fog_enabled: *fog_enabled,
                 fog_explorer: *fog_explorer,
                 fog_reveals: fog_reveals.clone(),
+                fog_memory: fog_memory.clone(),
                 walls: walls.clone(),
                 templates: templates.clone(),
                 drawings: drawings
@@ -861,6 +868,17 @@ pub fn filter_for_player(
             reveals: reveals.clone(),
             reset_memory: *reset_memory,
         }),
+        ServerMessage::FogMemoryUpdated {
+            scene_id,
+            revision,
+            reset,
+            added_shapes,
+        } => Some(ServerMessage::FogMemoryUpdated {
+            scene_id: scene_id.clone(),
+            revision: *revision,
+            reset: *reset,
+            added_shapes: added_shapes.clone(),
+        }),
         ServerMessage::WallsUpdated { walls } => Some(ServerMessage::WallsUpdated {
             walls: walls.clone(),
         }),
@@ -1056,6 +1074,12 @@ pub fn filter_broadcast_for_player(
 
     if identity.role.is_dm() {
         return vec![event.message.clone()];
+    }
+
+    if matches!(event.message, ServerMessage::FogMemoryUpdated { .. })
+        && !matches!(event.audience, RoomAudience::SpecificUsers(_))
+    {
+        return Vec::new();
     }
 
     if let ServerMessage::SceneSwitched { .. } = &event.message {

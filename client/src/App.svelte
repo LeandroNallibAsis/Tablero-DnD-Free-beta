@@ -38,6 +38,12 @@
     loadRoomSessionToken,
     saveRoomSessionToken,
   } from './lib/campaignSession';
+  import {
+    applyFogMemoryDelta,
+    applyFogMemorySnapshot,
+    createEmptyFogMemoryState,
+    type ClientFogMemoryState,
+  } from './lib/fogMemory';
   import type { MiniatureSpec } from './lib/models3d/miniaturesCatalog';
   import { sanitizeMediaUrl } from './lib/security';
   import { VttSocket, getApiBase, type ConnectionStatus } from './lib/ws';
@@ -213,6 +219,7 @@
   let fogExplorer = $state(true);
   let fogResetSeq = $state(0);
   let fogReveals = $state<FogReveal[]>([]);
+  let fogMemory = $state<ClientFogMemoryState>(createEmptyFogMemoryState());
   let walls = $state<Wall[]>([]);
   let templates = $state<PinnedTemplate[]>([]);
   let drawings = $state<MapDrawing[]>([]);
@@ -468,6 +475,8 @@
           fogEnabled = msg.fog_enabled;
           fogExplorer = msg.fog_explorer ?? true;
           fogReveals = msg.fog_reveals;
+          fogMemory = applyFogMemorySnapshot(msg.fog_memory, msg.active_scene_id);
+          fogResetSeq += 1;
           walls = msg.walls ?? [];
           templates = msg.templates ?? [];
           drawings = msg.drawings ?? [];
@@ -681,9 +690,21 @@
           fogExplorer = msg.explorer_mode ?? true;
           fogReveals = msg.reveals;
           if (msg.reset_memory) {
+            fogMemory = createEmptyFogMemoryState(activeSceneId);
             fogResetSeq += 1;
           }
           break;
+        case 'fog_memory_updated': {
+          const delta = applyFogMemoryDelta(fogMemory, msg, activeSceneId);
+          fogMemory = delta.state;
+          if (delta.fullRebuild) {
+            fogResetSeq += 1;
+          }
+          if (delta.needsResync && status === 'connected' && !effectiveIsGm) {
+            socket.send({ type: 'request_fog_memory', scene_id: activeSceneId });
+          }
+          break;
+        }
         case 'walls_updated':
           walls = msg.walls;
           break;
@@ -709,6 +730,8 @@
           fogEnabled = msg.fog_enabled;
           fogExplorer = msg.fog_explorer ?? true;
           fogReveals = msg.fog_reveals;
+          fogMemory = applyFogMemorySnapshot(msg.fog_memory, msg.active_scene_id);
+          fogResetSeq += 1;
           walls = msg.walls ?? [];
           templates = msg.templates ?? [];
           drawings = msg.drawings ?? [];
@@ -811,6 +834,7 @@
     fogEnabled = clean.fogEnabled;
     fogExplorer = clean.fogExplorer;
     fogReveals = clean.fogReveals;
+    fogMemory = clean.fogMemory;
     fogResetSeq += 1;
     layersState = clean.layersState;
     activeLayer = clean.activeLayer;
@@ -1831,6 +1855,12 @@
     openMenu = null;
   }
 
+  function handleResetFogMemory() {
+    if (status !== 'connected') return;
+    socket.send({ type: 'reset_fog_memory', scene_id: activeSceneId });
+    openMenu = null;
+  }
+
   function handleGridUpdate(partial: Partial<GridConfig>) {
     const next = { ...grid, ...partial };
     grid = next;
@@ -2839,6 +2869,13 @@
                 >
                   Cubrir todo de nuevo
                 </button>
+                <button
+                  class="btn secondary full"
+                  onclick={handleResetFogMemory}
+                  disabled={status !== 'connected' || !fogEnabled || !fogExplorer}
+                >
+                  Limpiar memoria explorada
+                </button>
               </div>
 
               <div class="panel-sep"></div>
@@ -3682,6 +3719,8 @@
         {fogExplorer}
         {fogResetSeq}
         {fogReveals}
+        {fogMemory}
+        isPreviewAsPlayer={isGm && viewAsPlayer}
         {walls}
         {templates}
         {drawings}

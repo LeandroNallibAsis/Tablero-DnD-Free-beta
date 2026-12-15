@@ -3,6 +3,7 @@ pub mod bestiary;
 pub mod compendium;
 pub mod db;
 pub mod dice;
+pub mod fog_memory;
 pub mod protocol;
 pub mod state;
 pub mod validation;
@@ -24,9 +25,10 @@ use crate::{
     ws::{
         create_asset_handler, create_campaign_handler, create_invite_handler,
         delete_asset_folder_handler, delete_asset_handler, delete_campaign_handler,
-        delete_compendium_handler, delete_manual_handler, dm_login_handler, get_session_handler,
-        import_manual_handler, join_invite_handler, list_asset_folders_handler,
-        list_assets_handler, list_campaigns_handler, list_compendium_handler, list_invites_handler,
+        delete_compendium_handler, delete_fog_memory_handler, delete_manual_handler,
+        dm_login_handler, get_fog_memory_handler, get_session_handler, import_manual_handler,
+        join_invite_handler, list_asset_folders_handler, list_assets_handler,
+        list_campaigns_handler, list_compendium_handler, list_invites_handler,
         list_manuals_handler, list_sessions_handler, logout_handler, revoke_invite_handler,
         revoke_session_handler, save_asset_folder_handler, toggle_manual_handler,
         upsert_compendium_handler, ws_handler,
@@ -81,6 +83,10 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/rooms/{room_id}/sessions/{session_id}",
             delete(revoke_session_handler),
+        )
+        .route(
+            "/api/rooms/{room_id}/scenes/{scene_id}/fog-memory",
+            get(get_fog_memory_handler).delete(delete_fog_memory_handler),
         )
         .route("/api/manuals", get(list_manuals_handler))
         .route("/api/manuals/import", post(import_manual_handler))

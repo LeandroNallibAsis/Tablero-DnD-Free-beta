@@ -1,6 +1,6 @@
 use crate::protocol::{
-    AmbientSettings, CharacterSheet, GridConfig, MapPin, MapProp, MonsterTemplate, TimedEffect,
-    Wall,
+    AmbientSettings, CharacterSheet, FogMemoryShape, GridConfig, MapPin, MapProp, MonsterTemplate,
+    TimedEffect, Wall,
 };
 
 pub const MAX_COORD: f64 = 1_000_000.0;
@@ -22,6 +22,8 @@ pub const MAX_ITEM_QTY: u32 = 1_000_000;
 pub const MAX_LABEL_LEN: usize = 200;
 pub const MAX_CHAT_LEN: usize = 4_000;
 pub const MAX_TEXT_LEN: usize = 16_000;
+pub const MAX_FOG_MEMORY_SHAPES: usize = 2_000;
+pub const MAX_FOG_MEMORY_POLYGON_VERTICES: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ValidationError {
@@ -425,6 +427,41 @@ pub fn validate_drawing(
     Ok(())
 }
 
+pub fn validate_fog_memory_shape(shape: &FogMemoryShape) -> Result<(), ValidationError> {
+    match shape {
+        FogMemoryShape::Circle { x, y, r } => {
+            validate_coord(*x, *y)?;
+            validate_finite_range(*r, 1.0, MAX_RADIUS, "r")?;
+            Ok(())
+        }
+        FogMemoryShape::Polygon { points } => {
+            if points.len() < 3 || points.len() > MAX_FOG_MEMORY_POLYGON_VERTICES {
+                return Err(ValidationError::invalid(format!(
+                    "El polígono de memoria debe tener entre 3 y {} vértices.",
+                    MAX_FOG_MEMORY_POLYGON_VERTICES
+                )));
+            }
+            for pt in points {
+                validate_coord(pt.x, pt.y)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+pub fn validate_fog_memory_shapes(shapes: &[FogMemoryShape]) -> Result<(), ValidationError> {
+    if shapes.len() > MAX_FOG_MEMORY_SHAPES {
+        return Err(ValidationError::invalid(format!(
+            "La memoria explorada excede el máximo de {} formas.",
+            MAX_FOG_MEMORY_SHAPES
+        )));
+    }
+    for shape in shapes {
+        validate_fog_memory_shape(shape)?;
+    }
+    Ok(())
+}
+
 pub fn validate_monster(m: &MonsterTemplate) -> Result<(), ValidationError> {
     validate_non_empty_text(&m.name, MAX_LABEL_LEN, "monster.name")?;
     if m.size == 0 || m.size > MAX_TOKEN_SIZE {
@@ -732,5 +769,65 @@ mod tests {
         assert!(parse_whisper_command("/w").is_err());
         assert!(parse_whisper_command("/w JugadorB").is_err());
         assert!(parse_whisper_command("/w \"Sin cerrar hola").is_err());
+    }
+
+    #[test]
+    fn fog_memory_shape_validation_rejects_invalid_geometry() {
+        use crate::protocol::DrawPoint;
+
+        assert!(
+            validate_fog_memory_shape(&FogMemoryShape::Circle {
+                x: f64::NAN,
+                y: 100.0,
+                r: 50.0,
+            })
+            .is_err()
+        );
+        assert!(
+            validate_fog_memory_shape(&FogMemoryShape::Circle {
+                x: 100.0,
+                y: f64::INFINITY,
+                r: 50.0,
+            })
+            .is_err()
+        );
+        assert!(
+            validate_fog_memory_shape(&FogMemoryShape::Circle {
+                x: 100.0,
+                y: 100.0,
+                r: 0.5,
+            })
+            .is_err()
+        );
+        assert!(
+            validate_fog_memory_shape(&FogMemoryShape::Polygon {
+                points: vec![DrawPoint { x: 0.0, y: 0.0 }, DrawPoint { x: 10.0, y: 0.0 }],
+            })
+            .is_err()
+        );
+
+        let too_many_pts = (0..=MAX_FOG_MEMORY_POLYGON_VERTICES)
+            .map(|i| DrawPoint {
+                x: i as f64,
+                y: (i % 2) as f64,
+            })
+            .collect();
+        assert!(
+            validate_fog_memory_shape(&FogMemoryShape::Polygon {
+                points: too_many_pts
+            })
+            .is_err()
+        );
+
+        assert!(
+            validate_fog_memory_shape(&FogMemoryShape::Polygon {
+                points: vec![
+                    DrawPoint { x: 0.0, y: 0.0 },
+                    DrawPoint { x: 50.0, y: 0.0 },
+                    DrawPoint { x: 50.0, y: 50.0 },
+                ],
+            })
+            .is_ok()
+        );
     }
 }

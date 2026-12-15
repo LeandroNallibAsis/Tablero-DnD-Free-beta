@@ -9,12 +9,14 @@ use crate::{
     },
     bestiary::builtin_srd_monsters,
     compendium::{builtin_compendium_entries, builtin_srd_manual},
+    fog_memory::merge_fog_memory_shapes,
     protocol::{
         AmbientSettings, AssetFolder, AssetItem, CampaignInfo, CharacterSheet, CompendiumEntry,
-        FogReveal, GridConfig, Handout, InviteSummary, LayerConfig, ManualInfo, MapDrawing,
-        MapPin, MapProp, MonsterTemplate, PinnedTemplate, SceneInfo, SessionSummary, SpawnZone,
-        Token, Wall,
+        FogMemoryShape, FogMemorySnapshot, FogReveal, GridConfig, Handout, InviteSummary,
+        LayerConfig, ManualInfo, MapDrawing, MapPin, MapProp, MonsterTemplate, PinnedTemplate,
+        SceneInfo, SessionSummary, SpawnZone, Token, Wall,
     },
+    validation::{validate_fog_memory_shape, MAX_FOG_MEMORY_SHAPES},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,6 +193,16 @@ impl Db {
             );
             CREATE INDEX IF NOT EXISTS idx_auth_sessions_room ON auth_sessions(room_id);
             CREATE INDEX IF NOT EXISTS idx_auth_sessions_player ON auth_sessions(player_id);
+            CREATE TABLE IF NOT EXISTS player_fog_memory (
+                room_id TEXT NOT NULL,
+                scene_id TEXT NOT NULL,
+                player_id TEXT NOT NULL,
+                revision INTEGER NOT NULL DEFAULT 0,
+                shapes_json TEXT NOT NULL DEFAULT '[]',
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                PRIMARY KEY (room_id, scene_id, player_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_player_fog_memory_room_scene ON player_fog_memory(room_id, scene_id);
             ",
         )?;
         // Migraciones seguras para tablas existentes
@@ -688,6 +700,11 @@ impl Db {
         }
         tx.execute("DELETE FROM tokens WHERE scene_id = ?1", params![scene_id])
             .ok()?;
+        tx.execute(
+            "DELETE FROM player_fog_memory WHERE room_id = ?1 AND scene_id = ?2",
+            params![room_id, scene_id],
+        )
+        .ok()?;
         let remaining = Self::list_scenes_inner(&tx, room_id);
         let fallback_id = remaining.first().map(|s| s.id.clone())?;
         tx.commit().ok()?;
@@ -838,6 +855,252 @@ impl Db {
                 room_id
             ],
         );
+    }
+
+    fn scene_belongs_to_room_inner(conn: &Connection, room_id: &str, scene_id: &str) -> bool {
+        if room_id.trim().is_empty() || scene_id.trim().is_empty() {
+            return false;
+        }
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM scenes WHERE id = ?1 AND room_id = ?2)",
+            params![scene_id, room_id],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+    }
+
+    fn parse_valid_fog_shapes(raw_json: &str) -> Vec<FogMemoryShape> {
+        let parsed: Vec<FogMemoryShape> = serde_json::from_str(raw_json).unwrap_or_default();
+        parsed
+            .into_iter()
+            .filter(|shape| validate_fog_memory_shape(shape).is_ok())
+            .take(MAX_FOG_MEMORY_SHAPES)
+            .collect()
+    }
+
+    pub fn scene_belongs_to_room(&self, room_id: &str, scene_id: &str) -> bool {
+        let conn = self.conn.lock().unwrap();
+        Self::scene_belongs_to_room_inner(&conn, room_id, scene_id)
+    }
+
+    pub fn player_belongs_to_room(&self, room_id: &str, player_id: &str) -> bool {
+        if room_id.trim().is_empty() || player_id.trim().is_empty() {
+            return false;
+        }
+        let conn = self.conn.lock().unwrap();
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM room_players WHERE id = ?1 AND room_id = ?2)",
+            params![player_id, room_id],
+            |r| r.get::<_, bool>(0),
+        )
+        .unwrap_or(false)
+    }
+
+    pub fn load_player_fog_memory(
+        &self,
+        room_id: &str,
+        scene_id: &str,
+        player_id: &str,
+    ) -> FogMemorySnapshot {
+        if player_id.trim().is_empty() {
+            return FogMemorySnapshot {
+                scene_id: scene_id.to_string(),
+                revision: 0,
+                shapes: Vec::new(),
+            };
+        }
+        let conn = self.conn.lock().unwrap();
+        if !Self::scene_belongs_to_room_inner(&conn, room_id, scene_id) {
+            return FogMemorySnapshot::default();
+        }
+        let row: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT revision, shapes_json FROM player_fog_memory WHERE room_id = ?1 AND scene_id = ?2 AND player_id = ?3",
+                params![room_id, scene_id, player_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+
+        match row {
+            Some((rev, json)) => FogMemorySnapshot {
+                scene_id: scene_id.to_string(),
+                revision: rev.max(0) as u64,
+                shapes: Self::parse_valid_fog_shapes(&json),
+            },
+            None => FogMemorySnapshot {
+                scene_id: scene_id.to_string(),
+                revision: 0,
+                shapes: Vec::new(),
+            },
+        }
+    }
+
+    pub fn list_scene_fog_memory(
+        &self,
+        room_id: &str,
+        scene_id: &str,
+    ) -> Vec<(String, FogMemorySnapshot)> {
+        let conn = self.conn.lock().unwrap();
+        if !Self::scene_belongs_to_room_inner(&conn, room_id, scene_id) {
+            return Vec::new();
+        }
+        let Ok(mut stmt) = conn.prepare(
+            "SELECT player_id, revision, shapes_json
+             FROM player_fog_memory
+             WHERE room_id = ?1 AND scene_id = ?2
+             ORDER BY player_id ASC",
+        ) else {
+            return Vec::new();
+        };
+        let rows = stmt
+            .query_map(params![room_id, scene_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })
+            .ok();
+        let Some(rows) = rows else {
+            return Vec::new();
+        };
+        rows.filter_map(|res| res.ok())
+            .map(|(player_id, rev, json)| {
+                let snap = FogMemorySnapshot {
+                    scene_id: scene_id.to_string(),
+                    revision: rev.max(0) as u64,
+                    shapes: Self::parse_valid_fog_shapes(&json),
+                };
+                (player_id, snap)
+            })
+            .collect()
+    }
+
+    pub fn merge_player_fog_memory(
+        &self,
+        room_id: &str,
+        scene_id: &str,
+        player_id: &str,
+        new_shapes: &[FogMemoryShape],
+    ) -> Option<(u64, Vec<FogMemoryShape>)> {
+        if new_shapes.is_empty() || player_id.trim().is_empty() {
+            return None;
+        }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().ok()?;
+        if !Self::scene_belongs_to_room_inner(&tx, room_id, scene_id) {
+            return None;
+        }
+        let current: Option<(i64, String)> = tx
+            .query_row(
+                "SELECT revision, shapes_json
+                 FROM player_fog_memory
+                 WHERE room_id = ?1 AND scene_id = ?2 AND player_id = ?3",
+                params![room_id, scene_id, player_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .unwrap_or(None);
+
+        let (current_rev, mut existing) = match current {
+            Some((rev, json)) => (rev.max(0) as u64, Self::parse_valid_fog_shapes(&json)),
+            None => (0u64, Vec::new()),
+        };
+
+        let added = merge_fog_memory_shapes(&mut existing, new_shapes);
+        if added.is_empty() {
+            return None;
+        }
+
+        let next_rev = current_rev.saturating_add(1);
+        let next_json = serde_json::to_string(&existing).ok()?;
+        let now = now_unix_secs();
+        tx.execute(
+            "INSERT INTO player_fog_memory (room_id, scene_id, player_id, revision, shapes_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(room_id, scene_id, player_id) DO UPDATE SET
+                 revision = excluded.revision,
+                 shapes_json = excluded.shapes_json,
+                 updated_at = excluded.updated_at",
+            params![room_id, scene_id, player_id, next_rev as i64, next_json, now],
+        )
+        .ok()?;
+        tx.commit().ok()?;
+        Some((next_rev, added))
+    }
+
+    pub fn reset_fog_memory(
+        &self,
+        room_id: &str,
+        scene_id: &str,
+        target_player_id: Option<&str>,
+    ) -> Option<Vec<(String, u64)>> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().ok()?;
+        if !Self::scene_belongs_to_room_inner(&tx, room_id, scene_id) {
+            return None;
+        }
+        let now = now_unix_secs();
+        if let Some(pid) = target_player_id {
+            let trimmed = pid.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let current_rev: u64 = tx
+                .query_row(
+                    "SELECT revision FROM player_fog_memory WHERE room_id = ?1 AND scene_id = ?2 AND player_id = ?3",
+                    params![room_id, scene_id, trimmed],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+                .unwrap_or(None)
+                .map(|v| v.max(0) as u64)
+                .unwrap_or(0);
+            let next_rev = current_rev.saturating_add(1);
+            tx.execute(
+                "INSERT INTO player_fog_memory (room_id, scene_id, player_id, revision, shapes_json, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, '[]', ?5)
+                 ON CONFLICT(room_id, scene_id, player_id) DO UPDATE SET
+                     revision = excluded.revision,
+                     shapes_json = '[]',
+                     updated_at = excluded.updated_at",
+                params![room_id, scene_id, trimmed, next_rev as i64, now],
+            )
+            .ok()?;
+            tx.commit().ok()?;
+            return Some(vec![(trimmed.to_string(), next_rev)]);
+        }
+
+        let players: Vec<(String, u64)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT player_id, revision FROM player_fog_memory WHERE room_id = ?1 AND scene_id = ?2",
+                )
+                .ok()?;
+            let rows = stmt
+                .query_map(params![room_id, scene_id], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })
+                .ok()?;
+            rows.filter_map(|res| res.ok())
+                .map(|(pid, rev)| (pid, rev.max(0) as u64))
+                .collect()
+        };
+        tx.execute(
+            "UPDATE player_fog_memory
+             SET revision = revision + 1, shapes_json = '[]', updated_at = ?1
+             WHERE room_id = ?2 AND scene_id = ?3",
+            params![now, room_id, scene_id],
+        )
+        .ok()?;
+        tx.commit().ok()?;
+        Some(
+            players
+                .into_iter()
+                .map(|(pid, rev)| (pid, rev.saturating_add(1)))
+                .collect(),
+        )
     }
 
     pub fn save_weather(&self, room_id: &str, scene_id: &str, weather: &str) {
@@ -1343,10 +1606,8 @@ impl Db {
     pub fn delete_campaign(&self, room_id: &str) {
         let mut conn = self.conn.lock().unwrap();
         if let Ok(tx) = conn.transaction() {
-            let _ = tx.execute(
-                "DELETE FROM tokens WHERE scene_id IN (SELECT id FROM scenes WHERE room_id = ?1)",
-                params![room_id],
-            );
+            let _ = tx.execute("DELETE FROM tokens WHERE scene_id IN (SELECT id FROM scenes WHERE room_id = ?1)", params![room_id]);
+            let _ = tx.execute("DELETE FROM player_fog_memory WHERE room_id = ?1", params![room_id]);
             let _ = tx.execute("DELETE FROM scenes WHERE room_id = ?1", params![room_id]);
             let _ = tx.execute("DELETE FROM handouts WHERE room_id = ?1", params![room_id]);
             let _ = tx.execute("DELETE FROM auth_sessions WHERE room_id = ?1", params![room_id]);

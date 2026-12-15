@@ -318,6 +318,23 @@ pub struct FogReveal {
     pub r: f64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FogMemoryShape {
+    Polygon { points: Vec<DrawPoint> },
+    Circle { x: f64, y: f64, r: f64 },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct FogMemorySnapshot {
+    #[serde(default)]
+    pub scene_id: String,
+    #[serde(default)]
+    pub revision: u64,
+    #[serde(default)]
+    pub shapes: Vec<FogMemoryShape>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Wall {
     pub id: String,
@@ -344,7 +361,7 @@ pub struct PinnedTemplate {
     pub label: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct DrawPoint {
     pub x: f64,
     pub y: f64,
@@ -949,6 +966,18 @@ pub enum ClientMessage {
     },
     RevealFog { x: f64, y: f64, r: f64 },
     ResetFog,
+    ResetFogMemory {
+        #[serde(default)]
+        player_id: Option<String>,
+        #[serde(default)]
+        scene_id: Option<String>,
+    },
+    RequestFogMemory {
+        #[serde(default)]
+        scene_id: Option<String>,
+        #[serde(default)]
+        player_id: Option<String>,
+    },
     AddWall {
         x1: f64,
         y1: f64,
@@ -1120,6 +1149,8 @@ pub enum ServerMessage {
         #[serde(default = "default_true")]
         fog_explorer: bool,
         fog_reveals: Vec<FogReveal>,
+        #[serde(default)]
+        fog_memory: FogMemorySnapshot,
         walls: Vec<Wall>,
         #[serde(default)]
         templates: Vec<PinnedTemplate>,
@@ -1253,6 +1284,14 @@ pub enum ServerMessage {
         #[serde(default)]
         reset_memory: bool,
     },
+    FogMemoryUpdated {
+        scene_id: String,
+        revision: u64,
+        #[serde(default)]
+        reset: bool,
+        #[serde(default)]
+        added_shapes: Vec<FogMemoryShape>,
+    },
     WallsUpdated {
         walls: Vec<Wall>,
     },
@@ -1279,6 +1318,8 @@ pub enum ServerMessage {
         #[serde(default = "default_true")]
         fog_explorer: bool,
         fog_reveals: Vec<FogReveal>,
+        #[serde(default)]
+        fog_memory: FogMemorySnapshot,
         walls: Vec<Wall>,
         #[serde(default)]
         templates: Vec<PinnedTemplate>,

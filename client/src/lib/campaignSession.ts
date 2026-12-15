@@ -23,6 +23,7 @@ import type {
   WeatherType,
 } from './protocol';
 import type { ConnectionStatus } from './ws';
+import type { ClientFogMemoryState } from './fogMemory';
 
 export interface SessionChatEntry {
   sender: string;
@@ -136,6 +137,7 @@ export interface CleanCampaignSessionState {
   fogEnabled: boolean;
   fogExplorer: boolean;
   fogReveals: FogReveal[];
+  fogMemory: ClientFogMemoryState;
   layersState: Record<string, LayerConfig>;
   activeLayer: TokenLayer;
   cameraLocked: boolean;
@@ -235,6 +237,7 @@ export function createCleanCampaignSessionState(roomId: string): CleanCampaignSe
     fogEnabled: false,
     fogExplorer: true,
     fogReveals: [],
+    fogMemory: { sceneId: '', revision: 0, shapes: [] },
     layersState: {},
     activeLayer: 'tokens',
     cameraLocked: false,
