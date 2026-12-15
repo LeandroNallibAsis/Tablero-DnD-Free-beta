@@ -395,6 +395,7 @@ fn geometry_boundary_distances_and_footprint() {
         y2: 215.0, // bloquea el centro (y=200), deja libre y=235..240
         kind: "wall".into(),
         open: false,
+        ..Default::default()
     };
     assert!(can_observer_see_token(
         &observer,
@@ -412,6 +413,7 @@ fn geometry_boundary_distances_and_footprint() {
         y2: 400.0,
         kind: "wall".into(),
         open: false,
+        ..Default::default()
     };
     assert!(!can_observer_see_token(
         &observer,
@@ -441,6 +443,7 @@ fn geometry_invalid_coordinates_and_coincident_segments() {
         y2: 0.0,
         kind: "wall".into(),
         open: false,
+        ..Default::default()
     };
     assert!(segment_blocked_by_walls(0.0, 0.0, 50.0, 50.0, &[bad_wall]));
 
@@ -453,6 +456,7 @@ fn geometry_invalid_coordinates_and_coincident_segments() {
         y2: 100.0,
         kind: "wall".into(),
         open: false,
+        ..Default::default()
     };
     assert!(!line_of_sight_clear(
         0.0,
@@ -486,6 +490,7 @@ fn geometry_invalid_coordinates_and_coincident_segments() {
         y2: 200.0,
         kind: "window".into(),
         open: false,
+        ..Default::default()
     };
     let open_door = Wall {
         id: "door-open".into(),
@@ -495,6 +500,7 @@ fn geometry_invalid_coordinates_and_coincident_segments() {
         y2: 200.0,
         kind: "door".into(),
         open: true,
+        ..Default::default()
     };
     let closed_door = Wall {
         id: "door-closed".into(),
@@ -504,6 +510,7 @@ fn geometry_invalid_coordinates_and_coincident_segments() {
         y2: 200.0,
         kind: "door".into(),
         open: false,
+        ..Default::default()
     };
     assert!(line_of_sight_clear(50.0, 100.0, 150.0, 100.0, &[window]));
     assert!(line_of_sight_clear(50.0, 100.0, 150.0, 100.0, &[open_door]));
@@ -722,6 +729,7 @@ async fn fog_spatial_range_angle_and_wall_semantics() {
             y2: 240.0,
             kind: "wall".into(),
             open: false,
+            ..Default::default()
         },
         Wall {
             id: "w-door".into(),
@@ -731,6 +739,7 @@ async fn fog_spatial_range_angle_and_wall_semantics() {
             y2: 240.0,
             kind: "door".into(),
             open: false,
+            ..Default::default()
         },
     ];
     *room.walls.write().await = walls.clone();
@@ -1292,6 +1301,7 @@ async fn two_players_receive_independent_spatial_projections() {
         y2: 500.0,
         kind: "door".into(),
         open: false,
+        ..Default::default()
     };
     *room.walls.write().await = vec![door.clone()];
     state.db.save_walls("mesa-s2a-2p", &scene_id, &[door]);

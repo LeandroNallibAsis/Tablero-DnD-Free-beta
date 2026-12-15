@@ -356,6 +356,22 @@ pub fn validate_wall(
     Ok(())
 }
 
+/// Normaliza invariantes de estado en un muro o puerta (`locked` implica cerrada,
+/// `!secret` implica `!revealed`, y los muros/ventanas no-puerta no quedan abiertos ni bloqueados).
+pub fn normalize_wall_state(w: &mut Wall) {
+    w.kind = w.kind.trim().to_ascii_lowercase();
+    if w.kind != "door" {
+        w.open = false;
+        w.locked = false;
+    }
+    if w.locked {
+        w.open = false;
+    }
+    if !w.secret {
+        w.revealed = false;
+    }
+}
+
 pub fn validate_ambience(amb: &AmbientSettings) -> Result<(), ValidationError> {
     validate_finite_range(amb.sun_angle, 0.0, 360.0, "ambience.sun_angle")?;
     validate_finite_range(amb.light_intensity, 0.0, 10.0, "ambience.light_intensity")?;
@@ -712,6 +728,7 @@ mod tests {
             y2: 200.0,
             kind: "wall".into(),
             open: false,
+            ..Default::default()
         };
         assert!(movement_blocked_by_walls(
             50.0,

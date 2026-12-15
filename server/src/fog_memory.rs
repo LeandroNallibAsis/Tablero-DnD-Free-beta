@@ -1630,6 +1630,7 @@ mod tests {
             y2: 350.0,
             kind: "wall".to_string(),
             open: false,
+            ..Default::default()
         };
         let poly_wall = compute_visibility_polygon(
             200.0,
@@ -1702,6 +1703,7 @@ mod tests {
             y2: 1000.0,
             kind: "wall".to_string(),
             open: false,
+            ..Default::default()
         };
 
         // 1 & 2: Muro vertical largo con ambos extremos muy lejos del radio 180, visión 360°
@@ -1752,6 +1754,7 @@ mod tests {
             y2: 200.0,
             kind: "wall".to_string(),
             open: false,
+            ..Default::default()
         };
         let poly_partial =
             compute_visibility_polygon(200.0, 200.0, 180.0, &[partial_wall], 0.0, 360.0);
@@ -1767,6 +1770,7 @@ mod tests {
             y2: 1000.0,
             kind: "wall".to_string(),
             open: false,
+            ..Default::default()
         };
         let poly_far = compute_visibility_polygon(200.0, 200.0, 180.0, &[far_wall], 0.0, 360.0);
         assert!(is_point_in_polygon(360.0, 200.0, &poly_far));
@@ -1792,6 +1796,7 @@ mod tests {
             y2: -1000.0,
             kind: "wall".to_string(),
             open: false,
+            ..Default::default()
         };
         let poly_diag = compute_visibility_polygon(200.0, 200.0, 180.0, &[long_diag], 0.0, 360.0);
         assert!(is_point_in_polygon(180.0, 180.0, &poly_diag));
@@ -1872,6 +1877,7 @@ mod tests {
                 y2: cy + ty * 4.0,
                 kind: "wall".to_string(),
                 open: false,
+                ..Default::default()
             });
             behind_points.push((
                 500.0 + (dist + 12.0) * a.cos(),
@@ -2294,6 +2300,7 @@ mod tests {
             y2: 2000.0,
             kind: "wall".to_string(),
             open: false,
+            ..Default::default()
         });
         for i in 0..499 {
             let x = 800.0 + (i as f64) * 15.0;
@@ -2305,6 +2312,7 @@ mod tests {
                 y2: 400.0,
                 kind: "wall".to_string(),
                 open: false,
+                ..Default::default()
             });
         }
         let start = Instant::now();
@@ -2331,6 +2339,7 @@ mod tests {
             y2: 100.0,
             kind: "wall".to_string(),
             open: false,
+            ..Default::default()
         };
         assert!(
             compute_visibility_polygon(100.0, 100.0, 150.0, &[bad_wall], 0.0, 360.0).is_empty()

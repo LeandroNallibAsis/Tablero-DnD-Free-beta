@@ -93,6 +93,35 @@ pub fn normalize_angle_rad(angle: f64) -> f64 {
     res
 }
 
+/// Indica si un muro o puerta es visible para jugadores (las puertas/muros secretos no revelados son inexistentes).
+pub fn is_wall_visible_to_players(wall: &Wall) -> bool {
+    !wall.secret || wall.revealed
+}
+
+/// Proyecta un muro o puerta para un jugador, omitiendo secretos no revelados y limpiando metadatos privados del DM.
+pub fn project_wall_for_player(wall: &Wall) -> Option<Wall> {
+    if !is_wall_visible_to_players(wall) {
+        return None;
+    }
+    Some(Wall {
+        id: wall.id.clone(),
+        x1: wall.x1,
+        y1: wall.y1,
+        x2: wall.x2,
+        y2: wall.y2,
+        kind: wall.kind.clone(),
+        open: wall.open,
+        locked: wall.locked,
+        secret: false,
+        revealed: false,
+    })
+}
+
+/// Proyecta la lista de muros y puertas para un jugador.
+pub fn project_walls_for_player(walls: &[Wall]) -> Vec<Wall> {
+    walls.iter().filter_map(project_wall_for_player).collect()
+}
+
 /// Indica si un muro o portal bloquea la línea de visión.
 /// Las ventanas y puertas abiertas no bloquean la visión; muros sólidos y puertas cerradas sí.
 pub fn wall_blocks_vision(wall: &Wall) -> bool {
@@ -566,7 +595,7 @@ pub fn filter_for_player(
                 fog_explorer: *fog_explorer,
                 fog_reveals: fog_reveals.clone(),
                 fog_memory: fog_memory.clone(),
-                walls: walls.clone(),
+                walls: project_walls_for_player(walls),
                 templates: templates.clone(),
                 drawings: filtered_drawings,
                 weather: weather.clone(),
@@ -638,7 +667,7 @@ pub fn filter_for_player(
                 fog_explorer: *fog_explorer,
                 fog_reveals: fog_reveals.clone(),
                 fog_memory: fog_memory.clone(),
-                walls: walls.clone(),
+                walls: project_walls_for_player(walls),
                 templates: templates.clone(),
                 drawings: drawings
                     .iter()
@@ -880,8 +909,9 @@ pub fn filter_for_player(
             added_shapes: added_shapes.clone(),
         }),
         ServerMessage::WallsUpdated { walls } => Some(ServerMessage::WallsUpdated {
-            walls: walls.clone(),
+            walls: project_walls_for_player(walls),
         }),
+        ServerMessage::WallRemoved { id } => Some(ServerMessage::WallRemoved { id: id.clone() }),
         ServerMessage::TemplatesUpdated { templates } => Some(ServerMessage::TemplatesUpdated {
             templates: templates.clone(),
         }),
@@ -1379,6 +1409,7 @@ pub fn filter_broadcast_for_player(
         }
         ServerMessage::FogUpdated { .. }
         | ServerMessage::WallsUpdated { .. }
+        | ServerMessage::WallRemoved { .. }
         | ServerMessage::GridUpdated { .. }
         | ServerMessage::LayerStateUpdated { .. } => {
             if let Some(base) = filter_for_player(

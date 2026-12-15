@@ -385,6 +385,7 @@
     fog_reveal: 'Revelar Niebla',
     wall: 'Muro sólido',
     door: 'Puerta interactiva',
+    secret_door: 'Puerta secreta',
     window: 'Ventana',
     draw_free: 'Pincel libre',
     draw_text: 'Texto en mapa',
@@ -707,6 +708,9 @@
         }
         case 'walls_updated':
           walls = msg.walls;
+          break;
+        case 'wall_removed':
+          walls = walls.filter((w) => w.id !== msg.id);
           break;
         case 'templates_updated':
           templates = msg.templates;
@@ -1314,10 +1318,38 @@
     y1: number,
     x2: number,
     y2: number,
-    kind: WallKind
+    kind: WallKind,
+    options?: { locked?: boolean; secret?: boolean }
   ) {
     if (status !== 'connected') return;
-    socket.send({ type: 'add_wall', x1, y1, x2, y2, kind });
+    socket.send({
+      type: 'add_wall',
+      x1,
+      y1,
+      x2,
+      y2,
+      kind,
+      ...(options?.locked ? { locked: true } : {}),
+      ...(options?.secret ? { secret: true } : {}),
+    });
+  }
+
+  function handleUpdateWall(
+    id: string,
+    patch: {
+      open?: boolean;
+      locked?: boolean;
+      secret?: boolean;
+      revealed?: boolean;
+    }
+  ) {
+    if (status !== 'connected' || !effectiveIsGm) return;
+    socket.send({ type: 'update_wall', id, ...patch });
+  }
+
+  function handleRemoveWall(id: string) {
+    if (status !== 'connected' || !effectiveIsGm) return;
+    socket.send({ type: 'remove_wall', id });
   }
 
   function handleToggleDoor(id: string) {
@@ -2898,11 +2930,88 @@
                 </button>
                 <button
                   class="btn secondary full"
+                  onclick={() => selectTool('secret_door')}
+                  disabled={status !== 'connected'}
+                >
+                  🕵️ Dibujar puerta secreta
+                </button>
+                <button
+                  class="btn secondary full"
                   onclick={() => selectTool('window')}
                   disabled={status !== 'connected'}
                 >
                   🪟 Dibujar ventana (pasa luz)
                 </button>
+                {#if walls.some((w) => (w.kind ?? 'wall') === 'door')}
+                  <div class="door-admin-list" style="display:flex;flex-direction:column;gap:4px;margin-top:6px;">
+                    {#each walls.filter((w) => (w.kind ?? 'wall') === 'door') as d, idx (d.id)}
+                      <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;font-size:12px;padding:3px 6px;border-radius:6px;background:rgba(15,23,42,0.45);">
+                        <span title={d.id}>
+                          {d.secret ? (d.revealed ? '👁️' : '🕵️') : d.locked ? '🔒' : d.open ? '🔓' : '🚪'}
+                          #{idx + 1}
+                        </span>
+                        <div style="display:flex;gap:3px;flex-wrap:wrap;">
+                          <button
+                            class="btn secondary"
+                            style="padding:2px 6px;font-size:11px;"
+                            title={d.open ? 'Cerrar' : 'Abrir'}
+                            onclick={() => handleToggleDoor(d.id)}
+                            disabled={status !== 'connected'}
+                          >
+                            {d.open ? 'Cerrar' : 'Abrir'}
+                          </button>
+                          <button
+                            class="btn secondary"
+                            style="padding:2px 6px;font-size:11px;"
+                            title={d.locked ? 'Desbloquear' : 'Bloquear'}
+                            onclick={() =>
+                              handleUpdateWall(d.id, {
+                                locked: !d.locked,
+                                ...(!d.locked ? { open: false } : {}),
+                              })}
+                            disabled={status !== 'connected'}
+                          >
+                            {d.locked ? '🔓' : '🔒'}
+                          </button>
+                          {#if d.secret}
+                            <button
+                              class="btn secondary"
+                              style="padding:2px 6px;font-size:11px;"
+                              title={d.revealed ? 'Ocultar de jugadores' : 'Revelar a jugadores'}
+                              onclick={() =>
+                                handleUpdateWall(d.id, { revealed: !d.revealed })}
+                              disabled={status !== 'connected'}
+                            >
+                              {d.revealed ? 'Ocultar' : 'Revelar'}
+                            </button>
+                          {/if}
+                          <button
+                            class="btn secondary"
+                            style="padding:2px 6px;font-size:11px;"
+                            title={d.secret ? 'Convertir en puerta normal' : 'Convertir en secreta'}
+                            onclick={() =>
+                              handleUpdateWall(d.id, {
+                                secret: !d.secret,
+                                revealed: false,
+                              })}
+                            disabled={status !== 'connected'}
+                          >
+                            {d.secret ? 'Normal' : 'Secreta'}
+                          </button>
+                          <button
+                            class="btn danger-outline"
+                            style="padding:2px 6px;font-size:11px;"
+                            title="Eliminar puerta"
+                            onclick={() => handleRemoveWall(d.id)}
+                            disabled={status !== 'connected'}
+                          >
+                            ✕
+                          </button>
+                        </div>
+                      </div>
+                    {/each}
+                  </div>
+                {/if}
                 {#if walls.length > 0}
                   <button
                     class="btn danger-outline full"

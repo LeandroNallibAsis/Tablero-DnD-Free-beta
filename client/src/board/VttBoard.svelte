@@ -53,6 +53,7 @@
     | 'fog_reveal'
     | 'wall'
     | 'door'
+    | 'secret_door'
     | 'window'
     | 'draw_free'
     | 'draw_text'
@@ -114,7 +115,14 @@
     onUnauthorizedDrag?: (label: string) => void;
     onPingMap: (x: number, y: number) => void;
     onRevealFog: (x: number, y: number, r: number) => void;
-    onAddWall: (x1: number, y1: number, x2: number, y2: number, kind: WallKind) => void;
+    onAddWall: (
+      x1: number,
+      y1: number,
+      x2: number,
+      y2: number,
+      kind: WallKind,
+      options?: { locked?: boolean; secret?: boolean }
+    ) => void;
     onToggleDoor: (id: string) => void;
     onAddTemplate: (tpl: {
       kind: TemplateKind;
@@ -582,6 +590,7 @@
         const isBarrier =
           activeMeasureTool === 'wall' ||
           activeMeasureTool === 'door' ||
+          activeMeasureTool === 'secret_door' ||
           activeMeasureTool === 'window';
         const startX =
           isBarrier && !e.ctrlKey ? Math.round(localPos.x / 25) * 25 : localPos.x;
@@ -630,6 +639,7 @@
         const isBarrier =
           activeMeasureTool === 'wall' ||
           activeMeasureTool === 'door' ||
+          activeMeasureTool === 'secret_door' ||
           activeMeasureTool === 'window';
         const endX =
           isBarrier && !e.ctrlKey ? Math.round(localPos.x / 25) * 25 : localPos.x;
@@ -730,16 +740,23 @@
         } else if (
           activeMeasureTool === 'wall' ||
           activeMeasureTool === 'door' ||
+          activeMeasureTool === 'secret_door' ||
           activeMeasureTool === 'window'
         ) {
           if (dist >= 10) {
-            onAddWall(
-              rulerStart.x,
-              rulerStart.y,
-              rulerEnd.x,
-              rulerEnd.y,
-              activeMeasureTool
-            );
+            if (activeMeasureTool === 'secret_door') {
+              onAddWall(rulerStart.x, rulerStart.y, rulerEnd.x, rulerEnd.y, 'door', {
+                secret: true,
+              });
+            } else {
+              onAddWall(
+                rulerStart.x,
+                rulerStart.y,
+                rulerEnd.x,
+                rulerEnd.y,
+                activeMeasureTool
+              );
+            }
           }
         } else if (activeMeasureTool === 'draw_free') {
           if (freehandPoints.length >= 2) {
@@ -1673,15 +1690,27 @@
       const kind = w.kind ?? 'wall';
 
       if (gmMode) {
+        const isSecretHidden = Boolean(w.secret && !w.revealed);
         const col =
           kind === 'door'
-            ? w.open
-              ? 0x22c55e
-              : 0xf59e0b
+            ? isSecretHidden
+              ? 0xa855f7
+              : w.locked
+                ? 0xef4444
+                : w.open
+                  ? 0x22c55e
+                  : 0xf59e0b
             : kind === 'window'
               ? 0x38bdf8
               : 0xc084fc;
-        const alpha = kind === 'door' && w.open ? 0.4 : kind === 'window' ? 0.65 : 0.9;
+        const alpha =
+          kind === 'door' && w.open
+            ? 0.4
+            : isSecretHidden
+              ? 0.65
+              : kind === 'window'
+                ? 0.65
+                : 0.9;
         wallGraphics
           .moveTo(w.x1, w.y1)
           .lineTo(w.x2, w.y2)
@@ -1690,8 +1719,12 @@
         wallGraphics.circle(w.x2, w.y2, 3.5).fill(col);
       }
 
-      // Botón interactivo sobre cada puerta para abrir/cerrar en vivo
+      // Botón interactivo sobre cada puerta visible para abrir/cerrar en vivo
       if (kind === 'door') {
+        const isSecretHidden = Boolean(w.secret && !w.revealed);
+        // Defensa adicional en cliente: el servidor ya omite puertas secretas no reveladas para jugadores
+        if (!gmMode && isSecretHidden) continue;
+
         const mx = (w.x1 + w.x2) / 2;
         const my = (w.y1 + w.y2) / 2;
 
@@ -1710,17 +1743,24 @@
           btn.x = mx;
           btn.y = my;
           btn.eventMode = 'static';
-          btn.cursor = 'pointer';
+          btn.cursor = !gmMode && w.locked ? 'not-allowed' : 'pointer';
           btn.hitArea = new Circle(0, 0, 12);
 
+          const bgColor = isSecretHidden
+            ? 0x7e22ce
+            : w.locked
+              ? 0xb91c1c
+              : w.open
+                ? 0x15803d
+                : 0xd97706;
           const bg = new Graphics();
           bg.circle(0, 0, 10)
-            .fill(w.open ? 0x15803d : 0xd97706)
-            .stroke({ width: 2, color: 0xf8fafc });
+            .fill(bgColor)
+            .stroke({ width: 2, color: isSecretHidden ? 0xe9d5ff : 0xf8fafc });
           btn.addChild(bg);
 
           const icon = new Text({
-            text: w.open ? '🔓' : '🚪',
+            text: isSecretHidden ? '🕵️' : w.locked ? '🔒' : w.open ? '🔓' : '🚪',
             style: { fontSize: 11 },
           });
           icon.anchor.set(0.5);
@@ -1729,6 +1769,7 @@
           btn.on('pointerdown', (e) => {
             if (e.button !== 0) return;
             e.stopPropagation();
+            if (!gmMode && w.locked) return;
             onToggleDoor(w.id);
           });
 
@@ -2137,20 +2178,25 @@
     if (
       activeMeasureTool === 'wall' ||
       activeMeasureTool === 'door' ||
+      activeMeasureTool === 'secret_door' ||
       activeMeasureTool === 'window'
     ) {
       const col =
-        activeMeasureTool === 'door'
-          ? 0xf59e0b
-          : activeMeasureTool === 'window'
-            ? 0x38bdf8
-            : 0xc084fc;
+        activeMeasureTool === 'secret_door'
+          ? 0xa855f7
+          : activeMeasureTool === 'door'
+            ? 0xf59e0b
+            : activeMeasureTool === 'window'
+              ? 0x38bdf8
+              : 0xc084fc;
       const name =
-        activeMeasureTool === 'door'
-          ? 'Puerta'
-          : activeMeasureTool === 'window'
-            ? 'Ventana'
-            : 'Muro';
+        activeMeasureTool === 'secret_door'
+          ? 'Puerta secreta'
+          : activeMeasureTool === 'door'
+            ? 'Puerta'
+            : activeMeasureTool === 'window'
+              ? 'Ventana'
+              : 'Muro';
       rulerGraphics
         .moveTo(rulerStart.x, rulerStart.y)
         .lineTo(endX, endY)

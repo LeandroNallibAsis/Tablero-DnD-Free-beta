@@ -48,11 +48,11 @@ use crate::{
         validate_character_sheet, validate_coord, validate_display_2d, validate_display_3d,
         validate_drawing, validate_finite_range, validate_grid, validate_layer, validate_monster,
         validate_non_empty_text, validate_pin, validate_prop, validate_team, validate_template,
-        validate_text_len, validate_timed_effects, validate_wall,
+        validate_text_len, validate_timed_effects, validate_wall, normalize_wall_state,
     },
     visibility::{
         PlayerCombatView, RoomChatVisibility, SceneVisibilitySnapshot, filter_broadcast_for_player,
-        filter_for_player, is_layer_hidden_for_players, is_token_owned_by,
+        filter_for_player, is_layer_hidden_for_players, is_token_owned_by, is_wall_visible_to_players,
         is_token_visible_to_players,
     },
 };
@@ -2776,7 +2776,7 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                 ClientMessage::ImportUvtt {
                     map_url,
                     grid,
-                    walls,
+                    mut walls,
                 } => {
                     if !require_dm_ws(identity, tx_direct_clone, "importar mapas UVTT") {
                         continue;
@@ -2798,11 +2798,12 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         continue;
                     }
                     let mut wall_err = None;
-                    for w in &walls {
+                    for w in &mut walls {
                         if let Err(err) = validate_wall(w.x1, w.y1, w.x2, w.y2, &w.kind) {
                             wall_err = Some(err);
                             break;
                         }
+                        normalize_wall_state(w);
                     }
                     if let Some(err) = wall_err {
                         send_validation_error(tx_direct_clone, err);
@@ -4624,6 +4625,8 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     x2,
                     y2,
                     kind,
+                    locked,
+                    secret,
                 } => {
                     if !require_dm_ws(identity, tx_direct_clone, "añadir muros o puertas") {
                         continue;
@@ -4632,33 +4635,169 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         send_validation_error(tx_direct_clone, err);
                         continue;
                     }
+                    let mut new_wall = Wall {
+                        id: Uuid::new_v4().to_string(),
+                        x1,
+                        y1,
+                        x2,
+                        y2,
+                        kind,
+                        open: false,
+                        locked,
+                        secret,
+                        revealed: false,
+                    };
+                    normalize_wall_state(&mut new_wall);
+                    let visible_to_players = is_wall_visible_to_players(&new_wall);
                     let scene_id = room_clone.active_scene_id.read().await.clone();
                     let walls_snapshot = {
                         let mut walls = room_clone.walls.write().await;
-                        walls.push(Wall {
-                            id: Uuid::new_v4().to_string(),
-                            x1,
-                            y1,
-                            x2,
-                            y2,
-                            kind,
-                            open: false,
-                        });
+                        walls.push(new_wall);
                         walls.clone()
                     };
                     state_clone
                         .db
                         .save_walls(&room_clone.id, &scene_id, &walls_snapshot);
                     let vis_snapshot = room_clone.visibility_snapshot().await;
-                    send_room_broadcast(
-                        room_clone,
-                        RoomBroadcast::with_snapshot(
-                            ServerMessage::WallsUpdated {
+                    if visible_to_players {
+                        send_room_broadcast(
+                            room_clone,
+                            RoomBroadcast::with_snapshot(
+                                ServerMessage::WallsUpdated {
+                                    walls: walls_snapshot,
+                                },
+                                vis_snapshot.clone(),
+                            ),
+                        );
+                    } else {
+                        send_room_broadcast(
+                            room_clone,
+                            RoomBroadcast::dm_only(ServerMessage::WallsUpdated {
                                 walls: walls_snapshot,
-                            },
-                            vis_snapshot.clone(),
-                        ),
-                    );
+                            }),
+                        );
+                    }
+                    record_and_broadcast_fog_memory_for_snapshot(
+                        room_clone,
+                        &state_clone,
+                        &vis_snapshot,
+                    )
+                    .await;
+                }
+                ClientMessage::UpdateWall {
+                    id,
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    kind,
+                    open,
+                    locked,
+                    secret,
+                    revealed,
+                } => {
+                    if !require_dm_ws(identity, tx_direct_clone, "editar muros o puertas") {
+                        continue;
+                    }
+                    let scene_id = room_clone.active_scene_id.read().await.clone();
+                    let update_res: Result<(Vec<Wall>, bool, bool), ValidationError> = {
+                        let mut walls = room_clone.walls.write().await;
+                        match walls.iter_mut().find(|w| w.id == id) {
+                            None => Err(ValidationError::with_code(
+                                "not_found",
+                                "El muro o puerta indicado no existe.",
+                            )),
+                            Some(w) => {
+                                let was_visible = is_wall_visible_to_players(w);
+                                let mut candidate = w.clone();
+                                if let Some(v) = x1 {
+                                    candidate.x1 = v;
+                                }
+                                if let Some(v) = y1 {
+                                    candidate.y1 = v;
+                                }
+                                if let Some(v) = x2 {
+                                    candidate.x2 = v;
+                                }
+                                if let Some(v) = y2 {
+                                    candidate.y2 = v;
+                                }
+                                if let Some(v) = kind {
+                                    candidate.kind = v;
+                                }
+                                if let Some(v) = open {
+                                    candidate.open = v;
+                                }
+                                if let Some(v) = locked {
+                                    candidate.locked = v;
+                                }
+                                if let Some(v) = secret {
+                                    candidate.secret = v;
+                                }
+                                if let Some(v) = revealed {
+                                    candidate.revealed = v;
+                                }
+                                if let Err(err) = validate_wall(
+                                    candidate.x1,
+                                    candidate.y1,
+                                    candidate.x2,
+                                    candidate.y2,
+                                    &candidate.kind,
+                                ) {
+                                    Err(err)
+                                } else {
+                                    normalize_wall_state(&mut candidate);
+                                    let now_visible = is_wall_visible_to_players(&candidate);
+                                    *w = candidate;
+                                    Ok((walls.clone(), was_visible, now_visible))
+                                }
+                            }
+                        }
+                    };
+                    let (walls_snapshot, was_visible, now_visible) = match update_res {
+                        Ok(res) => res,
+                        Err(err) => {
+                            send_validation_error(tx_direct_clone, err);
+                            continue;
+                        }
+                    };
+                    state_clone
+                        .db
+                        .save_walls(&room_clone.id, &scene_id, &walls_snapshot);
+                    let vis_snapshot = room_clone.visibility_snapshot().await;
+                    if was_visible && !now_visible {
+                        send_room_broadcast(
+                            room_clone,
+                            RoomBroadcast::dm_only(ServerMessage::WallsUpdated {
+                                walls: walls_snapshot,
+                            }),
+                        );
+                        send_room_broadcast(
+                            room_clone,
+                            RoomBroadcast::players_only_with_snapshot(
+                                ServerMessage::WallRemoved { id },
+                                vis_snapshot.clone(),
+                                RoomChatVisibility::Unrestricted,
+                            ),
+                        );
+                    } else if !was_visible && !now_visible {
+                        send_room_broadcast(
+                            room_clone,
+                            RoomBroadcast::dm_only(ServerMessage::WallsUpdated {
+                                walls: walls_snapshot,
+                            }),
+                        );
+                    } else {
+                        send_room_broadcast(
+                            room_clone,
+                            RoomBroadcast::with_snapshot(
+                                ServerMessage::WallsUpdated {
+                                    walls: walls_snapshot,
+                                },
+                                vis_snapshot.clone(),
+                            ),
+                        );
+                    }
                     record_and_broadcast_fog_memory_for_snapshot(
                         room_clone,
                         &state_clone,
@@ -4667,32 +4806,72 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                     .await;
                 }
                 ClientMessage::ToggleDoor { id } => {
-                    if !require_dm_ws(identity, tx_direct_clone, "abrir o cerrar puertas") {
-                        continue;
-                    }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
-                    let walls_snapshot = {
+                    let toggle_res: Result<(Vec<Wall>, bool), (&'static str, &'static str)> = {
                         let mut walls = room_clone.walls.write().await;
-                        if let Some(w) = walls.iter_mut().find(|w| w.id == id) {
-                            if w.kind == "door" {
-                                w.open = !w.open;
+                        match walls.iter_mut().find(|w| w.id == id) {
+                            None => {
+                                if identity.role.is_dm() {
+                                    Err(("not_found", "No se encontró la puerta indicada."))
+                                } else {
+                                    Err(("forbidden", "No tenés permiso para operar esta puerta."))
+                                }
+                            }
+                            Some(w) if w.kind != "door" => {
+                                if identity.role.is_dm() {
+                                    Err(("not_found", "No se encontró la puerta indicada."))
+                                } else {
+                                    Err(("forbidden", "No tenés permiso para operar esta puerta."))
+                                }
+                            }
+                            Some(w) if !identity.role.is_dm() && !is_wall_visible_to_players(w) => {
+                                Err(("forbidden", "No tenés permiso para operar esta puerta."))
+                            }
+                            Some(w) if !identity.role.is_dm() && w.locked => {
+                                Err(("forbidden", "No tenés permiso para operar esta puerta."))
+                            }
+                            Some(w) => {
+                                if identity.role.is_dm() && w.locked {
+                                    w.locked = false;
+                                    w.open = true;
+                                } else {
+                                    w.open = !w.open;
+                                }
+                                normalize_wall_state(w);
+                                let visible_to_players = is_wall_visible_to_players(w);
+                                Ok((walls.clone(), visible_to_players))
                             }
                         }
-                        walls.clone()
+                    };
+                    let (walls_snapshot, visible_to_players) = match toggle_res {
+                        Ok(res) => res,
+                        Err((code, msg)) => {
+                            send_auth_error(tx_direct_clone, code, msg);
+                            continue;
+                        }
                     };
                     state_clone
                         .db
                         .save_walls(&room_clone.id, &scene_id, &walls_snapshot);
                     let vis_snapshot = room_clone.visibility_snapshot().await;
-                    send_room_broadcast(
-                        room_clone,
-                        RoomBroadcast::with_snapshot(
-                            ServerMessage::WallsUpdated {
+                    if visible_to_players {
+                        send_room_broadcast(
+                            room_clone,
+                            RoomBroadcast::with_snapshot(
+                                ServerMessage::WallsUpdated {
+                                    walls: walls_snapshot,
+                                },
+                                vis_snapshot.clone(),
+                            ),
+                        );
+                    } else {
+                        send_room_broadcast(
+                            room_clone,
+                            RoomBroadcast::dm_only(ServerMessage::WallsUpdated {
                                 walls: walls_snapshot,
-                            },
-                            vis_snapshot.clone(),
-                        ),
-                    );
+                            }),
+                        );
+                    }
                     record_and_broadcast_fog_memory_for_snapshot(
                         room_clone,
                         &state_clone,
@@ -4705,24 +4884,38 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                         continue;
                     }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
-                    let walls_snapshot = {
+                    let (walls_snapshot, was_visible) = {
                         let mut walls = room_clone.walls.write().await;
+                        let was_vis = walls
+                            .iter()
+                            .find(|w| w.id == id)
+                            .map(is_wall_visible_to_players)
+                            .unwrap_or(false);
                         walls.retain(|w| w.id != id);
-                        walls.clone()
+                        (walls.clone(), was_vis)
                     };
                     state_clone
                         .db
                         .save_walls(&room_clone.id, &scene_id, &walls_snapshot);
                     let vis_snapshot = room_clone.visibility_snapshot().await;
-                    send_room_broadcast(
-                        room_clone,
-                        RoomBroadcast::with_snapshot(
-                            ServerMessage::WallsUpdated {
+                    if was_visible {
+                        send_room_broadcast(
+                            room_clone,
+                            RoomBroadcast::with_snapshot(
+                                ServerMessage::WallsUpdated {
+                                    walls: walls_snapshot,
+                                },
+                                vis_snapshot.clone(),
+                            ),
+                        );
+                    } else {
+                        send_room_broadcast(
+                            room_clone,
+                            RoomBroadcast::dm_only(ServerMessage::WallsUpdated {
                                 walls: walls_snapshot,
-                            },
-                            vis_snapshot.clone(),
-                        ),
-                    );
+                            }),
+                        );
+                    }
                     record_and_broadcast_fog_memory_for_snapshot(
                         room_clone,
                         &state_clone,
@@ -6690,6 +6883,7 @@ mod tests {
                     y2: 0.0,
                     kind: "wall".into(),
                     open: false,
+                    ..Default::default()
                 }],
             },
             ServerMessage::TemplatesUpdated {

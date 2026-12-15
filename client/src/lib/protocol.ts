@@ -191,6 +191,9 @@ export interface Wall {
   y2: number;
   kind?: WallKind;
   open?: boolean;
+  locked?: boolean;
+  secret?: boolean;
+  revealed?: boolean;
 }
 
 export interface PinnedTemplate {
@@ -607,7 +610,29 @@ export type ClientMessage =
   | { type: 'reset_fog' }
   | { type: 'reset_fog_memory'; player_id?: string | null; scene_id?: string | null }
   | { type: 'request_fog_memory'; scene_id?: string | null; player_id?: string | null }
-  | { type: 'add_wall'; x1: number; y1: number; x2: number; y2: number; kind: WallKind }
+  | {
+      type: 'add_wall';
+      x1: number;
+      y1: number;
+      x2: number;
+      y2: number;
+      kind: WallKind;
+      locked?: boolean;
+      secret?: boolean;
+    }
+  | {
+      type: 'update_wall';
+      id: string;
+      x1?: number;
+      y1?: number;
+      x2?: number;
+      y2?: number;
+      kind?: WallKind;
+      open?: boolean;
+      locked?: boolean;
+      secret?: boolean;
+      revealed?: boolean;
+    }
   | { type: 'toggle_door'; id: string }
   | { type: 'remove_wall'; id: string }
   | { type: 'clear_walls' }
@@ -774,6 +799,7 @@ export type ServerMessage =
       added_shapes?: FogMemoryShape[];
     }
   | { type: 'walls_updated'; walls: Wall[] }
+  | { type: 'wall_removed'; id: string }
   | { type: 'templates_updated'; templates: PinnedTemplate[] }
   | { type: 'drawings_updated'; drawings: MapDrawing[] }
   | { type: 'weather_updated'; weather: WeatherType }
