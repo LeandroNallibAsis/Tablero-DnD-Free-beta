@@ -3,8 +3,7 @@ use std::f64::consts::{FRAC_PI_2, PI};
 use crate::auth::SessionIdentity;
 use crate::protocol::{DrawPoint, FogMemoryShape, Wall};
 use crate::validation::{
-    MAX_FOG_MEMORY_POLYGON_VERTICES, MAX_FOG_MEMORY_SHAPES, segments_intersect,
-    validate_fog_memory_shape,
+    MAX_FOG_MEMORY_POLYGON_VERTICES, MAX_FOG_MEMORY_SHAPES, validate_fog_memory_shape,
 };
 use crate::visibility::{
     SceneVisibilitySnapshot, is_token_owned_by, is_token_visible_to_players, is_valid_point,
@@ -12,21 +11,448 @@ use crate::visibility::{
 };
 
 const QUANT_STEP: f64 = 0.5;
-const DEDUP_DIST_EPS: f64 = 1e-3;
-const COLLINEAR_ORIENT_EPS: f64 = 1e-6;
-const COLLINEAR_DIST_EPS: f64 = 1e-6;
 const SHAPE_MATCH_EPS: f64 = 1.0;
 const WALL_INWARD_EPS: f64 = 0.05;
 const MIN_POLYGON_AREA: f64 = 1e-3;
 const MAX_CONSERVATIVE_PRUNE_INPUT: usize = 1_500;
+const UNDERFLOW_GUARD: f64 = 1e-290;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrientSign {
+    Negative,
+    Zero,
+    Positive,
+    Indeterminate,
+}
+
+impl OrientSign {
+    fn mul(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Indeterminate, _) | (_, Self::Indeterminate) => Self::Indeterminate,
+            (Self::Zero, _) | (_, Self::Zero) => Self::Zero,
+            (Self::Positive, Self::Positive) | (Self::Negative, Self::Negative) => Self::Positive,
+            (Self::Positive, Self::Negative) | (Self::Negative, Self::Positive) => Self::Negative,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Containment {
+    Outside,
+    InsideOrOnBoundary,
+    Indeterminate,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IntersectResult {
+    Disjoint,
+    ProperCrossing,
+    TouchingOrCollinear,
+    Indeterminate,
+}
+
+fn normalize_zero(v: f64) -> f64 {
+    if v == 0.0 { 0.0 } else { v }
+}
 
 fn quantize_coord(v: f64) -> f64 {
     let q = (v / QUANT_STEP).round() * QUANT_STEP;
-    if q == -0.0 { 0.0 } else { q }
+    normalize_zero(q)
 }
 
-fn orient2d_pts(a: &DrawPoint, b: &DrawPoint, c: &DrawPoint) -> f64 {
-    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+#[inline]
+fn points_equal_exact(a: &DrawPoint, b: &DrawPoint) -> bool {
+    a.x == b.x && a.y == b.y
+}
+
+#[inline]
+fn point_in_bbox_exact(p: &DrawPoint, a: &DrawPoint, b: &DrawPoint) -> bool {
+    p.x >= a.x.min(b.x) && p.x <= a.x.max(b.x) && p.y >= a.y.min(b.y) && p.y <= a.y.max(b.y)
+}
+
+#[inline]
+fn two_sum(a: f64, b: f64) -> Option<(f64, f64)> {
+    let x = a + b;
+    if !x.is_finite() {
+        return None;
+    }
+    let bvirt = x - a;
+    let avirt = x - bvirt;
+    let bround = b - bvirt;
+    let around = a - avirt;
+    let y = around + bround;
+    if !y.is_finite() {
+        return None;
+    }
+    if (x != 0.0 && x.abs() < UNDERFLOW_GUARD) || (y != 0.0 && y.abs() < UNDERFLOW_GUARD) {
+        return None;
+    }
+    Some((x, y))
+}
+
+#[inline]
+fn two_diff(a: f64, b: f64) -> Option<(f64, f64)> {
+    two_sum(a, -b)
+}
+
+#[inline]
+fn two_prod(a: f64, b: f64) -> Option<(f64, f64)> {
+    if a == 0.0 || b == 0.0 {
+        return Some((0.0, 0.0));
+    }
+    let p = a * b;
+    let err = a.mul_add(b, -p);
+    if !p.is_finite() || !err.is_finite() {
+        return None;
+    }
+    if p.abs() < UNDERFLOW_GUARD || (err != 0.0 && err.abs() < UNDERFLOW_GUARD) {
+        return None;
+    }
+    Some((p, err))
+}
+
+fn grow_expansion_stack<const N: usize>(exp: &mut [f64; N], len: &mut usize, b: f64) -> bool {
+    if b == 0.0 {
+        return true;
+    }
+    if !b.is_finite() || b.abs() < UNDERFLOW_GUARD {
+        return false;
+    }
+    let mut q = b;
+    let mut write = 0usize;
+    let cur_len = *len;
+    for i in 0..cur_len {
+        let Some((q_new, h)) = two_sum(q, exp[i]) else {
+            return false;
+        };
+        q = q_new;
+        if h != 0.0 {
+            exp[write] = h;
+            write += 1;
+        }
+    }
+    if q != 0.0 {
+        if write >= N {
+            return false;
+        }
+        exp[write] = q;
+        write += 1;
+    }
+    *len = write;
+    true
+}
+
+fn grow_expansion_vec(exp: &mut Vec<f64>, b: f64) -> bool {
+    if b == 0.0 {
+        return true;
+    }
+    if !b.is_finite() || b.abs() < UNDERFLOW_GUARD {
+        return false;
+    }
+    let mut q = b;
+    let mut write = 0usize;
+    let cur_len = exp.len();
+    for i in 0..cur_len {
+        let Some((q_new, h)) = two_sum(q, exp[i]) else {
+            return false;
+        };
+        q = q_new;
+        if h != 0.0 {
+            exp[write] = h;
+            write += 1;
+        }
+    }
+    exp.truncate(write);
+    if q != 0.0 {
+        exp.push(q);
+    }
+    true
+}
+
+fn compress_expansion(exp: &mut Vec<f64>) -> bool {
+    let n = exp.len();
+    if n == 0 {
+        return true;
+    }
+    if n == 1 {
+        return exp[0].is_finite();
+    }
+    let mut q = exp[n - 1];
+    let mut bottom = n - 1;
+    for i in (0..n - 1).rev() {
+        let Some((q_new, h)) = two_sum(q, exp[i]) else {
+            return false;
+        };
+        if h != 0.0 {
+            exp[bottom] = q_new;
+            bottom -= 1;
+            q = h;
+        } else {
+            q = q_new;
+        }
+    }
+    exp[bottom] = q;
+
+    let mut top = 0usize;
+    let mut q = exp[bottom];
+    for i in (bottom + 1)..n {
+        let Some((q_new, h)) = two_sum(exp[i], q) else {
+            return false;
+        };
+        if h != 0.0 {
+            exp[top] = h;
+            top += 1;
+        }
+        q = q_new;
+    }
+    if q != 0.0 {
+        exp[top] = q;
+        top += 1;
+    }
+    exp.truncate(top);
+    true
+}
+
+fn orient2d_exact_expansion(
+    a: &DrawPoint,
+    b: &DrawPoint,
+    c: &DrawPoint,
+) -> Option<([f64; 24], usize)> {
+    let (ax1, ax0) = two_diff(b.x, a.x)?;
+    let (ay1, ay0) = two_diff(b.y, a.y)?;
+    let (cx1, cx0) = two_diff(c.x, a.x)?;
+    let (cy1, cy0) = two_diff(c.y, a.y)?;
+
+    let mut exp = [0.0; 24];
+    let mut len = 0usize;
+
+    for (u, v) in [(ax1, cy1), (ax1, cy0), (ax0, cy1), (ax0, cy0)] {
+        let (hi, lo) = two_prod(u, v)?;
+        if !grow_expansion_stack(&mut exp, &mut len, lo)
+            || !grow_expansion_stack(&mut exp, &mut len, hi)
+        {
+            return None;
+        }
+    }
+    for (u, v) in [(ay1, cx1), (ay1, cx0), (ay0, cx1), (ay0, cx0)] {
+        let (hi, lo) = two_prod(u, v)?;
+        if !grow_expansion_stack(&mut exp, &mut len, -lo)
+            || !grow_expansion_stack(&mut exp, &mut len, -hi)
+        {
+            return None;
+        }
+    }
+
+    Some((exp, len))
+}
+
+/// Predicado geométrico exacto para `orient2d(a, b, c) = (b.x - a.x)*(c.y - a.y) - (b.y - a.y)*(c.x - a.x)`.
+/// Usa filtro rápido seguro y expansión flotante exacta sin tolerancias ante casos casi colineales.
+/// Falla cerrado como `OrientSign::Indeterminate` ante entradas inválidas o subnormales/underflow.
+fn orient2d_exact_detail(a: &DrawPoint, b: &DrawPoint, c: &DrawPoint) -> (OrientSign, f64) {
+    if !is_valid_point(a.x, a.y) || !is_valid_point(b.x, b.y) || !is_valid_point(c.x, c.y) {
+        return (OrientSign::Indeterminate, f64::NAN);
+    }
+    let detleft = (b.x - a.x) * (c.y - a.y);
+    let detright = (b.y - a.y) * (c.x - a.x);
+    let det = detleft - detright;
+    let detsum = detleft.abs() + detright.abs();
+    if !det.is_finite() || !detsum.is_finite() {
+        return (OrientSign::Indeterminate, f64::NAN);
+    }
+    if (detleft == 0.0 || detleft.abs() >= UNDERFLOW_GUARD)
+        && (detright == 0.0 || detright.abs() >= UNDERFLOW_GUARD)
+        && det.abs() > 1e-14 * detsum + UNDERFLOW_GUARD
+    {
+        let sign = if det > 0.0 {
+            OrientSign::Positive
+        } else {
+            OrientSign::Negative
+        };
+        return (sign, det);
+    }
+
+    let Some((exp, len)) = orient2d_exact_expansion(a, b, c) else {
+        return (OrientSign::Indeterminate, f64::NAN);
+    };
+    if len == 0 {
+        return (OrientSign::Zero, 0.0);
+    }
+    let top = exp[len - 1];
+    let approx: f64 = exp[..len].iter().sum();
+    if !top.is_finite() || !approx.is_finite() {
+        return (OrientSign::Indeterminate, f64::NAN);
+    }
+    if top > 0.0 {
+        (OrientSign::Positive, approx)
+    } else if top < 0.0 {
+        (OrientSign::Negative, approx)
+    } else {
+        (OrientSign::Zero, 0.0)
+    }
+}
+
+#[inline]
+fn orient2d_exact(a: &DrawPoint, b: &DrawPoint, c: &DrawPoint) -> OrientSign {
+    orient2d_exact_detail(a, b, c).0
+}
+
+#[inline]
+fn strictly_between_collinear(prev: &DrawPoint, curr: &DrawPoint, next: &DrawPoint) -> bool {
+    if prev.x != next.x {
+        (prev.x < curr.x && curr.x < next.x) || (next.x < curr.x && curr.x < prev.x)
+    } else {
+        (prev.y < curr.y && curr.y < next.y) || (next.y < curr.y && curr.y < prev.y)
+    }
+}
+
+fn point_on_segment_exact(p: &DrawPoint, a: &DrawPoint, b: &DrawPoint) -> Containment {
+    if !is_valid_point(p.x, p.y) || !is_valid_point(a.x, a.y) || !is_valid_point(b.x, b.y) {
+        return Containment::Indeterminate;
+    }
+    if !point_in_bbox_exact(p, a, b) {
+        return Containment::Outside;
+    }
+    match orient2d_exact(a, b, p) {
+        OrientSign::Zero => Containment::InsideOrOnBoundary,
+        OrientSign::Indeterminate => Containment::Indeterminate,
+        OrientSign::Positive | OrientSign::Negative => Containment::Outside,
+    }
+}
+
+fn segments_intersect_exact(
+    a: &DrawPoint,
+    b: &DrawPoint,
+    c: &DrawPoint,
+    d: &DrawPoint,
+) -> IntersectResult {
+    if !is_valid_point(a.x, a.y)
+        || !is_valid_point(b.x, b.y)
+        || !is_valid_point(c.x, c.y)
+        || !is_valid_point(d.x, d.y)
+    {
+        return IntersectResult::Indeterminate;
+    }
+    if a.x.max(b.x) < c.x.min(d.x)
+        || c.x.max(d.x) < a.x.min(b.x)
+        || a.y.max(b.y) < c.y.min(d.y)
+        || c.y.max(d.y) < a.y.min(b.y)
+    {
+        return IntersectResult::Disjoint;
+    }
+
+    let o1 = orient2d_exact(a, b, c);
+    let o2 = orient2d_exact(a, b, d);
+    let o3 = orient2d_exact(c, d, a);
+    let o4 = orient2d_exact(c, d, b);
+
+    if matches!(
+        (o1, o2, o3, o4),
+        (OrientSign::Indeterminate, _, _, _)
+            | (_, OrientSign::Indeterminate, _, _)
+            | (_, _, OrientSign::Indeterminate, _)
+            | (_, _, _, OrientSign::Indeterminate)
+    ) {
+        return IntersectResult::Indeterminate;
+    }
+
+    let ab_straddles = matches!(
+        (o1, o2),
+        (OrientSign::Positive, OrientSign::Negative) | (OrientSign::Negative, OrientSign::Positive)
+    );
+    let cd_straddles = matches!(
+        (o3, o4),
+        (OrientSign::Positive, OrientSign::Negative) | (OrientSign::Negative, OrientSign::Positive)
+    );
+
+    if ab_straddles && cd_straddles {
+        return IntersectResult::ProperCrossing;
+    }
+
+    if (o1 == OrientSign::Zero && point_in_bbox_exact(c, a, b))
+        || (o2 == OrientSign::Zero && point_in_bbox_exact(d, a, b))
+        || (o3 == OrientSign::Zero && point_in_bbox_exact(a, c, d))
+        || (o4 == OrientSign::Zero && point_in_bbox_exact(b, c, d))
+    {
+        return IntersectResult::TouchingOrCollinear;
+    }
+
+    IntersectResult::Disjoint
+}
+
+fn point_in_or_on_triangle_exact(
+    p: &DrawPoint,
+    a: &DrawPoint,
+    b: &DrawPoint,
+    c: &DrawPoint,
+    orientation: OrientSign,
+) -> Containment {
+    if orientation == OrientSign::Indeterminate || orientation == OrientSign::Zero {
+        return Containment::Indeterminate;
+    }
+    let min_x = a.x.min(b.x).min(c.x);
+    let max_x = a.x.max(b.x).max(c.x);
+    let min_y = a.y.min(b.y).min(c.y);
+    let max_y = a.y.max(b.y).max(c.y);
+    if p.x < min_x || p.x > max_x || p.y < min_y || p.y > max_y {
+        return Containment::Outside;
+    }
+    let s1 = orient2d_exact(a, b, p).mul(orientation);
+    let s2 = orient2d_exact(b, c, p).mul(orientation);
+    let s3 = orient2d_exact(c, a, p).mul(orientation);
+    if s1 == OrientSign::Indeterminate
+        || s2 == OrientSign::Indeterminate
+        || s3 == OrientSign::Indeterminate
+    {
+        return Containment::Indeterminate;
+    }
+    if s1 == OrientSign::Negative || s2 == OrientSign::Negative || s3 == OrientSign::Negative {
+        Containment::Outside
+    } else {
+        Containment::InsideOrOnBoundary
+    }
+}
+
+fn polygon_signed_area_exact(points: &[DrawPoint]) -> Option<(OrientSign, f64)> {
+    if points.len() < 3 {
+        return Some((OrientSign::Zero, 0.0));
+    }
+    for pt in points {
+        if !is_valid_point(pt.x, pt.y) {
+            return None;
+        }
+    }
+    let origin = &points[0];
+    let mut acc: Vec<f64> = Vec::with_capacity(32);
+    for i in 1..(points.len() - 1) {
+        let (tri_exp, tri_len) = orient2d_exact_expansion(origin, &points[i], &points[i + 1])?;
+        for &term in &tri_exp[..tri_len] {
+            if !grow_expansion_vec(&mut acc, term) {
+                return None;
+            }
+        }
+        if acc.len() > 64 && !compress_expansion(&mut acc) {
+            return None;
+        }
+    }
+    if !compress_expansion(&mut acc) {
+        return None;
+    }
+    let Some(&top) = acc.last() else {
+        return Some((OrientSign::Zero, 0.0));
+    };
+    let approx = 0.5 * acc.iter().sum::<f64>();
+    if !top.is_finite() || !approx.is_finite() {
+        return None;
+    }
+    let sign = if top > 0.0 {
+        OrientSign::Positive
+    } else if top < 0.0 {
+        OrientSign::Negative
+    } else {
+        OrientSign::Zero
+    };
+    Some((sign, approx))
 }
 
 fn point_to_segment_distance(px: f64, py: f64, ax: f64, ay: f64, bx: f64, by: f64) -> f64 {
@@ -156,20 +582,7 @@ fn ray_segment_intersection_with_u_eps(
 
 /// Área con signo del polígono (positiva en sentido antihorario en coordenadas estándar).
 pub fn polygon_signed_area(points: &[DrawPoint]) -> f64 {
-    if points.len() < 3 {
-        return 0.0;
-    }
-    let mut sum = 0.0;
-    let n = points.len();
-    for i in 0..n {
-        let a = &points[i];
-        let b = &points[(i + 1) % n];
-        if !is_valid_point(a.x, a.y) || !is_valid_point(b.x, b.y) {
-            return f64::NAN;
-        }
-        sum += a.x * b.y - b.x * a.y;
-    }
-    0.5 * sum
+    polygon_signed_area_exact(points).map_or(f64::NAN, |(_, area)| area)
 }
 
 /// Comprueba si un polígono tiene autointersecciones entre aristas no adyacentes o solapamiento degenerado.
@@ -179,36 +592,31 @@ pub fn polygon_has_self_intersection(points: &[DrawPoint]) -> bool {
         return true;
     }
     for i in 0..n {
+        let prev = &points[(i + n - 1) % n];
         let a = &points[i];
         let b = &points[(i + 1) % n];
         if !is_valid_point(a.x, a.y) || !is_valid_point(b.x, b.y) {
             return true;
         }
-        if (b.x - a.x).hypot(b.y - a.y) <= 1e-9 {
+        if points_equal_exact(a, b) {
             return true;
+        }
+        match orient2d_exact(prev, a, b) {
+            OrientSign::Indeterminate => return true,
+            OrientSign::Zero if !strictly_between_collinear(prev, a, b) => return true,
+            _ => {}
         }
     }
     for i in 0..n {
         let a = &points[i];
         let b = &points[(i + 1) % n];
-        let a_min_x = a.x.min(b.x);
-        let a_max_x = a.x.max(b.x);
-        let a_min_y = a.y.min(b.y);
-        let a_max_y = a.y.max(b.y);
         for j in (i + 2)..n {
             if i == 0 && j == n - 1 {
                 continue;
             }
             let c = &points[j];
             let d = &points[(j + 1) % n];
-            if a_max_x + 1e-6 < c.x.min(d.x)
-                || c.x.max(d.x) + 1e-6 < a_min_x
-                || a_max_y + 1e-6 < c.y.min(d.y)
-                || c.y.max(d.y) + 1e-6 < a_min_y
-            {
-                continue;
-            }
-            if segments_intersect(a.x, a.y, b.x, b.y, c.x, c.y, d.x, d.y) {
+            if segments_intersect_exact(a, b, c, d) != IntersectResult::Disjoint {
                 return true;
             }
         }
@@ -216,65 +624,67 @@ pub fn polygon_has_self_intersection(points: &[DrawPoint]) -> bool {
     false
 }
 
-fn point_in_or_on_triangle(p: &DrawPoint, a: &DrawPoint, b: &DrawPoint, c: &DrawPoint) -> bool {
-    let min_x = a.x.min(b.x).min(c.x) - 1e-6;
-    let max_x = a.x.max(b.x).max(c.x) + 1e-6;
-    let min_y = a.y.min(b.y).min(c.y) - 1e-6;
-    let max_y = a.y.max(b.y).max(c.y) + 1e-6;
-    if p.x < min_x || p.x > max_x || p.y < min_y || p.y > max_y {
-        return false;
-    }
-    if point_to_segment_distance(p.x, p.y, a.x, a.y, b.x, b.y) <= 1e-6
-        || point_to_segment_distance(p.x, p.y, b.x, b.y, c.x, c.y) <= 1e-6
-        || point_to_segment_distance(p.x, p.y, c.x, c.y, a.x, a.y) <= 1e-6
-    {
-        return true;
-    }
-    let o1 = orient2d_pts(a, b, p);
-    let o2 = orient2d_pts(b, c, p);
-    let o3 = orient2d_pts(c, a, p);
-    let has_neg = o1 < -1e-9 || o2 < -1e-9 || o3 < -1e-9;
-    let has_pos = o1 > 1e-9 || o2 > 1e-9 || o3 > 1e-9;
-    !(has_neg && has_pos)
-}
-
-/// Verifica si el vértice `idx` forma una oreja convexa segura cuya eliminación reduce el polígono
+/// Verifica si el vértice `idx` forma una oreja convexa exacta cuya eliminación reduce el polígono
 /// a un subconjunto estricto sin eliminar concavidades ni introducir autointersecciones.
-fn is_valid_convex_ear(points: &[DrawPoint], idx: usize, orientation: f64) -> Option<f64> {
+fn is_valid_convex_ear(points: &[DrawPoint], idx: usize, orientation: OrientSign) -> Option<f64> {
     let n = points.len();
-    if n <= 3 {
+    if n <= 3 || !matches!(orientation, OrientSign::Positive | OrientSign::Negative) {
         return None;
     }
+    let prev_prev_idx = (idx + n - 2) % n;
     let prev_idx = (idx + n - 1) % n;
     let next_idx = (idx + 1) % n;
+    let next_next_idx = (idx + 2) % n;
+
+    let prev_prev = &points[prev_prev_idx];
     let prev = &points[prev_idx];
     let curr = &points[idx];
     let next = &points[next_idx];
+    let next_next = &points[next_next_idx];
 
-    let cross = orient2d_pts(prev, curr, next) * orientation;
-    // Nunca eliminar vértices cóncavos.
-    if cross < -1e-9 {
-        return None;
-    }
-    if (next.x - prev.x).hypot(next.y - prev.y) <= 1e-6 {
+    if points_equal_exact(prev, next) {
         return None;
     }
 
-    if cross > 1e-9 {
-        for (k, pt) in points.iter().enumerate() {
-            if k == prev_idx || k == idx || k == next_idx {
-                continue;
-            }
-            if point_in_or_on_triangle(pt, prev, curr, next) {
+    let (raw_sign, raw_approx) = orient2d_exact_detail(prev, curr, next);
+    let turn = raw_sign.mul(orientation);
+    // Nunca eliminar concavidades (ni siquiera micro-concavidades < 1e-9) ni casos indeterminados.
+    match turn {
+        OrientSign::Positive => {}
+        OrientSign::Zero => {
+            if !strictly_between_collinear(prev, curr, next) {
                 return None;
             }
         }
+        OrientSign::Negative | OrientSign::Indeterminate => return None,
     }
 
-    let c_min_x = prev.x.min(next.x);
-    let c_max_x = prev.x.max(next.x);
-    let c_min_y = prev.y.min(next.y);
-    let c_max_y = prev.y.max(next.y);
+    // Asegurar que la nueva arista [prev, next] no crea repliegue de 180° ni giro indeterminado en los vecinos.
+    match orient2d_exact(prev_prev, prev, next) {
+        OrientSign::Indeterminate => return None,
+        OrientSign::Zero if !strictly_between_collinear(prev_prev, prev, next) => return None,
+        _ => {}
+    }
+    match orient2d_exact(prev, next, next_next) {
+        OrientSign::Indeterminate => return None,
+        OrientSign::Zero if !strictly_between_collinear(prev, next, next_next) => return None,
+        _ => {}
+    }
+
+    for (k, pt) in points.iter().enumerate() {
+        if k == prev_idx || k == idx || k == next_idx {
+            continue;
+        }
+        let contained = if turn == OrientSign::Positive {
+            point_in_or_on_triangle_exact(pt, prev, curr, next, orientation)
+        } else {
+            point_on_segment_exact(pt, prev, next)
+        };
+        if contained != Containment::Outside {
+            return None;
+        }
+    }
+
     for e_idx in 0..n {
         let e_next = (e_idx + 1) % n;
         if e_idx == prev_idx
@@ -286,21 +696,19 @@ fn is_valid_convex_ear(points: &[DrawPoint], idx: usize, orientation: f64) -> Op
         {
             continue;
         }
-        let e1 = &points[e_idx];
-        let e2 = &points[e_next];
-        if c_max_x + 1e-6 < e1.x.min(e2.x)
-            || e1.x.max(e2.x) + 1e-6 < c_min_x
-            || c_max_y + 1e-6 < e1.y.min(e2.y)
-            || e1.y.max(e2.y) + 1e-6 < c_min_y
+        if segments_intersect_exact(prev, next, &points[e_idx], &points[e_next])
+            != IntersectResult::Disjoint
         {
-            continue;
-        }
-        if segments_intersect(prev.x, prev.y, next.x, next.y, e1.x, e1.y, e2.x, e2.y) {
             return None;
         }
     }
 
-    Some(0.5 * cross.max(0.0))
+    let ear_area = 0.5 * raw_approx.abs();
+    if ear_area.is_finite() {
+        Some(ear_area)
+    } else {
+        None
+    }
 }
 
 fn polygon_crosses_any_wall(points: &[DrawPoint], walls: &[&Wall], ox: f64, oy: f64) -> bool {
@@ -312,21 +720,12 @@ fn polygon_crosses_any_wall(points: &[DrawPoint], walls: &[&Wall], ox: f64, oy: 
         if point_to_segment_distance(ox, oy, w.x1, w.y1, w.x2, w.y2) <= 0.02 {
             continue;
         }
-        let w_min_x = w.x1.min(w.x2);
-        let w_max_x = w.x1.max(w.x2);
-        let w_min_y = w.y1.min(w.y2);
-        let w_max_y = w.y1.max(w.y2);
+        let w1 = DrawPoint { x: w.x1, y: w.y1 };
+        let w2 = DrawPoint { x: w.x2, y: w.y2 };
         for i in 0..n {
             let a = &points[i];
             let b = &points[(i + 1) % n];
-            if a.x.max(b.x) + 1e-6 < w_min_x
-                || w_max_x + 1e-6 < a.x.min(b.x)
-                || a.y.max(b.y) + 1e-6 < w_min_y
-                || w_max_y + 1e-6 < a.y.min(b.y)
-            {
-                continue;
-            }
-            if segments_intersect(a.x, a.y, b.x, b.y, w.x1, w.y1, w.x2, w.y2) {
+            if segments_intersect_exact(a, b, &w1, &w2) != IntersectResult::Disjoint {
                 return true;
             }
         }
@@ -334,101 +733,223 @@ fn polygon_crosses_any_wall(points: &[DrawPoint], walls: &[&Wall], ox: f64, oy: 
     false
 }
 
-/// Simplifica un polígono de forma conservadora (subconjunto estricto del polígono original)
+fn in_cone_exact(
+    orig: &[DrawPoint],
+    idx: usize,
+    target: &DrawPoint,
+    orientation: OrientSign,
+) -> Option<bool> {
+    let m = orig.len();
+    if m < 3 || idx >= m || !matches!(orientation, OrientSign::Positive | OrientSign::Negative) {
+        return None;
+    }
+    let a_prev = &orig[(idx + m - 1) % m];
+    let a = &orig[idx];
+    let a_next = &orig[(idx + 1) % m];
+
+    let v_turn = orient2d_exact(a_prev, a, a_next).mul(orientation);
+    let s_prev = orient2d_exact(a_prev, a, target).mul(orientation);
+    let s_next = orient2d_exact(a, a_next, target).mul(orientation);
+    if v_turn == OrientSign::Indeterminate
+        || s_prev == OrientSign::Indeterminate
+        || s_next == OrientSign::Indeterminate
+    {
+        return None;
+    }
+    if v_turn != OrientSign::Negative {
+        Some(s_prev == OrientSign::Positive && s_next == OrientSign::Positive)
+    } else {
+        Some(s_prev == OrientSign::Positive || s_next == OrientSign::Positive)
+    }
+}
+
+/// Comprueba de forma exacta que todo el polígono `sub_indexed` (borde e interior) sea
+/// un subconjunto de `orig_clean`, verificando cada cuerda respecto a aristas y conos interiores.
+fn polygon_is_subset_of_original_exact(
+    sub_indexed: &[(DrawPoint, usize)],
+    orig_clean: &[DrawPoint],
+    orientation: OrientSign,
+) -> bool {
+    let n = sub_indexed.len();
+    let m = orig_clean.len();
+    if n < 3 || m < 3 {
+        return false;
+    }
+    for i in 0..n {
+        let (ref a, idx_a) = sub_indexed[i];
+        let (ref b, idx_b) = sub_indexed[(i + 1) % n];
+        if idx_a >= m || idx_b >= m {
+            return false;
+        }
+        if !points_equal_exact(a, &orig_clean[idx_a]) || !points_equal_exact(b, &orig_clean[idx_b])
+        {
+            return false;
+        }
+        if (idx_a + 1) % m == idx_b {
+            continue;
+        }
+        for e in 0..m {
+            let e_next = (e + 1) % m;
+            if matches!(
+                segments_intersect_exact(a, b, &orig_clean[e], &orig_clean[e_next]),
+                IntersectResult::ProperCrossing | IntersectResult::Indeterminate
+            ) {
+                return false;
+            }
+        }
+        let mut on_chord: Vec<usize> = Vec::new();
+        for (k, pt) in orig_clean.iter().enumerate() {
+            match point_on_segment_exact(pt, a, b) {
+                Containment::Indeterminate => return false,
+                Containment::InsideOrOnBoundary => on_chord.push(k),
+                Containment::Outside => {}
+            }
+        }
+        if on_chord.len() < 2 {
+            return false;
+        }
+        let cmp_by_x = a.x != b.x;
+        let asc = if cmp_by_x { b.x > a.x } else { b.y > a.y };
+        on_chord.sort_by(|&ka, &kb| {
+            let pa = &orig_clean[ka];
+            let pb = &orig_clean[kb];
+            let va = if cmp_by_x { pa.x } else { pa.y };
+            let vb = if cmp_by_x { pb.x } else { pb.y };
+            if asc {
+                va.total_cmp(&vb)
+            } else {
+                vb.total_cmp(&va)
+            }
+        });
+        if on_chord.first() != Some(&idx_a) || on_chord.last() != Some(&idx_b) {
+            return false;
+        }
+        for pair in on_chord.windows(2) {
+            let u = pair[0];
+            let w = pair[1];
+            if (u + 1) % m == w {
+                continue;
+            }
+            if in_cone_exact(orig_clean, u, &orig_clean[w], orientation) != Some(true)
+                || in_cone_exact(orig_clean, w, &orig_clean[u], orientation) != Some(true)
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Simplifica un polígono de forma exactamente conservadora (subconjunto estricto del polígono original)
 /// hasta respetar `MAX_FOG_MEMORY_POLYGON_VERTICES`, o falla cerrado (`Vec::new()`) si no puede
-/// garantizar ausencia de autointersecciones y conservación de oclusiones.
+/// demostrarse de forma exacta la ausencia de autointersecciones y la propiedad de subconjunto.
 pub fn simplify_polygon_points(raw_points: Vec<DrawPoint>) -> Vec<DrawPoint> {
+    // 1. Validar coordenadas, unificar -0.0 y eliminar únicamente duplicados exactamente iguales.
     let mut deduped: Vec<DrawPoint> = Vec::with_capacity(raw_points.len());
-    for raw in raw_points {
+    for mut raw in raw_points {
         if !is_valid_point(raw.x, raw.y) {
             return Vec::new();
         }
-        if let Some(prev) = deduped.last()
-            && (raw.x - prev.x).hypot(raw.y - prev.y) < DEDUP_DIST_EPS
+        raw.x = normalize_zero(raw.x);
+        raw.y = normalize_zero(raw.y);
+        if deduped
+            .last()
+            .is_some_and(|prev| points_equal_exact(&raw, prev))
         {
             continue;
         }
         deduped.push(raw);
     }
 
-    while deduped.len() > 2 {
-        let first = &deduped[0];
-        let last = &deduped[deduped.len() - 1];
-        if (last.x - first.x).hypot(last.y - first.y) < DEDUP_DIST_EPS {
-            deduped.pop();
-        } else {
-            break;
-        }
+    while deduped.len() > 2 && points_equal_exact(&deduped[0], &deduped[deduped.len() - 1]) {
+        deduped.pop();
     }
 
     if deduped.len() < 3 {
         return Vec::new();
     }
 
-    // Fase 1: eliminar únicamente vértices estrictamente colineales sobre [prev, next] (área invariante).
-    let mut pts: Vec<DrawPoint> = Vec::with_capacity(deduped.len());
+    // Fase 1: eliminar únicamente vértices exactamente colineales entre [prev, next] (orient2d == 0).
+    let mut orig_clean: Vec<DrawPoint> = Vec::with_capacity(deduped.len());
     let n = deduped.len();
     for i in 0..n {
-        let prev = pts.last().unwrap_or(&deduped[(i + n - 1) % n]);
+        let prev = orig_clean.last().unwrap_or(&deduped[(i + n - 1) % n]);
         let curr = &deduped[i];
         let next = &deduped[(i + 1) % n];
-        let same_dir =
-            (curr.x - prev.x) * (next.x - curr.x) + (curr.y - prev.y) * (next.y - curr.y) > 0.0;
-        let strictly_collinear = same_dir
-            && orient2d_pts(prev, curr, next).abs() <= COLLINEAR_ORIENT_EPS
-            && point_to_segment_distance(curr.x, curr.y, prev.x, prev.y, next.x, next.y)
-                <= COLLINEAR_DIST_EPS;
-        if !strictly_collinear {
-            pts.push(curr.clone());
+        let keep = match orient2d_exact(prev, curr, next) {
+            OrientSign::Indeterminate => return Vec::new(),
+            OrientSign::Zero => !strictly_between_collinear(prev, curr, next),
+            OrientSign::Positive | OrientSign::Negative => true,
+        };
+        if keep {
+            orig_clean.push(curr.clone());
         }
     }
 
-    // También comprobar posible colinealidad en el vértice de cierre (último/primero).
-    if pts.len() > 3 {
-        let last = pts.len() - 1;
-        let prev = &pts[last - 1];
-        let curr = &pts[last];
-        let next = &pts[0];
-        let same_dir =
-            (curr.x - prev.x) * (next.x - curr.x) + (curr.y - prev.y) * (next.y - curr.y) > 0.0;
-        if same_dir
-            && orient2d_pts(prev, curr, next).abs() <= COLLINEAR_ORIENT_EPS
-            && point_to_segment_distance(curr.x, curr.y, prev.x, prev.y, next.x, next.y)
-                <= COLLINEAR_DIST_EPS
-        {
-            pts.pop();
+    // Colinealidad exacta en los vértices de cierre (último y primero).
+    loop {
+        if orig_clean.len() <= 3 {
+            break;
+        }
+        let mut changed = false;
+        let last = orig_clean.len() - 1;
+        match orient2d_exact(&orig_clean[last - 1], &orig_clean[last], &orig_clean[0]) {
+            OrientSign::Indeterminate => return Vec::new(),
+            OrientSign::Zero
+                if strictly_between_collinear(
+                    &orig_clean[last - 1],
+                    &orig_clean[last],
+                    &orig_clean[0],
+                ) =>
+            {
+                orig_clean.pop();
+                changed = true;
+            }
+            _ => {}
+        }
+        if orig_clean.len() > 3 {
+            let last = orig_clean.len() - 1;
+            match orient2d_exact(&orig_clean[last], &orig_clean[0], &orig_clean[1]) {
+                OrientSign::Indeterminate => return Vec::new(),
+                OrientSign::Zero
+                    if strictly_between_collinear(
+                        &orig_clean[last],
+                        &orig_clean[0],
+                        &orig_clean[1],
+                    ) =>
+                {
+                    orig_clean.remove(0);
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+        if !changed {
+            break;
         }
     }
-    if pts.len() > 3 {
-        let prev = &pts[pts.len() - 1];
-        let curr = &pts[0];
-        let next = &pts[1];
-        let same_dir =
-            (curr.x - prev.x) * (next.x - curr.x) + (curr.y - prev.y) * (next.y - curr.y) > 0.0;
-        if same_dir
-            && orient2d_pts(prev, curr, next).abs() <= COLLINEAR_ORIENT_EPS
-            && point_to_segment_distance(curr.x, curr.y, prev.x, prev.y, next.x, next.y)
-                <= COLLINEAR_DIST_EPS
-        {
-            pts.remove(0);
-        }
-    }
 
-    if pts.len() < 3 || pts.len() > MAX_CONSERVATIVE_PRUNE_INPUT {
+    if orig_clean.len() < 3 || orig_clean.len() > MAX_CONSERVATIVE_PRUNE_INPUT {
         return Vec::new();
     }
 
-    let signed_area = polygon_signed_area(&pts);
-    if !signed_area.is_finite() || signed_area.abs() <= MIN_POLYGON_AREA {
+    let Some((orientation, orig_area)) = polygon_signed_area_exact(&orig_clean) else {
+        return Vec::new();
+    };
+    if !matches!(orientation, OrientSign::Positive | OrientSign::Negative)
+        || !orig_area.is_finite()
+        || orig_area.abs() <= MIN_POLYGON_AREA
+    {
         return Vec::new();
     }
-    if polygon_has_self_intersection(&pts) {
+    if polygon_has_self_intersection(&orig_clean) {
         return Vec::new();
     }
 
-    let orientation = if signed_area >= 0.0 { 1.0 } else { -1.0 };
+    let mut pts: Vec<DrawPoint> = orig_clean.clone();
+    let mut orig_indices: Vec<usize> = (0..orig_clean.len()).collect();
 
-    // Fase 2: recorte conservador por orejas convexas de mínima área hasta <= 256 vértices.
+    // Fase 2: recorte conservador por orejas convexas exactas de mínima área hasta <= 256 vértices.
     if pts.len() > MAX_FOG_MEMORY_POLYGON_VERTICES {
         let mut ear_cache: Vec<Option<f64>> = (0..pts.len())
             .map(|i| is_valid_convex_ear(&pts, i, orientation))
@@ -464,6 +985,7 @@ pub fn simplify_polygon_points(raw_points: Vec<DrawPoint>) -> Vec<DrawPoint> {
                     return Vec::new();
                 }
                 pts.remove(fb_idx);
+                orig_indices.remove(fb_idx);
                 ear_cache = (0..pts.len())
                     .map(|i| is_valid_convex_ear(&pts, i, orientation))
                     .collect();
@@ -497,19 +1019,27 @@ pub fn simplify_polygon_points(raw_points: Vec<DrawPoint>) -> Vec<DrawPoint> {
             };
 
             pts.remove(best_idx);
+            orig_indices.remove(best_idx);
             ear_cache.remove(best_idx);
 
             let new_len = pts.len();
             if new_len < 3 {
                 return Vec::new();
             }
+            let prev_prev_after = (best_idx + new_len - 2) % new_len;
             let prev_after = (best_idx + new_len - 1) % new_len;
             let next_after = best_idx % new_len;
-            ear_cache[prev_after] = is_valid_convex_ear(&pts, prev_after, orientation);
-            ear_cache[next_after] = is_valid_convex_ear(&pts, next_after, orientation);
+            let next_next_after = (best_idx + 1) % new_len;
+            for neighbor in [prev_prev_after, prev_after, next_after, next_next_after] {
+                ear_cache[neighbor] = is_valid_convex_ear(&pts, neighbor, orientation);
+            }
 
             for i in 0..new_len {
-                if i == prev_after || i == next_after {
+                if i == prev_prev_after
+                    || i == prev_after
+                    || i == next_after
+                    || i == next_next_after
+                {
                     continue;
                 }
                 let ip = (i + new_len - 1) % new_len;
@@ -518,26 +1048,36 @@ pub fn simplify_polygon_points(raw_points: Vec<DrawPoint>) -> Vec<DrawPoint> {
                 let e_max_x = pts[ip].x.max(pts[i].x).max(pts[inx].x);
                 let e_min_y = pts[ip].y.min(pts[i].y).min(pts[inx].y);
                 let e_max_y = pts[ip].y.max(pts[i].y).max(pts[inx].y);
-                let overlaps = !(e_max_x + 1e-6 < tri_min_x
-                    || tri_max_x + 1e-6 < e_min_x
-                    || e_max_y + 1e-6 < tri_min_y
-                    || tri_max_y + 1e-6 < e_min_y);
-                if overlaps || ear_cache[i].is_none() {
+                let overlaps = !(e_max_x < tri_min_x
+                    || tri_max_x < e_min_x
+                    || e_max_y < tri_min_y
+                    || tri_max_y < e_min_y);
+                if overlaps {
                     ear_cache[i] = is_valid_convex_ear(&pts, i, orientation);
                 }
             }
         }
     }
 
-    // Fase 3: verificación final fail-closed.
+    // Fase 3: verificación final exacta y fail-closed de la propiedad de subconjunto.
     if pts.len() < 3 || pts.len() > MAX_FOG_MEMORY_POLYGON_VERTICES {
         return Vec::new();
     }
-    let final_area = polygon_signed_area(&pts);
-    if !final_area.is_finite() || final_area.abs() <= MIN_POLYGON_AREA {
+    let Some((final_orientation, final_area)) = polygon_signed_area_exact(&pts) else {
+        return Vec::new();
+    };
+    if final_orientation != orientation
+        || !final_area.is_finite()
+        || final_area.abs() <= MIN_POLYGON_AREA
+        || final_area.abs() > orig_area.abs() * (1.0 + 1e-12)
+    {
         return Vec::new();
     }
     if polygon_has_self_intersection(&pts) {
+        return Vec::new();
+    }
+    let sub_indexed: Vec<(DrawPoint, usize)> = pts.iter().cloned().zip(orig_indices).collect();
+    if !polygon_is_subset_of_original_exact(&sub_indexed, &orig_clean, orientation) {
         return Vec::new();
     }
     let shape = FogMemoryShape::Polygon {
@@ -842,34 +1382,39 @@ pub fn merge_fog_memory_shapes(
     added
 }
 
-/// Comprueba si un punto `(px, py)` está dentro o sobre el borde de un polígono 2D.
+/// Comprueba de forma exacta (sin tolerancias en borde ni división) si `(px, py)` está dentro o sobre el borde de un polígono 2D.
 pub fn is_point_in_polygon(px: f64, py: f64, points: &[DrawPoint]) -> bool {
     if !is_valid_point(px, py) || points.len() < 3 {
         return false;
     }
+    let p = DrawPoint {
+        x: normalize_zero(px),
+        y: normalize_zero(py),
+    };
     let n = points.len();
     for i in 0..n {
         let a = &points[i];
         let b = &points[(i + 1) % n];
-        if !is_valid_point(a.x, a.y) || !is_valid_point(b.x, b.y) {
-            return false;
-        }
-        if point_to_segment_distance(px, py, a.x, a.y, b.x, b.y) <= 1e-6 {
-            return true;
+        match point_on_segment_exact(&p, a, b) {
+            Containment::Indeterminate => return false,
+            Containment::InsideOrOnBoundary => return true,
+            Containment::Outside => {}
         }
     }
 
     let mut inside = false;
     let mut j = n - 1;
     for i in 0..n {
-        let xi = points[i].x;
-        let yi = points[i].y;
-        let xj = points[j].x;
-        let yj = points[j].y;
-
-        let intersects = ((yi > py) != (yj > py)) && (px < (xj - xi) * (py - yi) / (yj - yi) + xi);
-        if intersects {
-            inside = !inside;
+        let a = &points[i];
+        let b = &points[j];
+        if (a.y > p.y) != (b.y > p.y) {
+            let (low, high) = if a.y < b.y { (a, b) } else { (b, a) };
+            match orient2d_exact(low, high, &p) {
+                OrientSign::Indeterminate => return false,
+                OrientSign::Positive => inside = !inside,
+                OrientSign::Zero => return true,
+                OrientSign::Negative => {}
+            }
         }
         j = i;
     }
@@ -949,29 +1494,116 @@ mod tests {
         }
     }
 
+    fn build_orig_clean_for_test(raw_points: &[DrawPoint]) -> Vec<DrawPoint> {
+        let mut deduped: Vec<DrawPoint> = Vec::with_capacity(raw_points.len());
+        for raw in raw_points {
+            let pt = DrawPoint {
+                x: normalize_zero(raw.x),
+                y: normalize_zero(raw.y),
+            };
+            if deduped
+                .last()
+                .is_some_and(|prev| points_equal_exact(&pt, prev))
+            {
+                continue;
+            }
+            deduped.push(pt);
+        }
+        while deduped.len() > 2 && points_equal_exact(&deduped[0], &deduped[deduped.len() - 1]) {
+            deduped.pop();
+        }
+        let n = deduped.len();
+        let mut clean = Vec::with_capacity(n);
+        for i in 0..n {
+            let prev = clean.last().unwrap_or(&deduped[(i + n - 1) % n]);
+            let curr = &deduped[i];
+            let next = &deduped[(i + 1) % n];
+            let keep = !(orient2d_exact(prev, curr, next) == OrientSign::Zero
+                && strictly_between_collinear(prev, curr, next));
+            if keep {
+                clean.push(curr.clone());
+            }
+        }
+        loop {
+            if clean.len() <= 3 {
+                break;
+            }
+            let mut changed = false;
+            let last = clean.len() - 1;
+            if orient2d_exact(&clean[last - 1], &clean[last], &clean[0]) == OrientSign::Zero
+                && strictly_between_collinear(&clean[last - 1], &clean[last], &clean[0])
+            {
+                clean.pop();
+                changed = true;
+            }
+            if clean.len() > 3 {
+                let last = clean.len() - 1;
+                if orient2d_exact(&clean[last], &clean[0], &clean[1]) == OrientSign::Zero
+                    && strictly_between_collinear(&clean[last], &clean[0], &clean[1])
+                {
+                    clean.remove(0);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        clean
+    }
+
     fn assert_strict_subset_of_original(simplified: &[DrawPoint], original: &[DrawPoint]) {
         assert!(simplified.len() >= 3);
         assert!(simplified.len() <= MAX_FOG_MEMORY_POLYGON_VERTICES);
         assert!(!polygon_has_self_intersection(simplified));
+
+        let orig_clean = build_orig_clean_for_test(original);
+        let (orientation, orig_area) =
+            polygon_signed_area_exact(&orig_clean).expect("área exacta original válida");
+        let (simp_orientation, simp_area) =
+            polygon_signed_area_exact(simplified).expect("área exacta simplificada válida");
+        assert_eq!(simp_orientation, orientation);
+        assert!(simp_area.abs() <= orig_area.abs() * (1.0 + 1e-12));
+
+        let mut indexed = Vec::with_capacity(simplified.len());
         for pt in simplified {
+            let norm = DrawPoint {
+                x: normalize_zero(pt.x),
+                y: normalize_zero(pt.y),
+            };
             assert!(
-                is_point_in_polygon(pt.x, pt.y, original),
+                is_point_in_polygon(norm.x, norm.y, original),
                 "vértice simplificado ({}, {}) fuera del polígono original",
-                pt.x,
-                pt.y
+                norm.x,
+                norm.y
             );
+            let idx = orig_clean
+                .iter()
+                .position(|o| points_equal_exact(o, &norm))
+                .expect("vértice simplificado debe pertenecer al original limpio");
+            indexed.push((norm, idx));
         }
-        let n = simplified.len();
+
+        assert!(
+            polygon_is_subset_of_original_exact(&indexed, &orig_clean, orientation),
+            "falló demostración exacta de propiedad de subconjunto"
+        );
+
+        let n = indexed.len();
+        let m = orig_clean.len();
         for i in 0..n {
-            let a = &simplified[i];
-            let b = &simplified[(i + 1) % n];
+            let (ref a, idx_a) = indexed[i];
+            let (ref b, idx_b) = indexed[(i + 1) % n];
+            if (idx_a + 1) % m == idx_b {
+                continue;
+            }
             for step in 1..=8 {
                 let t = step as f64 / 9.0;
                 let mx = a.x + (b.x - a.x) * t;
                 let my = a.y + (b.y - a.y) * t;
                 assert!(
                     is_point_in_polygon(mx, my, original),
-                    "punto medio de arista simplificada ({}, {}) fuera del original",
+                    "punto interior de cuerda simplificada ({}, {}) fuera del original",
                     mx,
                     my
                 );
@@ -1305,6 +1937,350 @@ mod tests {
             .is_empty()
         );
         assert!(mem.is_empty());
+    }
+
+    #[test]
+    fn exact_geometric_predicates_classify_extreme_near_collinear_magnitudes() {
+        let a = DrawPoint { x: 0.0, y: 0.0 };
+        let c = DrawPoint { x: 100.0, y: 0.0 };
+        let exact_mid = DrawPoint { x: 50.0, y: 0.0 };
+        assert_eq!(orient2d_exact(&a, &exact_mid, &c), OrientSign::Zero);
+
+        let tiny_left = DrawPoint {
+            x: 50.0,
+            y: -2.0_f64.powi(-46),
+        };
+        let (sign_pos, det_pos) = orient2d_exact_detail(&a, &tiny_left, &c);
+        assert_eq!(sign_pos, OrientSign::Positive);
+        assert!(det_pos > 0.0);
+
+        let tiny_concavity = DrawPoint {
+            x: 50.0,
+            y: 2.0_f64.powi(-46),
+        };
+        let (sign_neg, det_neg) = orient2d_exact_detail(&a, &tiny_concavity, &c);
+        assert_eq!(sign_neg, OrientSign::Negative);
+        assert!(det_neg < 0.0 && det_neg.abs() < 1e-11);
+
+        let underflow_a = DrawPoint { x: 0.0, y: 0.0 };
+        let underflow_b = DrawPoint {
+            x: 1e-150,
+            y: 1e-150,
+        };
+        let underflow_c = DrawPoint {
+            x: 1e-150,
+            y: 2e-150,
+        };
+        assert_eq!(
+            orient2d_exact(&underflow_a, &underflow_b, &underflow_c),
+            OrientSign::Indeterminate
+        );
+    }
+
+    #[test]
+    fn mandatory_1_close_consecutive_vertices_below_0001_with_angle_preserve_region() {
+        // Caso 1a: <= 256 vértices con muesca cóncava de vértices separados < 0.001
+        let poly_small = vec![
+            DrawPoint { x: 0.0, y: 0.0 },
+            DrawPoint { x: 49.9997, y: 0.0 },
+            DrawPoint { x: 50.0, y: 0.0004 },
+            DrawPoint { x: 50.0003, y: 0.0 },
+            DrawPoint { x: 100.0, y: 0.0 },
+            DrawPoint { x: 100.0, y: 50.0 },
+            DrawPoint { x: 0.0, y: 50.0 },
+        ];
+        let simp_small = simplify_polygon_points(poly_small.clone());
+        assert_eq!(simp_small.len(), poly_small.len());
+        assert_strict_subset_of_original(&simp_small, &poly_small);
+        assert!(!is_point_in_polygon(50.0, 0.0001, &poly_small));
+        assert!(!is_point_in_polygon(50.0, 0.0001, &simp_small));
+        assert!(is_point_in_polygon(50.0, 0.001, &simp_small));
+
+        // Caso 1b: > 256 vértices con la misma muesca (< 0.001 entre vértices) + arco superior denso
+        let mut poly_large = vec![
+            DrawPoint { x: 0.0, y: 0.0 },
+            DrawPoint { x: 49.9997, y: 0.0 },
+            DrawPoint { x: 50.0, y: 0.0004 },
+            DrawPoint { x: 50.0003, y: 0.0 },
+            DrawPoint { x: 100.0, y: 0.0 },
+        ];
+        for i in 1..280 {
+            let theta = (i as f64 / 280.0) * PI;
+            poly_large.push(DrawPoint {
+                x: 50.0 + 50.0 * theta.cos(),
+                y: 50.0 * theta.sin(),
+            });
+        }
+        let simp_large = simplify_polygon_points(poly_large.clone());
+        assert_strict_subset_of_original(&simp_large, &poly_large);
+        assert!(!is_point_in_polygon(50.0, 0.0001, &poly_large));
+        assert!(!is_point_in_polygon(50.0, 0.0001, &simp_large));
+        assert!(is_point_in_polygon(50.0, 1.0, &simp_large));
+
+        // Caso 1c: cierre primero/último separado < 0.001 con desviación angular no debe colapsarse
+        let wrap_poly = vec![
+            DrawPoint { x: 0.0, y: 0.0 },
+            DrawPoint { x: 50.0, y: 0.0 },
+            DrawPoint { x: 50.0, y: 50.0 },
+            DrawPoint { x: 0.0, y: 50.0 },
+            DrawPoint {
+                x: 0.0003,
+                y: 0.0004,
+            },
+        ];
+        let simp_wrap = simplify_polygon_points(wrap_poly.clone());
+        assert_eq!(simp_wrap.len(), wrap_poly.len());
+        assert_strict_subset_of_original(&simp_wrap, &wrap_poly);
+        assert!(!is_point_in_polygon(0.0001, 0.0002, &simp_wrap));
+        assert!(is_point_in_polygon(1.0, 1.0, &simp_wrap));
+    }
+
+    #[test]
+    fn mandatory_2_micro_concavity_below_1e9_is_never_treated_as_convex() {
+        // Concavidad cuyo determinante |orient2d| es 2^-40 (~9.09e-13 < 1e-9).
+        let notch_y = 2.0_f64.powi(-40);
+        let micro_mid_out = 2.0_f64.powi(-41);
+        let mut poly = vec![
+            DrawPoint { x: 0.0, y: 0.0 },
+            DrawPoint { x: 49.5, y: 0.0 },
+            DrawPoint {
+                x: 50.0,
+                y: notch_y,
+            },
+            DrawPoint { x: 50.5, y: 0.0 },
+            DrawPoint { x: 100.0, y: 0.0 },
+        ];
+        assert!(orient2d_exact_detail(&poly[1], &poly[2], &poly[3]).1.abs() < 1e-9);
+        for i in 1..270 {
+            let theta = (i as f64 / 270.0) * PI;
+            poly.push(DrawPoint {
+                x: 50.0 + 50.0 * theta.cos(),
+                y: 50.0 * theta.sin(),
+            });
+        }
+
+        let simp = simplify_polygon_points(poly.clone());
+        assert_strict_subset_of_original(&simp, &poly);
+        assert!(
+            simp.iter().any(|pt| points_equal_exact(
+                pt,
+                &DrawPoint {
+                    x: 50.0,
+                    y: notch_y
+                }
+            )),
+            "vértice micro-cóncavo fue eliminado indebidamente"
+        );
+        assert!(!is_point_in_polygon(50.0, micro_mid_out, &poly));
+        assert!(!is_point_in_polygon(50.0, micro_mid_out, &simp));
+        assert!(is_point_in_polygon(50.0, 0.001, &simp));
+    }
+
+    #[test]
+    fn mandatory_3_small_salient_delimiting_exterior_region() {
+        // Saliente pequeña (< 1e-6 de altura) flanqueada por región exterior inmediatamente contigua.
+        let salient_top = 100.0 + 2.0_f64.powi(-21);
+        let exterior_flank_y = 100.0 + 2.0_f64.powi(-22);
+        let base = vec![
+            DrawPoint { x: 0.0, y: 0.0 },
+            DrawPoint { x: 100.0, y: 0.0 },
+            DrawPoint { x: 100.0, y: 100.0 },
+            DrawPoint { x: 50.01, y: 100.0 },
+            DrawPoint {
+                x: 50.0,
+                y: salient_top,
+            },
+            DrawPoint { x: 49.99, y: 100.0 },
+            DrawPoint { x: 0.0, y: 100.0 },
+        ];
+
+        // Con <= 256 vértices conserva exactamente el vértice saliente sin redondearlo ni colapsarlo.
+        let simp_exact = simplify_polygon_points(base.clone());
+        assert_eq!(simp_exact.len(), base.len());
+        assert_strict_subset_of_original(&simp_exact, &base);
+        assert!(is_point_in_polygon(50.0, exterior_flank_y, &simp_exact));
+        assert!(!is_point_in_polygon(50.008, exterior_flank_y, &simp_exact));
+        assert!(!is_point_in_polygon(49.992, exterior_flank_y, &simp_exact));
+
+        // Con > 256 vértices el subconjunto nunca puede revelar puntos exteriores que rodean la saliente.
+        let mut many = Vec::with_capacity(285);
+        for i in 0..280 {
+            let theta = PI + (i as f64 / 280.0) * PI;
+            many.push(DrawPoint {
+                x: 50.0 + 50.0 * theta.cos(),
+                y: 100.0 + 50.0 * theta.sin(),
+            });
+        }
+        many.push(DrawPoint { x: 100.0, y: 100.0 });
+        many.push(DrawPoint { x: 50.01, y: 100.0 });
+        many.push(DrawPoint {
+            x: 50.0,
+            y: salient_top,
+        });
+        many.push(DrawPoint { x: 49.99, y: 100.0 });
+        many.push(DrawPoint { x: 0.0, y: 100.0 });
+
+        let simp_many = simplify_polygon_points(many.clone());
+        assert_strict_subset_of_original(&simp_many, &many);
+        for (ex, ey) in [
+            (50.008, exterior_flank_y),
+            (49.992, exterior_flank_y),
+            (50.0, 100.0 + 2.0_f64.powi(-20)),
+        ] {
+            assert!(!is_point_in_polygon(ex, ey, &many));
+            assert!(
+                !is_point_in_polygon(ex, ey, &simp_many),
+                "punto exterior ({}, {}) cercano a saliente quedó cubierto",
+                ex,
+                ey
+            );
+        }
+        assert!(is_point_in_polygon(50.0, 99.0, &simp_many));
+    }
+
+    #[test]
+    fn mandatory_4_near_duplicates_and_alternating_concavities() {
+        let mut poly = Vec::new();
+        let mut exterior_checks = Vec::new();
+
+        // Fondo horizontal con múltiples vértices casi duplicados (< 0.001) y pequeñas concavidades alternadas
+        poly.push(DrawPoint { x: 0.0, y: 0.0 });
+        for i in 0..10 {
+            let bx = 10.0 + (i as f64) * 8.0;
+            poly.push(DrawPoint { x: bx, y: 0.0 });
+            poly.push(DrawPoint {
+                x: bx + 0.0003,
+                y: 0.0005,
+            });
+            poly.push(DrawPoint {
+                x: bx + 0.0006,
+                y: 0.0,
+            });
+            exterior_checks.push((bx + 0.0003, 0.0002));
+        }
+        poly.push(DrawPoint { x: 100.0, y: 0.0 });
+
+        // Parte superior con dientes/concavidades alternadas y vértices totales > 256
+        let tooth_count = 135usize;
+        for i in 0..=tooth_count {
+            let theta = (i as f64 / tooth_count as f64) * PI;
+            let r = if i % 2 == 0 { 50.0 } else { 44.0 };
+            poly.push(DrawPoint {
+                x: 50.0 + r * theta.cos(),
+                y: 20.0 + r * theta.sin(),
+            });
+            if i % 2 == 1 {
+                exterior_checks.push((50.0 + 47.0 * theta.cos(), 20.0 + 47.0 * theta.sin()));
+            }
+        }
+        // Asegurar > 256 añadiendo arco convexo suave inferior adicional? Ya hay ~170, duplicamos densidad superior.
+        assert!(poly.len() < 256);
+        let mut poly_dense = Vec::new();
+        poly_dense.push(DrawPoint { x: 0.0, y: 0.0 });
+        for i in 0..12 {
+            let bx = 6.0 + (i as f64) * 7.5;
+            poly_dense.push(DrawPoint { x: bx, y: 0.0 });
+            poly_dense.push(DrawPoint {
+                x: bx + 0.0003,
+                y: 0.0005,
+            });
+            poly_dense.push(DrawPoint {
+                x: bx + 0.0006,
+                y: 0.0,
+            });
+            exterior_checks.push((bx + 0.0003, 0.0002));
+        }
+        poly_dense.push(DrawPoint { x: 100.0, y: 0.0 });
+        let teeth = 240usize;
+        for i in 1..teeth {
+            let theta = (i as f64 / teeth as f64) * PI;
+            let r = if i % 2 == 0 { 50.0 } else { 45.0 };
+            poly_dense.push(DrawPoint {
+                x: 50.0 + r * theta.cos(),
+                y: r * theta.sin(),
+            });
+            if i % 2 == 1 && i > 1 && i < teeth - 1 {
+                exterior_checks.push((50.0 + 48.0 * theta.cos(), 48.0 * theta.sin()));
+            }
+        }
+        assert!(poly_dense.len() > MAX_FOG_MEMORY_POLYGON_VERTICES);
+
+        let simp = simplify_polygon_points(poly_dense.clone());
+        assert_strict_subset_of_original(&simp, &poly_dense);
+        assert!(is_point_in_polygon(50.0, 20.0, &simp));
+        for (ex, ey) in exterior_checks {
+            if !is_point_in_polygon(ex, ey, &poly_dense) {
+                assert!(
+                    !is_point_in_polygon(ex, ey, &simp),
+                    "punto exterior ({}, {}) invadido tras simplificar concavidades/casi-duplicados",
+                    ex,
+                    ey
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn mandatory_5_unsafely_simplifiable_polygon_fails_closed() {
+        // Banda anular delgada simple de 1000 vértices (< 1500): solo puede podarse desde los extremos
+        // hasta <= 256 vértices, lo que colapsa su área por debajo de MIN_POLYGON_AREA y falla cerrado.
+        let n_arc = 500usize;
+        let r_out = 100.00001;
+        let r_in = 100.0;
+        let mut thin_crescent = Vec::with_capacity(n_arc * 2);
+        for i in 0..n_arc {
+            let theta = (i as f64 / (n_arc - 1) as f64) * PI;
+            thin_crescent.push(DrawPoint {
+                x: 200.0 + r_out * theta.cos(),
+                y: 200.0 + r_out * theta.sin(),
+            });
+        }
+        for i in (0..n_arc).rev() {
+            let theta = (i as f64 / (n_arc - 1) as f64) * PI;
+            thin_crescent.push(DrawPoint {
+                x: 200.0 + r_in * theta.cos(),
+                y: 200.0 + r_in * theta.sin(),
+            });
+        }
+        assert_eq!(thin_crescent.len(), 1000);
+        assert!(!polygon_has_self_intersection(&thin_crescent));
+        assert!(polygon_signed_area(&thin_crescent).abs() > MIN_POLYGON_AREA);
+        assert!(simplify_polygon_points(thin_crescent.clone()).is_empty());
+
+        let mut mem = Vec::new();
+        assert!(
+            merge_fog_memory_shapes(
+                &mut mem,
+                &[FogMemoryShape::Polygon {
+                    points: thin_crescent,
+                }],
+            )
+            .is_empty()
+        );
+        assert!(mem.is_empty());
+
+        // Arco con base cóncava donde los >256 vértices sí permiten simplificar la cúpula superior
+        // manteniendo intacto todo el hueco cóncavo inferior.
+        let mut safe_arch = Vec::new();
+        for i in 0..60 {
+            let theta = PI - (i as f64 / 59.0) * PI;
+            safe_arch.push(DrawPoint {
+                x: 200.0 + 60.0 * theta.cos(),
+                y: 200.0 + 40.0 * theta.sin(),
+            });
+        }
+        for i in 1..230 {
+            let theta = (i as f64 / 230.0) * PI;
+            safe_arch.push(DrawPoint {
+                x: 200.0 + 100.0 * theta.cos(),
+                y: 200.0 + 100.0 * theta.sin(),
+            });
+        }
+        let simp_arch = simplify_polygon_points(safe_arch.clone());
+        assert_strict_subset_of_original(&simp_arch, &safe_arch);
+        assert!(is_point_in_polygon(200.0, 270.0, &simp_arch));
+        assert!(!is_point_in_polygon(200.0, 220.0, &simp_arch));
+        assert!(!is_point_in_polygon(180.0, 215.0, &simp_arch));
     }
 
     #[test]
