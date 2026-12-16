@@ -123,8 +123,11 @@ pub fn project_walls_for_player(walls: &[Wall]) -> Vec<Wall> {
 }
 
 /// Indica si un muro o portal bloquea la línea de visión.
-/// Las ventanas y puertas abiertas no bloquean la visión; muros sólidos y puertas cerradas sí.
+/// Las puertas/muros secretos no revelados siempre bloquean visión; ventanas y puertas abiertas reveladas/normales no.
 pub fn wall_blocks_vision(wall: &Wall) -> bool {
+    if wall.secret && !wall.revealed {
+        return true;
+    }
     let kind = wall.kind.trim().to_ascii_lowercase();
     match kind.as_str() {
         "window" => false,

@@ -2481,7 +2481,10 @@ impl Db {
             .unwrap_or(None)?;
 
         let fog_reveals: Vec<FogReveal> = serde_json::from_str(&row.fog_json).unwrap_or_default();
-        let walls: Vec<Wall> = serde_json::from_str(&row.walls_json).unwrap_or_default();
+        let mut walls: Vec<Wall> = serde_json::from_str(&row.walls_json).unwrap_or_default();
+        for w in &mut walls {
+            crate::validation::normalize_wall_state(w);
+        }
         let templates: Vec<PinnedTemplate> =
             serde_json::from_str(&row.templates_json).unwrap_or_default();
         let drawings: Vec<MapDrawing> = serde_json::from_str(&row.drawings_json).unwrap_or_default();

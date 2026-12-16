@@ -85,6 +85,7 @@
     fogMemory?: ClientFogMemoryState;
     isPreviewAsPlayer?: boolean;
     walls: Wall[];
+    selectedWallId?: string | null;
     templates: PinnedTemplate[];
     drawings: MapDrawing[];
     props?: MapProp[];
@@ -124,6 +125,7 @@
       options?: { locked?: boolean; secret?: boolean }
     ) => void;
     onToggleDoor: (id: string) => void;
+    onSelectWall?: (id: string | null) => void;
     onAddTemplate: (tpl: {
       kind: TemplateKind;
       x1: number;
@@ -171,6 +173,7 @@
     fogMemory = createEmptyFogMemoryState(),
     isPreviewAsPlayer = false,
     walls,
+    selectedWallId = null,
     templates,
     drawings,
     props = [],
@@ -203,6 +206,7 @@
     onRevealFog,
     onAddWall,
     onToggleDoor,
+    onSelectWall,
     onAddTemplate,
     onAddDrawing,
     onRequestTextDrawing,
@@ -1679,7 +1683,7 @@
     }
   }
 
-  function redrawWallsAndDoors(wallList: Wall[], gmMode: boolean) {
+  function redrawWallsAndDoors(wallList: Wall[], gmMode: boolean, activeWallId: string | null = null) {
     if (!wallGraphics || !doorControlsLayer) return;
 
     wallGraphics.visible = gmMode;
@@ -1688,6 +1692,7 @@
 
     for (const w of wallList) {
       const kind = w.kind ?? 'wall';
+      const isSelectedWall = gmMode && activeWallId === w.id;
 
       if (gmMode) {
         const isSecretHidden = Boolean(w.secret && !w.revealed);
@@ -1711,12 +1716,18 @@
               : kind === 'window'
                 ? 0.65
                 : 0.9;
+        if (isSelectedWall) {
+          wallGraphics
+            .moveTo(w.x1, w.y1)
+            .lineTo(w.x2, w.y2)
+            .stroke({ width: 9, color: 0xfef08a, alpha: 0.55 });
+        }
         wallGraphics
           .moveTo(w.x1, w.y1)
           .lineTo(w.x2, w.y2)
           .stroke({ width: 4, color: col, alpha });
-        wallGraphics.circle(w.x1, w.y1, 3.5).fill(col);
-        wallGraphics.circle(w.x2, w.y2, 3.5).fill(col);
+        wallGraphics.circle(w.x1, w.y1, isSelectedWall ? 5 : 3.5).fill(isSelectedWall ? 0xfef08a : col);
+        wallGraphics.circle(w.x2, w.y2, isSelectedWall ? 5 : 3.5).fill(isSelectedWall ? 0xfef08a : col);
       }
 
       // Botón interactivo sobre cada puerta visible para abrir/cerrar en vivo
@@ -1754,9 +1765,9 @@
                 ? 0x15803d
                 : 0xd97706;
           const bg = new Graphics();
-          bg.circle(0, 0, 10)
+          bg.circle(0, 0, isSelectedWall ? 12 : 10)
             .fill(bgColor)
-            .stroke({ width: 2, color: isSecretHidden ? 0xe9d5ff : 0xf8fafc });
+            .stroke({ width: isSelectedWall ? 2.5 : 2, color: isSelectedWall ? 0xfef08a : isSecretHidden ? 0xe9d5ff : 0xf8fafc });
           btn.addChild(bg);
 
           const icon = new Text({
@@ -1767,6 +1778,11 @@
           btn.addChild(icon);
 
           btn.on('pointerdown', (e) => {
+            if (gmMode && e.button === 2) {
+              e.stopPropagation();
+              onSelectWall?.(w.id);
+              return;
+            }
             if (e.button !== 0) return;
             e.stopPropagation();
             if (!gmMode && w.locked) return;
@@ -2901,7 +2917,7 @@
   });
 
   $effect(() => {
-    redrawWallsAndDoors(walls, isGm);
+    redrawWallsAndDoors(walls, isGm, selectedWallId);
   });
 
   $effect(() => {

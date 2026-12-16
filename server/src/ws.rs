@@ -4669,6 +4669,12 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 vis_snapshot.clone(),
                             ),
                         );
+                        record_and_broadcast_fog_memory_for_snapshot(
+                            room_clone,
+                            &state_clone,
+                            &vis_snapshot,
+                        )
+                        .await;
                     } else {
                         send_room_broadcast(
                             room_clone,
@@ -4677,12 +4683,6 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             }),
                         );
                     }
-                    record_and_broadcast_fog_memory_for_snapshot(
-                        room_clone,
-                        &state_clone,
-                        &vis_snapshot,
-                    )
-                    .await;
                 }
                 ClientMessage::UpdateWall {
                     id,
@@ -4748,6 +4748,9 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 } else {
                                     normalize_wall_state(&mut candidate);
                                     let now_visible = is_wall_visible_to_players(&candidate);
+                                    if was_visible && !now_visible && open.is_none() {
+                                        candidate.open = false;
+                                    }
                                     *w = candidate;
                                     Ok((walls.clone(), was_visible, now_visible))
                                 }
@@ -4780,6 +4783,12 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 RoomChatVisibility::Unrestricted,
                             ),
                         );
+                        record_and_broadcast_fog_memory_for_snapshot(
+                            room_clone,
+                            &state_clone,
+                            &vis_snapshot,
+                        )
+                        .await;
                     } else if !was_visible && !now_visible {
                         send_room_broadcast(
                             room_clone,
@@ -4797,13 +4806,13 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 vis_snapshot.clone(),
                             ),
                         );
+                        record_and_broadcast_fog_memory_for_snapshot(
+                            room_clone,
+                            &state_clone,
+                            &vis_snapshot,
+                        )
+                        .await;
                     }
-                    record_and_broadcast_fog_memory_for_snapshot(
-                        room_clone,
-                        &state_clone,
-                        &vis_snapshot,
-                    )
-                    .await;
                 }
                 ClientMessage::ToggleDoor { id } => {
                     let scene_id = room_clone.active_scene_id.read().await.clone();
@@ -4864,6 +4873,12 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 vis_snapshot.clone(),
                             ),
                         );
+                        record_and_broadcast_fog_memory_for_snapshot(
+                            room_clone,
+                            &state_clone,
+                            &vis_snapshot,
+                        )
+                        .await;
                     } else {
                         send_room_broadcast(
                             room_clone,
@@ -4872,27 +4887,32 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             }),
                         );
                     }
-                    record_and_broadcast_fog_memory_for_snapshot(
-                        room_clone,
-                        &state_clone,
-                        &vis_snapshot,
-                    )
-                    .await;
                 }
                 ClientMessage::RemoveWall { id } => {
                     if !require_dm_ws(identity, tx_direct_clone, "eliminar muros o puertas") {
                         continue;
                     }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
-                    let (walls_snapshot, was_visible) = {
+                    let remove_res: Result<(Vec<Wall>, bool), ValidationError> = {
                         let mut walls = room_clone.walls.write().await;
-                        let was_vis = walls
-                            .iter()
-                            .find(|w| w.id == id)
-                            .map(is_wall_visible_to_players)
-                            .unwrap_or(false);
-                        walls.retain(|w| w.id != id);
-                        (walls.clone(), was_vis)
+                        match walls.iter().find(|w| w.id == id) {
+                            None => Err(ValidationError::with_code(
+                                "not_found",
+                                "El muro o puerta indicado no existe.",
+                            )),
+                            Some(w) => {
+                                let was_vis = is_wall_visible_to_players(w);
+                                walls.retain(|item| item.id != id);
+                                Ok((walls.clone(), was_vis))
+                            }
+                        }
+                    };
+                    let (walls_snapshot, was_visible) = match remove_res {
+                        Ok(res) => res,
+                        Err(err) => {
+                            send_validation_error(tx_direct_clone, err);
+                            continue;
+                        }
                     };
                     state_clone
                         .db
@@ -4908,6 +4928,12 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                                 vis_snapshot.clone(),
                             ),
                         );
+                        record_and_broadcast_fog_memory_for_snapshot(
+                            room_clone,
+                            &state_clone,
+                            &vis_snapshot,
+                        )
+                        .await;
                     } else {
                         send_room_broadcast(
                             room_clone,
@@ -4916,37 +4942,42 @@ async fn handle_socket(socket: WebSocket, room_id: String, state: AppState) {
                             }),
                         );
                     }
-                    record_and_broadcast_fog_memory_for_snapshot(
-                        room_clone,
-                        &state_clone,
-                        &vis_snapshot,
-                    )
-                    .await;
                 }
                 ClientMessage::ClearWalls => {
                     if !require_dm_ws(identity, tx_direct_clone, "limpiar los muros de la escena") {
                         continue;
                     }
                     let scene_id = room_clone.active_scene_id.read().await.clone();
-                    {
+                    let had_visible = {
                         let mut walls = room_clone.walls.write().await;
+                        let had_vis = walls.iter().any(is_wall_visible_to_players);
                         walls.clear();
-                    }
+                        had_vis
+                    };
                     state_clone.db.save_walls(&room_clone.id, &scene_id, &[]);
                     let vis_snapshot = room_clone.visibility_snapshot().await;
-                    send_room_broadcast(
-                        room_clone,
-                        RoomBroadcast::with_snapshot(
-                            ServerMessage::WallsUpdated { walls: Vec::new() },
-                            vis_snapshot.clone(),
-                        ),
-                    );
-                    record_and_broadcast_fog_memory_for_snapshot(
-                        room_clone,
-                        &state_clone,
-                        &vis_snapshot,
-                    )
-                    .await;
+                    if had_visible {
+                        send_room_broadcast(
+                            room_clone,
+                            RoomBroadcast::with_snapshot(
+                                ServerMessage::WallsUpdated { walls: Vec::new() },
+                                vis_snapshot.clone(),
+                            ),
+                        );
+                        record_and_broadcast_fog_memory_for_snapshot(
+                            room_clone,
+                            &state_clone,
+                            &vis_snapshot,
+                        )
+                        .await;
+                    } else {
+                        send_room_broadcast(
+                            room_clone,
+                            RoomBroadcast::dm_only(ServerMessage::WallsUpdated {
+                                walls: Vec::new(),
+                            }),
+                        );
+                    }
                 }
                 ClientMessage::AddTemplate {
                     kind,

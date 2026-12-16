@@ -420,6 +420,12 @@
       }
       wallsGroup.add(holder);
     }
+
+    wallMat.dispose();
+    glassMat.dispose();
+    doorMat.dispose();
+    lockedDoorMat.dispose();
+    secretDoorMat.dispose();
   }
 
   function rebuildProps() {
@@ -761,8 +767,12 @@
     // 1. Puertas clicables
     const doorHits = raycaster.intersectObjects(doorMeshList, false);
     if (doorHits.length > 0) {
-      const did = doorHits[0].object.userData.doorId as string | undefined;
+      const hitObj = doorHits[0].object;
+      const did = hitObj.userData.doorId as string | undefined;
       if (did) {
+        if (!isGm && Boolean(hitObj.userData.locked)) {
+          return;
+        }
         onToggleDoor(did);
         return;
       }
@@ -827,6 +837,18 @@
       camY = Math.max(0, Math.min(WORLD_PX, camY + wy));
       updateCameraPose();
       onViewportCenterChange?.(camX, camY, camZoom);
+      return;
+    }
+    if (renderer) {
+      updateNdc(e);
+      raycaster.setFromCamera(pointerNdc, camera);
+      const hoverDoors = raycaster.intersectObjects(doorMeshList, false);
+      if (hoverDoors.length > 0) {
+        const locked = Boolean(hoverDoors[0].object.userData.locked);
+        renderer.domElement.style.cursor = !isGm && locked ? 'not-allowed' : 'pointer';
+      } else {
+        renderer.domElement.style.cursor = 'grab';
+      }
     }
   }
 
@@ -1002,6 +1024,7 @@
 
   $effect(() => {
     void walls;
+    void isGm;
     rebuildWalls();
   });
 

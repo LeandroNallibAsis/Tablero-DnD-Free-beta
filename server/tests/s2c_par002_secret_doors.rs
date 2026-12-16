@@ -330,14 +330,42 @@ async fn group_a_initial_privacy_hides_secret_doors_from_all_players() {
 async fn group_b_incremental_secret_door_operations_leak_zero_messages_to_players() {
     let db_file = TempDbFile::new("par002_group_b");
     let state = AppState::new(Db::open(db_file.path_str()).unwrap());
-    let (dm_tok, _, p1_tok, _, p2_tok, _) =
+    let (dm_tok, _, p1_tok, p1_id, p2_tok, p2_id) =
         setup_campaign_and_users(&state, "mesa-par002-b", "DmSecret#2026").await;
+    let room = state.get_or_create_room("mesa-par002-b").await;
+    let scene_id = room.active_scene_id.read().await.clone();
+    let pc1 = make_token("pc1", "Héroe1", "players", Some(&p1_id), 150.0, 100.0);
+    let pc2 = make_token("pc2", "Héroe2", "players", Some(&p2_id), 150.0, 120.0);
+    let rival = make_token("r1", "Goblin", "rivals", None, 320.0, 100.0);
+    {
+        let mut toks = room.tokens.write().await;
+        toks.insert(pc1.id.clone(), pc1.clone());
+        toks.insert(pc2.id.clone(), pc2.clone());
+        toks.insert(rival.id.clone(), rival.clone());
+    }
+    state
+        .db
+        .save_tokens_in_scene("mesa-par002-b", &scene_id, &[pc1, pc2, rival]);
+
     let (ws_base, _srv) = spawn_ws_server(state.clone()).await;
 
     let (mut dm_ws, _) = connect_and_auth(&ws_base, "mesa-par002-b", &dm_tok).await;
     let (mut p1_ws, _) = connect_and_auth(&ws_base, "mesa-par002-b", &p1_tok).await;
     let (mut p2_ws, _) = connect_and_auth(&ws_base, "mesa-par002-b", &p2_tok).await;
     drain_until_quiet(&mut dm_ws).await;
+    drain_until_quiet(&mut p1_ws).await;
+    drain_until_quiet(&mut p2_ws).await;
+
+    // Activar niebla + memoria explorada para vigilar el canal lateral de fog_memory_updated
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "set_fog", "enabled": true, "explorer_mode": true })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = recv_json_of_type(&mut dm_ws, "fog_updated").await;
     drain_until_quiet(&mut p1_ws).await;
     drain_until_quiet(&mut p2_ws).await;
 
@@ -358,7 +386,7 @@ async fn group_b_incremental_secret_door_operations_leak_zero_messages_to_player
     let dm_add = recv_json_of_type(&mut dm_ws, "walls_updated").await;
     let secret_id = dm_add["walls"][0]["id"].as_str().unwrap().to_string();
 
-    // 2. Cambiar estado (abrir/bloquear) mientras sigue oculta
+    // 2. Bloquear y alternar a abierta mientras sigue oculta
     dm_ws
         .send(Message::Text(
             json!({ "type": "update_wall", "id": secret_id, "locked": true })
@@ -368,6 +396,29 @@ async fn group_b_incremental_secret_door_operations_leak_zero_messages_to_player
         .await
         .unwrap();
     let _ = recv_json_of_type(&mut dm_ws, "walls_updated").await;
+
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "toggle_door", "id": secret_id })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let dm_toggled = recv_json_of_type(&mut dm_ws, "walls_updated").await;
+    assert_eq!(dm_toggled["walls"][0]["open"], true);
+
+    // Aunque el DM la haya marcado open=true en su vista, sigue oculta y bloqueando movimiento del jugador
+    p1_ws
+        .send(Message::Text(
+            json!({ "type": "move_token", "id": "pc1", "x": 320.0, "y": 100.0 })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let move_err = recv_json_of_type(&mut p1_ws, "auth_error").await;
+    assert_eq!(move_err["code"], "move_blocked");
 
     // 3. Modificar posición mientras sigue oculta
     dm_ws
@@ -392,7 +443,31 @@ async fn group_b_incremental_secret_door_operations_leak_zero_messages_to_player
     let dm_rem = recv_json_of_type(&mut dm_ws, "walls_updated").await;
     assert_eq!(dm_rem["walls"].as_array().unwrap().len(), 0);
 
-    // 5. Ningún jugador recibió mensaje alguno de estas operaciones
+    // 4b. Crear otra puerta secreta oculta y ejecutar clear_walls (solo hay barreras ocultas -> 0 broadcast a jugadores)
+    dm_ws
+        .send(Message::Text(
+            json!({
+                "type": "add_wall",
+                "x1": 280.0, "y1": 50.0, "x2": 280.0, "y2": 150.0,
+                "kind": "door",
+                "secret": true
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = recv_json_of_type(&mut dm_ws, "walls_updated").await;
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "clear_walls" }).to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let dm_clr = recv_json_of_type(&mut dm_ws, "walls_updated").await;
+    assert_eq!(dm_clr["walls"].as_array().unwrap().len(), 0);
+
+    // 5. Ningún jugador recibió walls_updated, wall_removed, fog_memory_updated ni token_added
     let p1_msgs = collect_messages_briefly(&mut p1_ws, 250).await;
     let p2_msgs = collect_messages_briefly(&mut p2_ws, 250).await;
     assert!(
@@ -411,8 +486,18 @@ async fn group_b_incremental_secret_door_operations_leak_zero_messages_to_player
 async fn group_c_and_d_reveal_allows_player_interaction_and_rehide_removes_without_leaks() {
     let db_file = TempDbFile::new("par002_group_cd");
     let state = AppState::new(Db::open(db_file.path_str()).unwrap());
-    let (dm_tok, _, p1_tok, _, _, _) =
+    let (dm_tok, _, p1_tok, p1_id, _, _) =
         setup_campaign_and_users(&state, "mesa-par002-cd", "DmSecret#2026").await;
+    let room = state.get_or_create_room("mesa-par002-cd").await;
+    let scene_id = room.active_scene_id.read().await.clone();
+    let pc1 = make_token("pc1", "Héroe", "players", Some(&p1_id), 150.0, 150.0);
+    {
+        let mut toks = room.tokens.write().await;
+        toks.insert(pc1.id.clone(), pc1.clone());
+    }
+    state
+        .db
+        .save_tokens_in_scene("mesa-par002-cd", &scene_id, &[pc1]);
     let (ws_base, _srv) = spawn_ws_server(state.clone()).await;
 
     let (mut dm_ws, _) = connect_and_auth(&ws_base, "mesa-par002-cd", &dm_tok).await;
@@ -422,9 +507,20 @@ async fn group_c_and_d_reveal_allows_player_interaction_and_rehide_removes_witho
 
     dm_ws
         .send(Message::Text(
+            json!({ "type": "set_fog", "enabled": true, "explorer_mode": true })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = recv_json_of_type(&mut dm_ws, "fog_updated").await;
+    drain_until_quiet(&mut p1_ws).await;
+
+    dm_ws
+        .send(Message::Text(
             json!({
                 "type": "add_wall",
-                "x1": 200.0, "y1": 100.0, "x2": 200.0, "y2": 200.0,
+                "x1": 200.0, "y1": 0.0, "x2": 200.0, "y2": 400.0,
                 "kind": "door",
                 "secret": true
             })
@@ -435,7 +531,34 @@ async fn group_c_and_d_reveal_allows_player_interaction_and_rehide_removes_witho
         .unwrap();
     let dm_add = recv_json_of_type(&mut dm_ws, "walls_updated").await;
     let secret_id = dm_add["walls"][0]["id"].as_str().unwrap().to_string();
-    assert!(collect_messages_briefly(&mut p1_ws, 150).await.is_empty());
+
+    // Colocar rival detrás de la puerta secreta: el jugador no debe recibir token_added
+    dm_ws
+        .send(Message::Text(
+            json!({
+                "type": "add_token",
+                "label": "Goblin",
+                "color": "#ef4444",
+                "size": 1,
+                "x": 260.0,
+                "y": 150.0,
+                "team": "rivals"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let dm_tok_added = recv_json_of_type(&mut dm_ws, "token_added").await;
+    let rival_id = dm_tok_added["token"]["id"].as_str().unwrap().to_string();
+    let p1_pre = collect_messages_briefly(&mut p1_ws, 150).await;
+    assert!(
+        !p1_pre
+            .iter()
+            .any(|m| m["type"] == "token_added" || m["type"] == "walls_updated"),
+        "Jugador no debe recibir token_added ni walls_updated antes de revelar: {:?}",
+        p1_pre
+    );
 
     // Grupo C: DM revela la puerta
     dm_ws
@@ -455,7 +578,7 @@ async fn group_c_and_d_reveal_allows_player_interaction_and_rehide_removes_witho
     assert_eq!(p1_walls[0]["open"], false);
     assert_eq!(p1_walls[0]["secret"], false);
 
-    // Jugador puede abrir la puerta revelada (no está locked)
+    // Jugador puede abrir la puerta revelada (no está locked) y ve al goblin detrás
     p1_ws
         .send(Message::Text(
             json!({ "type": "toggle_door", "id": secret_id })
@@ -466,8 +589,20 @@ async fn group_c_and_d_reveal_allows_player_interaction_and_rehide_removes_witho
         .unwrap();
     let p1_open = recv_json_of_type(&mut p1_ws, "walls_updated").await;
     assert_eq!(p1_open["walls"][0]["open"], true);
+    let _ = recv_json_of_type(&mut dm_ws, "walls_updated").await;
+    let p1_tok_added = recv_json_of_type(&mut p1_ws, "tokens_added").await;
+    assert!(
+        p1_tok_added["tokens"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["id"].as_str() == Some(rival_id.as_str())),
+        "tokens_added debe incluir {}: {:?}",
+        rival_id,
+        p1_tok_added
+    );
 
-    // Grupo D: DM vuelve a ocultar la puerta
+    // Grupo D: DM vuelve a ocultar la puerta (la puerta debe cerrarse y el rival desaparecer)
     dm_ws
         .send(Message::Text(
             json!({ "type": "update_wall", "id": secret_id, "revealed": false })
@@ -476,7 +611,10 @@ async fn group_c_and_d_reveal_allows_player_interaction_and_rehide_removes_witho
         ))
         .await
         .unwrap();
-    let _ = recv_json_of_type(&mut dm_ws, "walls_updated").await;
+    let dm_rehide = recv_json_of_type(&mut dm_ws, "walls_updated").await;
+    assert_eq!(dm_rehide["walls"][0]["open"], false);
+    assert_eq!(dm_rehide["walls"][0]["revealed"], false);
+
     let p1_removed = recv_json_of_type(&mut p1_ws, "wall_removed").await;
     assert_eq!(p1_removed["id"].as_str().unwrap(), secret_id);
     // Verificar que el mensaje de retirada solo contiene type e id (sin coordenadas ni propiedades)
@@ -489,6 +627,28 @@ async fn group_c_and_d_reveal_allows_player_interaction_and_rehide_removes_witho
     );
     assert!(obj.contains_key("type"));
     assert!(obj.contains_key("id"));
+
+    let mut saw_rival_removed = false;
+    for _ in 0..10 {
+        let msg = recv_json_of_type(&mut p1_ws, "token_removed").await;
+        if msg["id"].as_str() == Some(rival_id.as_str()) {
+            saw_rival_removed = true;
+            break;
+        }
+    }
+    assert!(saw_rival_removed, "debió retirarse el rival {}", rival_id);
+
+    // Tras re-ocultar, cualquier intento del jugador de operar la puerta falla cerrado
+    p1_ws
+        .send(Message::Text(
+            json!({ "type": "toggle_door", "id": secret_id })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let err = recv_json_of_type(&mut p1_ws, "auth_error").await;
+    assert_eq!(err["code"], "forbidden");
 }
 
 #[tokio::test]
@@ -741,4 +901,86 @@ async fn group_f_and_g_persistence_restart_legacy_compat_and_visibility_regressi
     let (_p1_ws3, p1_welcome3) = connect_and_auth(&ws_base3, "mesa-par002-fg", &p1_tok).await;
     assert_eq!(p1_welcome3["walls"].as_array().unwrap().len(), 2);
     let _ = scene_id;
+}
+
+#[tokio::test]
+async fn group_h_scene_switch_clone_and_import_uvtt_never_leak_secret_doors() {
+    let db_file = TempDbFile::new("par002_group_h");
+    let state = AppState::new(Db::open(db_file.path_str()).unwrap());
+    let (dm_tok, _, p1_tok, _, _, _) =
+        setup_campaign_and_users(&state, "mesa-par002-h", "DmSecret#2026").await;
+    let (ws_base, _srv) = spawn_ws_server(state.clone()).await;
+
+    let (mut dm_ws, dm_w) = connect_and_auth(&ws_base, "mesa-par002-h", &dm_tok).await;
+    let scene_1 = dm_w["active_scene_id"].as_str().unwrap().to_string();
+    let (mut p1_ws, _) = connect_and_auth(&ws_base, "mesa-par002-h", &p1_tok).await;
+    drain_until_quiet(&mut dm_ws).await;
+    drain_until_quiet(&mut p1_ws).await;
+
+    // ImportUvtt con 1 puerta normal y 1 puerta secreta oculta
+    dm_ws
+        .send(Message::Text(
+            json!({
+                "type": "import_uvtt",
+                "map_url": "https://example.com/map.png",
+                "grid": { "size": 50, "offset_x": 0, "offset_y": 0, "alpha": 0.45 },
+                "walls": [
+                    { "id": "uvtt-pub", "x1": 100.0, "y1": 100.0, "x2": 100.0, "y2": 200.0, "kind": "door", "open": false },
+                    { "id": "uvtt-sec", "x1": 333.0, "y1": 100.0, "x2": 333.0, "y2": 200.0, "kind": "door", "open": true, "secret": true, "revealed": false }
+                ]
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let dm_uvtt = recv_json_of_type(&mut dm_ws, "walls_updated").await;
+    assert_eq!(dm_uvtt["walls"].as_array().unwrap().len(), 2);
+    let p1_uvtt = recv_json_of_type(&mut p1_ws, "walls_updated").await;
+    let p1_uvtt_walls = p1_uvtt["walls"].as_array().unwrap();
+    assert_eq!(p1_uvtt_walls.len(), 1);
+    assert_eq!(p1_uvtt_walls[0]["id"], "uvtt-pub");
+    assert!(!p1_uvtt.to_string().contains("uvtt-sec"));
+
+    // Clonar escena (conserva puertas con nuevos IDs) -> scene_switched al jugador no filtra la secreta
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "clone_scene", "scene_id": scene_1, "name": "Copia Secreta" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let dm_clone = recv_json_of_type(&mut dm_ws, "scene_switched").await;
+    assert_eq!(dm_clone["walls"].as_array().unwrap().len(), 2);
+    let p1_clone = recv_json_of_type(&mut p1_ws, "scene_switched").await;
+    assert_eq!(p1_clone["walls"].as_array().unwrap().len(), 1);
+    assert!(!p1_clone.to_string().contains("\"x1\":333"));
+
+    // Crear escena vacía y volver a scene_1 con switch_scene -> sigue filtrando la puerta secreta
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "create_scene", "name": "Escena 2" })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = recv_json_of_type(&mut dm_ws, "scene_switched").await;
+    let _ = recv_json_of_type(&mut p1_ws, "scene_switched").await;
+
+    dm_ws
+        .send(Message::Text(
+            json!({ "type": "switch_scene", "scene_id": scene_1 })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let dm_back = recv_json_of_type(&mut dm_ws, "scene_switched").await;
+    assert_eq!(dm_back["walls"].as_array().unwrap().len(), 2);
+    let p1_back = recv_json_of_type(&mut p1_ws, "scene_switched").await;
+    assert_eq!(p1_back["walls"].as_array().unwrap().len(), 1);
+    assert_eq!(p1_back["walls"][0]["id"], "uvtt-pub");
+    assert!(!p1_back.to_string().contains("uvtt-sec"));
 }
