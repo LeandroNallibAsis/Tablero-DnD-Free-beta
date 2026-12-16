@@ -296,3 +296,18 @@ export function shouldHandleDeleteShortcut(
   if (key !== 'Delete' && key !== 'Backspace') return false;
   return !isEditableElement(activeElement);
 }
+
+/**
+ * Returns true when a user is allowed to click-toggle a door on the board (2D/3D).
+ * Non-DM players cannot toggle locked doors; DMs can toggle any door.
+ */
+export function canToggleDoorInBoard(isGm: boolean, locked: boolean | undefined): boolean {
+  return isGm || !locked;
+}
+
+/**
+ * Returns the cursor style to indicate whether a door is interactive or locked.
+ */
+export function getDoorCursor(isGm: boolean, locked: boolean | undefined): 'pointer' | 'not-allowed' {
+  return canToggleDoorInBoard(isGm, locked) ? 'pointer' : 'not-allowed';
+}

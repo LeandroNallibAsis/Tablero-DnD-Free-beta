@@ -5,10 +5,12 @@ import {
   BOARD_MIN_ZOOM,
   canControlTokenInClient,
   canDeleteTokenInClient,
+  canToggleDoorInBoard,
   cancelTemporaryInteraction,
   clampBoardZoom,
   computeFitCamera,
   getDeletableTokenIds,
+  getDoorCursor,
   isEditableElement,
   isTokenOwnedByPlayer,
   shouldHandleDeleteShortcut,
@@ -309,4 +311,16 @@ test('shouldHandleDeleteShortcut activates only for Delete/Backspace outside edi
   );
   assert.equal(shouldHandleDeleteShortcut('Delete', { tagName: 'BODY' }, false), false);
   assert.equal(shouldHandleDeleteShortcut('KeyQ', { tagName: 'BODY' }, true), false);
+});
+
+test('canToggleDoorInBoard and getDoorCursor block locked doors for players and allow after DM unlock', () => {
+  assert.equal(canToggleDoorInBoard(false, true), false);
+  assert.equal(getDoorCursor(false, true), 'not-allowed');
+
+  assert.equal(canToggleDoorInBoard(false, false), true);
+  assert.equal(canToggleDoorInBoard(false, undefined), true);
+  assert.equal(getDoorCursor(false, false), 'pointer');
+
+  assert.equal(canToggleDoorInBoard(true, true), true);
+  assert.equal(getDoorCursor(true, true), 'pointer');
 });

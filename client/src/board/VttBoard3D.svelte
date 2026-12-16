@@ -4,7 +4,7 @@
   import { buildMiniatureMesh } from '../lib/models3d/miniaturesCatalog';
   import { buildSceneryMesh } from '../lib/models3d/sceneryCatalog';
   import { disposeGroupResources } from '../lib/models3d/thumbnailRenderer';
-  import { canControlTokenInClient } from '../lib/board2d';
+  import { canControlTokenInClient, canToggleDoorInBoard, getDoorCursor } from '../lib/board2d';
   import { sanitizeMediaUrl } from '../lib/security';
   import {
     DEFAULT_AMBIENCE,
@@ -770,7 +770,7 @@
       const hitObj = doorHits[0].object;
       const did = hitObj.userData.doorId as string | undefined;
       if (did) {
-        if (!isGm && Boolean(hitObj.userData.locked)) {
+        if (!canToggleDoorInBoard(isGm, Boolean(hitObj.userData.locked))) {
           return;
         }
         onToggleDoor(did);
@@ -845,7 +845,7 @@
       const hoverDoors = raycaster.intersectObjects(doorMeshList, false);
       if (hoverDoors.length > 0) {
         const locked = Boolean(hoverDoors[0].object.userData.locked);
-        renderer.domElement.style.cursor = !isGm && locked ? 'not-allowed' : 'pointer';
+        renderer.domElement.style.cursor = getDoorCursor(isGm, locked);
       } else {
         renderer.domElement.style.cursor = 'grab';
       }

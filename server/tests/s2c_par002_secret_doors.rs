@@ -984,3 +984,120 @@ async fn group_h_scene_switch_clone_and_import_uvtt_never_leak_secret_doors() {
     assert_eq!(p1_back["walls"][0]["id"], "uvtt-pub");
     assert!(!p1_back.to_string().contains("uvtt-sec"));
 }
+
+#[tokio::test]
+async fn group_i_move_blocked_error_is_identical_for_solid_wall_and_unrevealed_secret_door() {
+    let db_file = TempDbFile::new("par002_group_i");
+    let state = AppState::new(Db::open(db_file.path_str()).unwrap());
+    let (dm_tok, _, p1_tok, p1_id, _, _) =
+        setup_campaign_and_users(&state, "mesa-par02-i", "DmSecret#2026").await;
+    let room = state.get_or_create_room("mesa-par02-i").await;
+    let scene_id = room.active_scene_id.read().await.clone();
+
+    let pc1 = make_token("pc1", "Héroe", "players", Some(&p1_id), 100.0, 100.0);
+    {
+        let mut toks = room.tokens.write().await;
+        toks.insert(pc1.id.clone(), pc1.clone());
+    }
+    state
+        .db
+        .save_tokens_in_scene("mesa-par02-i", &scene_id, &[pc1]);
+
+    let (ws_base, _srv) = spawn_ws_server(state.clone()).await;
+    let (mut dm_ws, _) = connect_and_auth(&ws_base, "mesa-par02-i", &dm_tok).await;
+    let (mut p1_ws, _) = connect_and_auth(&ws_base, "mesa-par02-i", &p1_tok).await;
+    drain_until_quiet(&mut dm_ws).await;
+    drain_until_quiet(&mut p1_ws).await;
+
+    // Muro sólido normal al Este (x=200) y puerta secreta no revelada al Sur (y=200)
+    dm_ws
+        .send(Message::Text(
+            json!({
+                "type": "add_wall",
+                "x1": 200.0, "y1": 0.0, "x2": 200.0, "y2": 180.0,
+                "kind": "wall"
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = recv_json_of_type(&mut dm_ws, "walls_updated").await;
+    let _ = recv_json_of_type(&mut p1_ws, "walls_updated").await;
+
+    dm_ws
+        .send(Message::Text(
+            json!({
+                "type": "add_wall",
+                "x1": 0.0, "y1": 200.0, "x2": 180.0, "y2": 200.0,
+                "kind": "door",
+                "secret": true
+            })
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    let _ = recv_json_of_type(&mut dm_ws, "walls_updated").await;
+    assert!(collect_messages_briefly(&mut p1_ws, 150).await.is_empty());
+
+    // 1. MoveToken individual contra muro sólido vs puerta secreta no revelada
+    let t_wall_start = std::time::Instant::now();
+    p1_ws
+        .send(Message::Text(
+            json!({ "type": "move_token", "id": "pc1", "x": 250.0, "y": 100.0 })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let err_wall = recv_json_of_type(&mut p1_ws, "auth_error").await;
+    let wall_elapsed = t_wall_start.elapsed();
+
+    let t_sec_start = std::time::Instant::now();
+    p1_ws
+        .send(Message::Text(
+            json!({ "type": "move_token", "id": "pc1", "x": 100.0, "y": 250.0 })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let err_secret = recv_json_of_type(&mut p1_ws, "auth_error").await;
+    let secret_elapsed = t_sec_start.elapsed();
+
+    // Comparar respuesta JSON completa (type, code, message y estructura idénticas)
+    assert_eq!(err_wall, err_secret);
+    let serialized = err_secret.to_string().to_lowercase();
+    assert!(!serialized.contains("secret"));
+    assert!(!serialized.contains("200"));
+    assert!(
+        wall_elapsed.abs_diff(secret_elapsed) < std::time::Duration::from_millis(250),
+        "diferencia temporal anómala: wall={:?} vs secret={:?}",
+        wall_elapsed,
+        secret_elapsed
+    );
+
+    // 2. MoveTokens en lote contra muro sólido vs puerta secreta no revelada
+    p1_ws
+        .send(Message::Text(
+            json!({ "type": "move_tokens", "moves": [{ "id": "pc1", "x": 250.0, "y": 100.0 }] })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let batch_err_wall = recv_json_of_type(&mut p1_ws, "auth_error").await;
+
+    p1_ws
+        .send(Message::Text(
+            json!({ "type": "move_tokens", "moves": [{ "id": "pc1", "x": 100.0, "y": 250.0 }] })
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let batch_err_secret = recv_json_of_type(&mut p1_ws, "auth_error").await;
+
+    assert_eq!(batch_err_wall, batch_err_secret);
+}
