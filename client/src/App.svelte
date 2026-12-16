@@ -221,6 +221,8 @@
   let fogReveals = $state<FogReveal[]>([]);
   let fogMemory = $state<ClientFogMemoryState>(createEmptyFogMemoryState());
   let walls = $state<Wall[]>([]);
+  let selectedWallId = $state<string | null>(null);
+  let wallEditCoords = $state<{ x1: string; y1: string; x2: string; y2: string } | null>(null);
   let templates = $state<PinnedTemplate[]>([]);
   let drawings = $state<MapDrawing[]>([]);
   let weather = $state<WeatherType>('none');
@@ -385,6 +387,7 @@
     fog_reveal: 'Revelar Niebla',
     wall: 'Muro sólido',
     door: 'Puerta interactiva',
+    secret_door: 'Puerta secreta',
     window: 'Ventana',
     draw_free: 'Pincel libre',
     draw_text: 'Texto en mapa',
@@ -538,6 +541,9 @@
             isGm = false;
             viewAsPlayer = false;
             campaignReady = false;
+            walls = [];
+            selectedWallId = null;
+            wallEditCoords = null;
           }
           if (
             !campaignReady ||
@@ -707,6 +713,17 @@
         }
         case 'walls_updated':
           walls = msg.walls;
+          if (selectedWallId && !walls.some((w) => w.id === selectedWallId)) {
+            selectedWallId = null;
+            wallEditCoords = null;
+          }
+          break;
+        case 'wall_removed':
+          walls = walls.filter((w) => w.id !== msg.id);
+          if (selectedWallId === msg.id) {
+            selectedWallId = null;
+            wallEditCoords = null;
+          }
           break;
         case 'templates_updated':
           templates = msg.templates;
@@ -744,6 +761,8 @@
           ambience = msg.ambience ?? { ...DEFAULT_AMBIENCE };
           selectedTokenId = null;
           selectedTokenIds = [];
+          selectedWallId = null;
+          wallEditCoords = null;
           break;
         case 'layer_state_updated':
           layersState = msg.layers_state ?? {};
@@ -830,6 +849,8 @@
     pins = clean.pins;
     drawings = clean.drawings;
     walls = clean.walls;
+    selectedWallId = null;
+    wallEditCoords = null;
     templates = clean.templates;
     fogEnabled = clean.fogEnabled;
     fogExplorer = clean.fogExplorer;
@@ -1309,15 +1330,78 @@
     });
   }
 
+  function selectWallForEdit(id: string | null) {
+    if (!effectiveIsGm || !id) {
+      selectedWallId = null;
+      wallEditCoords = null;
+      return;
+    }
+    const target = walls.find((w) => w.id === id);
+    if (!target) {
+      selectedWallId = null;
+      wallEditCoords = null;
+      return;
+    }
+    selectedWallId = id;
+    wallEditCoords = {
+      x1: String(Math.round(target.x1)),
+      y1: String(Math.round(target.y1)),
+      x2: String(Math.round(target.x2)),
+      y2: String(Math.round(target.y2)),
+    };
+  }
+
   function handleAddWall(
     x1: number,
     y1: number,
     x2: number,
     y2: number,
-    kind: WallKind
+    kind: WallKind,
+    options?: { locked?: boolean; secret?: boolean }
   ) {
-    if (status !== 'connected') return;
-    socket.send({ type: 'add_wall', x1, y1, x2, y2, kind });
+    if (status !== 'connected' || !effectiveIsGm) return;
+    socket.send({
+      type: 'add_wall',
+      x1,
+      y1,
+      x2,
+      y2,
+      kind,
+      ...(options?.locked ? { locked: true } : {}),
+      ...(options?.secret ? { secret: true } : {}),
+    });
+  }
+
+  function handleUpdateWall(
+    id: string,
+    patch: {
+      x1?: number;
+      y1?: number;
+      x2?: number;
+      y2?: number;
+      open?: boolean;
+      locked?: boolean;
+      secret?: boolean;
+      revealed?: boolean;
+    }
+  ) {
+    if (status !== 'connected' || !effectiveIsGm) return;
+    socket.send({ type: 'update_wall', id, ...patch });
+  }
+
+  function handleSaveWallGeometry(id: string) {
+    if (!wallEditCoords) return;
+    const x1 = Number(wallEditCoords.x1);
+    const y1 = Number(wallEditCoords.y1);
+    const x2 = Number(wallEditCoords.x2);
+    const y2 = Number(wallEditCoords.y2);
+    if (![x1, y1, x2, y2].every((v) => Number.isFinite(v))) return;
+    handleUpdateWall(id, { x1, y1, x2, y2 });
+  }
+
+  function handleRemoveWall(id: string) {
+    if (status !== 'connected' || !effectiveIsGm) return;
+    socket.send({ type: 'remove_wall', id });
   }
 
   function handleToggleDoor(id: string) {
@@ -1431,8 +1515,10 @@
   }
 
   function handleClearWalls() {
-    if (status !== 'connected') return;
+    if (status !== 'connected' || !effectiveIsGm) return;
     socket.send({ type: 'clear_walls' });
+    selectedWallId = null;
+    wallEditCoords = null;
     openMenu = null;
   }
 
@@ -2878,41 +2964,148 @@
                 </button>
               </div>
 
-              <div class="panel-sep"></div>
+              {#if effectiveIsGm}
+                <div class="panel-sep"></div>
 
-              <div class="menu-section">
-                <div class="panel-label">Muros, Puertas y Ventanas ({walls.length})</div>
-                <button
-                  class="btn secondary full"
-                  onclick={() => selectTool('wall')}
-                  disabled={status !== 'connected'}
-                >
-                  Dibujar muro sólido
-                </button>
-                <button
-                  class="btn secondary full"
-                  onclick={() => selectTool('door')}
-                  disabled={status !== 'connected'}
-                >
-                  🚪 Dibujar puerta interactiva
-                </button>
-                <button
-                  class="btn secondary full"
-                  onclick={() => selectTool('window')}
-                  disabled={status !== 'connected'}
-                >
-                  🪟 Dibujar ventana (pasa luz)
-                </button>
-                {#if walls.length > 0}
+                <div class="menu-section">
+                  <div class="panel-label">Muros, Puertas y Ventanas ({walls.length})</div>
                   <button
-                    class="btn danger-outline full"
-                    onclick={handleClearWalls}
+                    class="btn secondary full"
+                    onclick={() => selectTool('wall')}
                     disabled={status !== 'connected'}
                   >
-                    Borrar barreras ({walls.length})
+                    Dibujar muro sólido
                   </button>
-                {/if}
-              </div>
+                  <button
+                    class="btn secondary full"
+                    onclick={() => selectTool('door')}
+                    disabled={status !== 'connected'}
+                  >
+                    🚪 Dibujar puerta interactiva
+                  </button>
+                  <button
+                    class="btn secondary full"
+                    onclick={() => selectTool('secret_door')}
+                    disabled={status !== 'connected'}
+                  >
+                    🕵️ Dibujar puerta secreta
+                  </button>
+                  <button
+                    class="btn secondary full"
+                    onclick={() => selectTool('window')}
+                    disabled={status !== 'connected'}
+                  >
+                    🪟 Dibujar ventana (pasa luz)
+                  </button>
+                  {#if walls.some((w) => (w.kind ?? 'wall') === 'door')}
+                    <div class="door-admin-list" style="display:flex;flex-direction:column;gap:4px;margin-top:6px;">
+                      {#each walls.filter((w) => (w.kind ?? 'wall') === 'door') as d, idx (d.id)}
+                        <div style="display:flex;flex-direction:column;gap:4px;font-size:12px;padding:4px 6px;border-radius:6px;background:rgba(15,23,42,0.45);border:1px solid {selectedWallId === d.id ? '#facc15' : 'transparent'};">
+                          <div style="display:flex;align-items:center;justify-content:space-between;gap:4px;">
+                            <button
+                              type="button"
+                              class="btn secondary"
+                              style="padding:2px 6px;font-size:11px;"
+                              title="Seleccionar puerta en tablero y editar ubicación"
+                              onclick={() => selectWallForEdit(selectedWallId === d.id ? null : d.id)}
+                            >
+                              {d.secret ? (d.revealed ? '👁️' : '🕵️') : d.locked ? '🔒' : d.open ? '🔓' : '🚪'}
+                              #{idx + 1}
+                            </button>
+                            <div style="display:flex;gap:3px;flex-wrap:wrap;">
+                              <button
+                                class="btn secondary"
+                                style="padding:2px 6px;font-size:11px;"
+                                title={d.open ? 'Cerrar' : 'Abrir'}
+                                onclick={() => handleToggleDoor(d.id)}
+                                disabled={status !== 'connected'}
+                              >
+                                {d.open ? 'Cerrar' : 'Abrir'}
+                              </button>
+                              <button
+                                class="btn secondary"
+                                style="padding:2px 6px;font-size:11px;"
+                                title={d.locked ? 'Desbloquear' : 'Bloquear'}
+                                onclick={() =>
+                                  handleUpdateWall(d.id, {
+                                    locked: !d.locked,
+                                    ...(!d.locked ? { open: false } : {}),
+                                  })}
+                                disabled={status !== 'connected'}
+                              >
+                                {d.locked ? '🔓' : '🔒'}
+                              </button>
+                              {#if d.secret}
+                                <button
+                                  class="btn secondary"
+                                  style="padding:2px 6px;font-size:11px;"
+                                  title={d.revealed ? 'Ocultar de jugadores' : 'Revelar a jugadores'}
+                                  onclick={() =>
+                                    handleUpdateWall(d.id, {
+                                      revealed: !d.revealed,
+                                      ...(d.revealed ? { open: false } : {}),
+                                    })}
+                                  disabled={status !== 'connected'}
+                                >
+                                  {d.revealed ? 'Ocultar' : 'Revelar'}
+                                </button>
+                              {/if}
+                              <button
+                                class="btn secondary"
+                                style="padding:2px 6px;font-size:11px;"
+                                title={d.secret ? 'Convertir en puerta normal' : 'Convertir en secreta'}
+                                onclick={() =>
+                                  handleUpdateWall(d.id, {
+                                    secret: !d.secret,
+                                    revealed: false,
+                                    ...(!d.secret ? { open: false } : {}),
+                                  })}
+                                disabled={status !== 'connected'}
+                              >
+                                {d.secret ? 'Normal' : 'Secreta'}
+                              </button>
+                              <button
+                                class="btn danger-outline"
+                                style="padding:2px 6px;font-size:11px;"
+                                title="Eliminar puerta"
+                                onclick={() => handleRemoveWall(d.id)}
+                                disabled={status !== 'connected'}
+                              >
+                                ✕
+                              </button>
+                            </div>
+                          </div>
+                          {#if selectedWallId === d.id && wallEditCoords}
+                            <div style="display:grid;grid-template-columns:repeat(4,1fr) auto;gap:3px;align-items:center;">
+                              <input type="number" aria-label="x1" bind:value={wallEditCoords.x1} style="width:100%;font-size:11px;padding:2px 4px;" />
+                              <input type="number" aria-label="y1" bind:value={wallEditCoords.y1} style="width:100%;font-size:11px;padding:2px 4px;" />
+                              <input type="number" aria-label="x2" bind:value={wallEditCoords.x2} style="width:100%;font-size:11px;padding:2px 4px;" />
+                              <input type="number" aria-label="y2" bind:value={wallEditCoords.y2} style="width:100%;font-size:11px;padding:2px 4px;" />
+                              <button
+                                class="btn primary"
+                                style="padding:2px 6px;font-size:11px;"
+                                onclick={() => handleSaveWallGeometry(d.id)}
+                                disabled={status !== 'connected'}
+                              >
+                                OK
+                              </button>
+                            </div>
+                          {/if}
+                        </div>
+                      {/each}
+                    </div>
+                  {/if}
+                  {#if walls.length > 0}
+                    <button
+                      class="btn danger-outline full"
+                      onclick={handleClearWalls}
+                      disabled={status !== 'connected'}
+                    >
+                      Borrar barreras ({walls.length})
+                    </button>
+                  {/if}
+                </div>
+              {/if}
 
               <div class="panel-sep"></div>
 
@@ -3671,7 +3864,7 @@
           {activeTurnId}
           {latestPing}
           {fogEnabled}
-          {walls}
+          walls={effectiveIsGm ? walls : walls.filter((w) => !w.secret || w.revealed)}
           {props}
           {ambience}
           {lightningSeq}
@@ -3721,7 +3914,8 @@
         {fogReveals}
         {fogMemory}
         isPreviewAsPlayer={isGm && viewAsPlayer}
-        {walls}
+        walls={effectiveIsGm ? walls : walls.filter((w) => !w.secret || w.revealed)}
+        selectedWallId={effectiveIsGm ? selectedWallId : null}
         {templates}
         {drawings}
         {props}
@@ -3761,6 +3955,7 @@
         onRevealFog={handleRevealFog}
         onAddWall={handleAddWall}
         onToggleDoor={handleToggleDoor}
+        onSelectWall={selectWallForEdit}
         onAddTemplate={handleAddTemplate}
         onAddDrawing={handleAddDrawing}
         onRequestTextDrawing={(x, y) => {

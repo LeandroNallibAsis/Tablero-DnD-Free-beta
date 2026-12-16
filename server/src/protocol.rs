@@ -335,7 +335,7 @@ pub struct FogMemorySnapshot {
     pub shapes: Vec<FogMemoryShape>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct Wall {
     pub id: String,
     pub x1: f64,
@@ -346,6 +346,12 @@ pub struct Wall {
     pub kind: String,
     #[serde(default)]
     pub open: bool,
+    #[serde(default)]
+    pub locked: bool,
+    #[serde(default)]
+    pub secret: bool,
+    #[serde(default)]
+    pub revealed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -985,6 +991,31 @@ pub enum ClientMessage {
         y2: f64,
         #[serde(default = "default_wall_kind")]
         kind: String,
+        #[serde(default)]
+        locked: bool,
+        #[serde(default)]
+        secret: bool,
+    },
+    UpdateWall {
+        id: String,
+        #[serde(default)]
+        x1: Option<f64>,
+        #[serde(default)]
+        y1: Option<f64>,
+        #[serde(default)]
+        x2: Option<f64>,
+        #[serde(default)]
+        y2: Option<f64>,
+        #[serde(default)]
+        kind: Option<String>,
+        #[serde(default)]
+        open: Option<bool>,
+        #[serde(default)]
+        locked: Option<bool>,
+        #[serde(default)]
+        secret: Option<bool>,
+        #[serde(default)]
+        revealed: Option<bool>,
     },
     ToggleDoor { id: String },
     RemoveWall { id: String },
@@ -1294,6 +1325,9 @@ pub enum ServerMessage {
     },
     WallsUpdated {
         walls: Vec<Wall>,
+    },
+    WallRemoved {
+        id: String,
     },
     TemplatesUpdated {
         templates: Vec<PinnedTemplate>,

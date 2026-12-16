@@ -363,6 +363,13 @@
       roughness: 0.2,
     });
     const doorMat = new THREE.MeshStandardMaterial({ color: 0x92400e, roughness: 0.7 });
+    const lockedDoorMat = new THREE.MeshStandardMaterial({ color: 0x7f1d1d, roughness: 0.65 });
+    const secretDoorMat = new THREE.MeshStandardMaterial({
+      color: 0x9333ea,
+      transparent: true,
+      opacity: 0.65,
+      roughness: 0.5,
+    });
 
     for (const w of walls) {
       const x1 = to3DX(w.x1);
@@ -373,19 +380,27 @@
       if (len < 0.05) continue;
       const angle = Math.atan2(z2 - z1, x2 - x1);
       const kind = w.kind ?? 'wall';
+      const isSecretHidden = Boolean(w.secret && !w.revealed);
+      if (!isGm && isSecretHidden) continue;
 
       const holder = new THREE.Group();
       holder.position.set((x1 + x2) / 2, 0, (z1 + z2) / 2);
       holder.rotation.y = -angle;
 
       if (kind === 'door') {
-        const mesh = new THREE.Mesh(new THREE.BoxGeometry(len, 1.35, 0.14), doorMat.clone());
+        const mat = isSecretHidden
+          ? secretDoorMat.clone()
+          : w.locked
+            ? lockedDoorMat.clone()
+            : doorMat.clone();
+        const mesh = new THREE.Mesh(new THREE.BoxGeometry(len, 1.35, 0.14), mat);
         mesh.position.y = 0.675;
         if (w.open) {
           mesh.rotation.y = Math.PI / 2.3;
           mesh.position.z = len * 0.35;
         }
         mesh.userData.doorId = w.id;
+        mesh.userData.locked = Boolean(w.locked);
         doorMeshList.push(mesh);
         holder.add(mesh);
       } else if (kind === 'window') {
@@ -405,6 +420,12 @@
       }
       wallsGroup.add(holder);
     }
+
+    wallMat.dispose();
+    glassMat.dispose();
+    doorMat.dispose();
+    lockedDoorMat.dispose();
+    secretDoorMat.dispose();
   }
 
   function rebuildProps() {
@@ -746,8 +767,12 @@
     // 1. Puertas clicables
     const doorHits = raycaster.intersectObjects(doorMeshList, false);
     if (doorHits.length > 0) {
-      const did = doorHits[0].object.userData.doorId as string | undefined;
+      const hitObj = doorHits[0].object;
+      const did = hitObj.userData.doorId as string | undefined;
       if (did) {
+        if (!isGm && Boolean(hitObj.userData.locked)) {
+          return;
+        }
         onToggleDoor(did);
         return;
       }
@@ -812,6 +837,18 @@
       camY = Math.max(0, Math.min(WORLD_PX, camY + wy));
       updateCameraPose();
       onViewportCenterChange?.(camX, camY, camZoom);
+      return;
+    }
+    if (renderer) {
+      updateNdc(e);
+      raycaster.setFromCamera(pointerNdc, camera);
+      const hoverDoors = raycaster.intersectObjects(doorMeshList, false);
+      if (hoverDoors.length > 0) {
+        const locked = Boolean(hoverDoors[0].object.userData.locked);
+        renderer.domElement.style.cursor = !isGm && locked ? 'not-allowed' : 'pointer';
+      } else {
+        renderer.domElement.style.cursor = 'grab';
+      }
     }
   }
 
@@ -987,6 +1024,7 @@
 
   $effect(() => {
     void walls;
+    void isGm;
     rebuildWalls();
   });
 

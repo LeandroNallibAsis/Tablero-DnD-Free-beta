@@ -952,6 +952,7 @@ async fn disabled_fog_hidden_entities_incremental_doors_and_reconnect_privacy() 
         y2: 350.0,
         kind: "door".to_string(),
         open: false,
+        ..Default::default()
     };
     room.walls.write().await.push(door.clone());
     state.db.save_walls("mesa-s2b-priv", &scene_id, &[door]);
@@ -1214,6 +1215,7 @@ async fn long_wall_blocks_memory_in_360_cone_and_reconnect_while_window_allows_s
         y2: 1000.0,
         kind: "wall".to_string(),
         open: false,
+        ..Default::default()
     };
     room.walls.write().await.push(long_wall.clone());
     state
@@ -1359,6 +1361,7 @@ async fn dense_obstacles_persist_safe_polygon_within_256_vertices_and_hide_rival
             y2: cy + ty * 4.0,
             kind: "wall".to_string(),
             open: false,
+            ..Default::default()
         });
         let bx = 500.0 + (dist + 12.0) * a.cos();
         let by = 500.0 + (dist + 12.0) * a.sin();
@@ -1373,6 +1376,7 @@ async fn dense_obstacles_persist_safe_polygon_within_256_vertices_and_hide_rival
         y2: 570.0,
         kind: "wall".to_string(),
         open: false,
+        ..Default::default()
     });
     hidden_pts.push((685.0, 500.0));
     let all_tokens = vec![

@@ -356,6 +356,26 @@ pub fn validate_wall(
     Ok(())
 }
 
+/// Normaliza invariantes de estado en un muro o puerta (`locked` implica cerrada,
+/// `!secret` implica `!revealed`, y los muros/ventanas no-puerta no quedan abiertos ni bloqueados).
+pub fn normalize_wall_state(w: &mut Wall) {
+    w.kind = w.kind.trim().to_ascii_lowercase();
+    if w.kind == "window" {
+        w.secret = false;
+        w.revealed = false;
+    }
+    if w.kind != "door" {
+        w.open = false;
+        w.locked = false;
+    }
+    if w.locked {
+        w.open = false;
+    }
+    if !w.secret {
+        w.revealed = false;
+    }
+}
+
 pub fn validate_ambience(amb: &AmbientSettings) -> Result<(), ValidationError> {
     validate_finite_range(amb.sun_angle, 0.0, 360.0, "ambience.sun_angle")?;
     validate_finite_range(amb.light_intensity, 0.0, 10.0, "ambience.light_intensity")?;
@@ -556,7 +576,10 @@ pub fn movement_blocked_by_walls(ax: f64, ay: f64, bx: f64, by: f64, walls: &[Wa
         return false;
     }
     walls.iter().any(|w| {
-        let blocks = w.kind == "wall" || w.kind == "window" || (w.kind == "door" && !w.open);
+        let blocks = (w.secret && !w.revealed)
+            || w.kind == "wall"
+            || w.kind == "window"
+            || (w.kind == "door" && !w.open);
         blocks && segments_intersect(ax, ay, bx, by, w.x1, w.y1, w.x2, w.y2)
     })
 }
@@ -712,6 +735,7 @@ mod tests {
             y2: 200.0,
             kind: "wall".into(),
             open: false,
+            ..Default::default()
         };
         assert!(movement_blocked_by_walls(
             50.0,
@@ -752,6 +776,58 @@ mod tests {
             150.0,
             100.0,
             std::slice::from_ref(&open_door)
+        ));
+    }
+
+    #[test]
+    fn normalize_wall_state_enforces_invariants_and_secret_blocks_movement() {
+        let mut locked_open = Wall {
+            id: "d-lock".into(),
+            x1: 100.0,
+            y1: 0.0,
+            x2: 100.0,
+            y2: 200.0,
+            kind: " Door ".into(),
+            open: true,
+            locked: true,
+            secret: false,
+            revealed: true,
+        };
+        crate::validation::normalize_wall_state(&mut locked_open);
+        assert_eq!(locked_open.kind, "door");
+        assert!(!locked_open.open);
+        assert!(locked_open.locked);
+        assert!(!locked_open.revealed);
+
+        let mut win = Wall {
+            kind: "window".into(),
+            open: true,
+            locked: true,
+            secret: true,
+            revealed: true,
+            ..locked_open.clone()
+        };
+        crate::validation::normalize_wall_state(&mut win);
+        assert!(!win.open);
+        assert!(!win.locked);
+        assert!(!win.secret);
+        assert!(!win.revealed);
+
+        // Puerta secreta no revelada siempre bloquea movimiento aunque tenga open=true
+        let unrevealed_open_secret = Wall {
+            kind: "door".into(),
+            open: true,
+            locked: false,
+            secret: true,
+            revealed: false,
+            ..locked_open
+        };
+        assert!(movement_blocked_by_walls(
+            50.0,
+            100.0,
+            150.0,
+            100.0,
+            &[unrevealed_open_secret]
         ));
     }
 
